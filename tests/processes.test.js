@@ -1578,3 +1578,52 @@ test('parsePs: "-" placeholders for processes that vanished mid-scan stay separa
   const junk = parsePs(['  PID  PPID USER %CPU %MEM RSS ELAPSED COMMAND', '   -     - app    -    -   -       - [gone]'].join('\n'));
   assert.deepEqual(junk, []);
 });
+
+test('parseWindowsProcesses: noise JSON objects with a numeric id do not hide the listing', () => {
+  const rows = [
+    { Id: 901, ProcessName: 'node', CPU: 21.5, WorkingSet64: 4096 },
+    { Id: 902, ProcessName: 'redis', CPU: null, WorkingSet64: 2048 },
+  ];
+  const listing = JSON.stringify(rows);
+  const cases = [
+    [`{"id":7,"level":"warn","msg":"profile retry"}\r\n${listing}`, [901, 902]],
+    [`{"event":"boot","id":0,"pid":1,"data":["x"]}\n${listing}\n{"id":8,"ok":true}`, [901, 902]],
+    [`[{"id":1},{"pid":2,"note":"noise"}]\r\n${listing}`, [901, 902]],
+    [`{"id":3,"name":"config-object"}\n${listing}`, [901, 902]],
+    // A mixed array keeps only rows that actually look like process objects.
+    [`[{"id":1},{"Id":903,"ProcessName":"solo","WorkingSet64":512}]\n${JSON.stringify(rows[0])}`, [903]],
+  ];
+  for (const [raw, pids] of cases) {
+    const list = parseWindowsProcesses(raw);
+    assert.deepEqual(list.map((p) => p.pid), pids, `failed for ${JSON.stringify(raw.slice(0, 60))}`);
+    assert.ok(list.every((p) => p.name !== ''), 'no empty-name process from noise');
+  }
+
+  // Directly supplied JSON accepts lowercase/alias keys, but still needs a
+  // process name or working-set field alongside the id.
+  const direct = parseWindowsProcesses([{ id: 12, name: 'lower' }]);
+  assert.deepEqual(direct.map((p) => [p.pid, p.name]), [[12, 'lower']]);
+  assert.deepEqual(parseWindowsProcesses([{ id: 12 }]), []);
+  assert.deepEqual(parseWindowsProcesses('{"id":7,"level":"warn"}'), []);
+});
+
+test('parseWindowsProcesses: stray prose braces before the listing do not end the search', () => {
+  const rows = [
+    { Id: 411, ProcessName: 'worker', CPU: 4, WorkingSet64: 1024 },
+    { Id: 412, ProcessName: 'api', CPU: 2, WorkingSet64: 2048 },
+  ];
+  const listing = JSON.stringify(rows);
+  const cases = [
+    [`WARNING: cannot read {config profile\n${listing}`, [411, 412]],
+    [`WARNING: skipped {HKLM\\Software\\Broken\r\n${listing}\r\n#< CLIXML`, [411, 412]],
+    [`noise { one { two\r\n${JSON.stringify(rows[0])}`, [411]],
+    [`${'{'.repeat(20000)}\n${listing}`, [411, 412]],
+  ];
+  for (const [raw, pids] of cases) {
+    const list = parseWindowsProcesses(raw);
+    assert.deepEqual(list.map((p) => p.pid), pids, `failed for ${JSON.stringify(raw.slice(0, 60))}`);
+  }
+  // Truncated JSON objects (opener followed by a quoted key) still stop the search.
+  assert.deepEqual(parseWindowsProcesses(`{"Id":413,"ProcessName":"half" ${listing}`), []);
+  assert.deepEqual(parseWindowsProcesses(`WARNING {"level":"warn" ${listing}`), []);
+});

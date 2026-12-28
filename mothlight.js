@@ -4724,8 +4724,12 @@ function mapWindowsProcess(obj) {
   const pid = toFiniteNumber(rawId, NaN);
   if (!Number.isFinite(pid)) return null;
   const rawName = pickField(obj, ['ProcessName', 'Name']);
+  const workingSetRaw = pickField(obj, ['WorkingSet64', 'WorkingSet']);
+  // A real Get-Process row carries a process name or a working-set size; an
+  // object with only an id/pid is some other JSON payload, not a process.
+  if (rawName === undefined && workingSetRaw === undefined) return null;
   const name = rawName == null ? '' : String(rawName);
-  const workingSet = toFiniteNumber(pickField(obj, ['WorkingSet64', 'WorkingSet']), 0);
+  const workingSet = toFiniteNumber(workingSetRaw, 0);
   return {
     pid: Math.trunc(pid),
     ppid: null,
@@ -4738,6 +4742,19 @@ function mapWindowsProcess(obj) {
     rssBytes: workingSet > 0 ? Math.round(workingSet) : 0,
     elapsed: null,
   };
+}
+
+// During noise recovery the payload is raw PowerShell stdout, where the
+// selected properties keep their exact PascalCase names. Requiring one of
+// those exact fields keeps unrelated JSON objects with a numeric "id" plus a
+// lowercase "name" (warning/event/config payloads printed around the listing)
+// from being mistaken for a process.
+function looksLikeProcessObject(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  return (
+    Object.prototype.hasOwnProperty.call(obj, 'ProcessName') ||
+    Object.prototype.hasOwnProperty.call(obj, 'WorkingSet64')
+  );
 }
 
 // End index of the JSON value that opens at `start`, or -1 when the brackets
@@ -4779,12 +4796,13 @@ function scanJsonValue(text, start, matches) {
 // (banner lines, warnings, CLIXML notices, colour escapes). Only tried after a
 // strict parse of the whole payload has failed. Candidates are scanned left to
 // right: balanced non-JSON brackets such as "[WARN]" are skipped as a unit,
-// prose with a stray unmatched "[" is skipped (the document after it still
-// parses), and an unbalanced opener that looks like a truncated JSON document
-// (an object, or an array followed by a value) ends the search so half a
-// listing is never reported as if it were complete. Every balanced JSON value
-// is returned so an unrelated object printed before the process listing (for
-// example a warning payload) cannot hide the listing behind it.
+// prose with a stray unmatched "[" or "{" is skipped (the document after it
+// still parses), and an unbalanced opener that looks like a truncated JSON
+// document (an object whose next token is a quoted key, or an array followed
+// by a value) ends the search so half a listing is never reported as if it
+// were complete. Every balanced JSON value is returned so an unrelated object
+// printed before the process listing (for example a warning payload) cannot
+// hide the listing behind it.
 function extractEmbeddedJsonCandidates(text) {
   // Shared across starts: a failed or balanced scan resolves every opener it
   // touched, so prose full of stray "[" (or "[" repeated thousands of times)
@@ -4801,9 +4819,10 @@ function extractEmbeddedJsonCandidates(text) {
     let end = matches.get(start);
     if (end === undefined) end = scanJsonValue(text, start, matches);
     if (end < 0) {
-      if (ch === '{') return values;
       const next = text.slice(start + 1).trimStart()[0];
-      if (next !== undefined && /[[{"\d-]/.test(next)) return values;
+      const truncatedArray = ch === '[' && next !== undefined && /[[{"\d-]/.test(next);
+      const truncatedObject = ch === '{' && next === '"';
+      if (truncatedArray || truncatedObject) return values;
       start += 1;
       continue;
     }
@@ -4844,7 +4863,7 @@ function parseWindowsProcesses(textOrJson) {
       // rows. Non-process objects (log lines, configuration banners) in the
       // surrounding noise are skipped instead of ending the search.
       for (const candidate of extractEmbeddedJsonCandidates(text)) {
-        const rows = mapWindowsList(candidate);
+        const rows = mapWindowsList(candidate, { requireShape: true });
         if (rows.length > 0) return rows;
       }
       return [];
@@ -4853,11 +4872,13 @@ function parseWindowsProcesses(textOrJson) {
   return mapWindowsList(data);
 }
 
-function mapWindowsList(data) {
+function mapWindowsList(data, opts = {}) {
   if (data == null) return [];
+  const requireShape = Boolean(opts && opts.requireShape);
   const list = Array.isArray(data) ? data : [data];
   const out = [];
   for (const item of list) {
+    if (requireShape && !looksLikeProcessObject(item)) continue;
     const mapped = mapWindowsProcess(item);
     if (mapped) out.push(mapped);
   }
