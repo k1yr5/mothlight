@@ -26,7 +26,7 @@ mothlight opens on **Pulse**, with a short list of observations at the top and t
 - **Logs** — follows your log files from the end and keeps going through rotation and truncation. It understands JSON lines, leading `key=value` (logfmt) lines that carry a timestamp, Docker `-json.log` files, nginx error and access lines, syslog priority and plain keyword levels. JSON access logs that carry an HTTP status field (`status`, `status_code`, `statusCode` and similar) are levelled by that status: 5xx as error, 4xx as warning, everything else as info. Filter by level or source, search the text, and watch error and warning counts move.
 - **Network** — every interface with its addresses and current receive/transmit rates, all listening TCP and UDP sockets with the owning process and PID, whether each is reachable from outside the machine, a summary of TCP connections, and the remote endpoints with the most connections, grouped by address, port and connection state.
 - **Processes** — the top 15 processes by CPU: PID, user, CPU and memory percentages, resident memory, elapsed time and full command. On hosts without the full `ps` column set (BusyBox, for instance) or without PowerShell on Windows, mothlight falls back to a simpler listing ordered by memory, with CPU shown as a dash.
-- **Databases** — each SQLite file opened read-only: file size, WAL and shared-memory sizes, page size and count, free pages, and up to 60 tables (in name order) with their row and column counts.
+- **Databases** — each SQLite file opened read-only: file size, WAL and shared-memory sizes, page size and count, free pages, and up to 60 tables (in name order) with their column and row counts. Row counts are cached: each table is recounted at most every 30 seconds, and expired counts are refreshed a few tables at a time, so a 1.4-million-row table does not stall every sample. A newly seen table is counted at once; a changed count can take half a minute to show up.
 
 ## Screenshots
 
@@ -100,7 +100,7 @@ Packaging is included in the repository:
   sudo systemctl daemon-reload && sudo systemctl enable --now mothlight
   ```
 
-  The unit starts `/opt/mothlight/mothlight.js` as the unprivileged `mothlight` user with `--logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open`. That user needs read access to whatever you watch (on Debian and Ubuntu, `sudo usermod -aG adm mothlight` covers nginx logs). Change the paths to match your server before enabling it; the comments at the top of the unit and [docs/USAGE.md](docs/USAGE.md#systemd) walk through the rest.
+  The unit starts `/opt/mothlight/mothlight.js` as the unprivileged `mothlight` user with `--logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open`. That user needs read access to whatever you watch (on Debian and Ubuntu, `sudo usermod -aG adm mothlight` covers nginx logs). The unit also reads optional overrides from `/etc/mothlight/mothlight.env` (token, bind host, port, `MOTHLIGHT_COOKIE_SECURE=1`), which is where a token belongs if you bind beyond loopback. Change the paths to match your server before enabling it; the comments at the top of the unit and [docs/USAGE.md](docs/USAGE.md#systemd) walk through the rest.
 
 - **Docker** — build the image or use Compose. The container binds `0.0.0.0`, so a token is always required; put it in `.env` as `MOTHLIGHT_TOKEN=...` (Compose refuses to start without it) and open `http://127.0.0.1:4280/?token=<your token>` once.
 

@@ -58,6 +58,10 @@ On Linux and macOS, whichever of these exist: `/var/log/syslog`, `/var/log/messa
 
 Yes, as long as they are files on disk you can pass to `--logs`. JSON lines with `time`, `ts`, `level`, `msg`, `message`, `log` or `severity` fields (among a few close variants) are parsed, and Docker's `-json.log` format is flattened to the message. A JSON access log without a level field but with a numeric HTTP status (`status`, `status_code`, `statusCode` and similar) is levelled by that status: 5xx counts as an error, 4xx as a warning. A docker-wrapped line that is not JSON itself is flattened and parsed like any other log line, so wrapped nginx records keep their timestamps and levels. Logfmt lines — leading `key=value` fields such as `ts=2026-12-28T04:12:03Z level=error msg="boom"` — are understood too: the timestamp comes from `time`, `ts`, `timestamp` or `@timestamp`, the level from `level`, `severity`, `lvl`, `levelName`, `log.level` or `priority`, and the line is shown as written. A logfmt line without a usable time field is treated like plain text. The Docker container itself is not required; mothlight just reads the file you give it.
 
+### How fresh are the SQLite row counts?
+
+Each count is a real `SELECT COUNT(*)`, but it is cached for 30 seconds and expired counts are refreshed a few tables at a time (at most six per database per sample, oldest-first), so a big table does not make every two-second sample wait. In practice a row count can be up to about half a minute behind, a brand-new table is counted immediately, and a table that no longer exists drops out of the list. File sizes, WAL sizes and page counters are read fresh on every sample.
+
 ### Can it change or repair my database?
 
 No, never. It reads SQLite headers and counts rows. It cannot checkpoint a WAL, run a query you choose, or modify a row. When an observation suggests something to do about a database, you do it yourself with your own tools, outside mothlight.

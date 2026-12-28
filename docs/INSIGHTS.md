@@ -111,6 +111,8 @@ The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are
 
 **Fires when:** any table in an inspected database has 1,000,000 rows or more (`note`). One observation covers them all: it names the largest table and its row count, and its evidence lists up to five tables with their database name and row count. mothlight inspects up to 60 tables per database, in name order; a table beyond that limit is not counted or listed.
 
+Row counts are refreshed gradually rather than on every sample: each table's `COUNT(*)` is cached for 30 seconds, and once a count expires at most six expired counts per database are redone per sample, oldest first. New tables are counted straight away. The row figure here is the cached count, so it can be up to half a minute behind the live table — which is the point, since it keeps a large database from slowing every sample down.
+
 **What it means:** this is context, not a fault. A large table is perfectly healthy. It is noted because it explains slower `COUNT(*)`, longer backups and queries that need the right index. On the demo host, `orders` in `shop.sqlite` is the example.
 
 **What to do:** nothing, unless it is a surprise. If queries against it are slow, check the indexes and whether old rows can be archived. If the number keeps climbing far faster than you expect, look at what is writing to it.
