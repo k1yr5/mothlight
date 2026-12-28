@@ -27,9 +27,36 @@ const THRESHOLDS = {
   maxPortInsights: 8,
 };
 
-function num(v) {
+function finiteNum(v) {
+  if (v === null || v === undefined || typeof v === "boolean") return null;
+  if (typeof v === "string" && v.trim() === "") return null;
   const n = Number(v);
-  return Number.isFinite(n) ? n : 0;
+  return Number.isFinite(n) ? n : null;
+}
+
+function num(v) {
+  const n = finiteNum(v);
+  return n === null ? 0 : n;
+}
+
+function pidOf(proc) {
+  if (!proc || typeof proc !== "object") return null;
+  const raw = proc.pid;
+  if (raw === null || raw === undefined || typeof raw === "boolean") return null;
+  if (typeof raw === "string" && raw.trim() === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function baseName(file) {
+  const s = String(file == null ? "" : file).replace(/[\\/]+$/, "");
+  const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  return i >= 0 ? s.slice(i + 1) : s;
+}
+
+function addrPort(listener, port) {
+  const addr = listener.addr || (listener.family === "ipv6" ? "::" : "0.0.0.0");
+  return `${addr}:${port}`;
 }
 
 function fmtPct(n) {
@@ -51,19 +78,25 @@ function fmtRows(n) {
 }
 
 function fmtDuration(sec) {
-  const s = Math.max(0, Math.round(num(sec)));
+  const raw = Math.max(0, num(sec));
+  const s = Math.round(raw);
+  if (s < 1) return raw > 0 ? "less than a second" : "0 seconds";
   if (s < 60) return `${s} second${s === 1 ? "" : "s"}`;
   if (s < 3600) {
     const m = Math.round(s / 60);
+    if (m >= 60) return "1 hour";
     return `${m} minute${m === 1 ? "" : "s"}`;
   }
   if (s < 86400) {
-    const h = Math.floor(s / 3600);
-    const m = Math.round((s % 3600) / 60);
+    const totalMin = Math.round(s / 60);
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    if (h >= 24) return "1 day";
     return `${h} hour${h === 1 ? "" : "s"}${m ? ` ${m} minute${m === 1 ? "" : "s"}` : ""}`;
   }
-  const d = Math.floor(s / 86400);
-  const h = Math.round((s % 86400) / 3600);
+  const totalHours = Math.round(s / 3600);
+  const d = Math.floor(totalHours / 24);
+  const h = totalHours % 24;
   return `${d} day${d === 1 ? "" : "s"}${h ? ` ${h} hour${h === 1 ? "" : "s"}` : ""}`;
 }
 
@@ -74,7 +107,7 @@ function nameOfProcess(p) {
 
 function slaveText(proc, withPid) {
   const name = nameOfProcess(proc);
-  const pid = proc && Number.isFinite(Number(proc.pid)) ? Number(proc.pid) : null;
+  const pid = pidOf(proc);
   return withPid && pid !== null ? `${name} (pid ${pid})` : name;
 }
 
@@ -82,9 +115,9 @@ function evaluate(input) {
   const src = input && typeof input === "object" ? input : {};
   const system = (src.system && typeof src.system === "object" && src.system) || {};
   const network = (src.network && typeof src.network === "object" && src.network) || {};
-  const processes = Array.isArray(src.processes) ? src.processes.slice() : [];
+  const processes = Array.isArray(src.processes) ? src.processes.filter((p) => p && typeof p === "object") : [];
   const logs = (src.logs && typeof src.logs === "object" && src.logs) || {};
-  const dbs = Array.isArray(src.dbs) ? src.dbs : [];
+  const dbs = Array.isArray(src.dbs) ? src.dbs.filter((d) => d && typeof d === "object") : [];
   const logStats = (src.logStats && typeof src.logStats === "object" && src.logStats) || {};
   const mode = src.mode === "demo" ? "demo" : "live";
   const justStarted = Boolean(src.justStarted);
@@ -95,7 +128,7 @@ function evaluate(input) {
   // ---- system ----
   const cpu = (system.cpu && typeof system.cpu === "object" && system.cpu) || {};
   const mem = (system.mem && typeof system.mem === "object" && system.mem) || {};
-  const disks = Array.isArray(system.disks) ? system.disks : [];
+  const disks = Array.isArray(system.disks) ? system.disks.filter((d) => d && typeof d === "object") : [];
   const cores = num(cpu.cores);
 
   // disk-high: one insight for the worst disk, evidence lists every disk over the notice line.
@@ -181,8 +214,8 @@ function evaluate(input) {
   }
 
   // port-open: one insight per public port (non-web ports are a notice, 80/443 are a calm note).
-  const ports = Array.isArray(network.ports) ? network.ports : [];
-  const publicPorts = ports.filter((p) => p && p.public === true);
+  const ports = Array.isArray(network.ports) ? network.ports.filter((p) => p && typeof p === "object") : [];
+  const publicPorts = ports.filter((p) => p.public === true);
   if (publicPorts.length) {
     const groups = new Map();
     for (const p of publicPorts) {
@@ -200,18 +233,20 @@ function evaluate(input) {
     });
     for (const { port, listeners } of list.slice(0, T.maxPortInsights)) {
       const first = listeners[0];
-      const proc = first.process || null;
-      const pid = first.pid === undefined || first.pid === null ? null : first.pid;
-      const where = listeners
-        .map((l) => `${l.addr || (l.family === "ipv6" ? "::" : "0.0.0.0")}:${port}`)
-        .filter((v, i, arr) => arr.indexOf(v) === i)
-        .join(", ");
-      const who = proc ? `${proc}${pid !== null ? ` (pid ${pid})` : ""}` : "an unknown process";
+      const owner = listeners.find((l) => l.process) || first;
+      const proc = owner.process || null;
+      const pid = pidOf(owner);
+      const where = [...new Set(listeners.map((l) => addrPort(l, port)))].join(", ");
+      const who = proc
+        ? `${proc}${pid !== null ? ` (pid ${pid})` : ""}`
+        : pid !== null
+          ? `an unknown process (pid ${pid})`
+          : "an unknown process";
       const web = isWeb(port);
       const evidence = listeners.map((l) => {
-        const pname = l.process || proc || "unknown";
-        const lpid = l.pid === undefined || l.pid === null ? null : l.pid;
-        return `${l.addr || (l.family === "ipv6" ? "::" : "0.0.0.0")}:${port} — ${pname}${lpid !== null ? ` (pid ${lpid})` : ""}`;
+        const pname = l.process || "an unknown process";
+        const lpid = pidOf(l);
+        return `${addrPort(l, port)} — ${pname}${lpid !== null ? ` (pid ${lpid})` : ""}`;
       });
       out.push({
         id: `port-open-${port}`,
@@ -283,14 +318,16 @@ function evaluate(input) {
 
   // sqlite-error
   for (const db of dbs) {
-    if (db && db.ok === false) {
-      const name = db.name || db.path || "database";
+    if (db.ok === false) {
+      const pathText = db.path ? String(db.path) : "";
+      const name = db.name ? String(db.name) : baseName(pathText) || "database";
+      const errorText = db.error ? String(db.error).trim().replace(/[.!?\s]+$/, "") : "";
       out.push({
         id: `sqlite-error-${name}`,
         severity: "notice",
         title: `Could not read ${name}`,
-        detail: `mothlight could not open ${db.path || name} read-only${db.error ? `: ${db.error}` : "."} Check the path and file permissions.`,
-        evidence: [String(db.path || name)],
+        detail: `mothlight could not open ${pathText || name} read-only${errorText ? `: ${errorText}` : ""}. Check the path and file permissions.`,
+        evidence: [pathText || name],
       });
     }
   }
@@ -321,20 +358,21 @@ function evaluate(input) {
 
   // all-clear: only when nothing else fired.
   if (out.length === 0) {
-    const worstDisk = disks.slice().sort((a, b) => num(b.usedPct) - num(a.usedPct))[0];
+    const measured = disks.filter((d) => finiteNum(d.usedPct) !== null);
+    const worstDisk = measured.slice().sort((a, b) => num(b.usedPct) - num(a.usedPct))[0];
     const diskPart = worstDisk ? `disk ${fmtPct(worstDisk.usedPct)} on ${worstDisk.mount || "/"}` : "disk usage not measured";
     out.push({
       id: "all-clear",
       severity: "note",
       title: "All quiet",
-      detail: `CPU at ${fmtPct(usagePct)}%, memory at ${fmtPct(memPct)}%, ${diskPart}. Nothing crosses a threshold right now.`,
+      detail: `Nothing crosses a threshold right now: CPU at ${fmtPct(usagePct)}, memory at ${fmtPct(memPct)}, ${diskPart}.`,
       evidence: [],
     });
   }
 
-  // warn -> notice -> note, then id
+  // warn -> notice -> note, then id (code-unit order, so the result is the same on every host)
   const order = (i) => (Object.prototype.hasOwnProperty.call(SEVERITY_ORDER, i.severity) ? SEVERITY_ORDER[i.severity] : 9);
-  out.sort((a, b) => order(a) - order(b) || String(a.id).localeCompare(String(b.id)));
+  out.sort((a, b) => order(a) - order(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return out;
 }
 
