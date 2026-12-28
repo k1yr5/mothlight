@@ -135,7 +135,7 @@ To choose your own token, use a long random value without shell-special characte
 node mothlight.js --host 0.0.0.0 --token "$(openssl rand -hex 16)"
 ```
 
-or keep it out of the process list with `MOTHLIGHT_TOKEN`. When a token is set, it is required even on loopback. A token you supply yourself is never echoed: the banner shows the plain URL and a reminder that a token is required. Only a token mothlight generated for you is printed, once, so you can open the page.
+or keep it out of the process list with `MOTHLIGHT_TOKEN`. When a token is set, it is required even on loopback. A token you supply yourself is never echoed: the banner shows the plain URL and a reminder that a token is required. Only a token mothlight created for you is printed, once, so you can open the page.
 
 How the token is accepted, once, when you open the page:
 

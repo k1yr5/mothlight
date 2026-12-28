@@ -115,7 +115,7 @@ Packaging is included in the repository:
 - **Not an APM.** No traces, no request metrics, no service maps, no 30-day charts.
 - **No alerts or notifications.** mothlight does not page you, email you or send webhooks. It shows you what is true right now and lets you decide.
 - **No long-term storage.** Sparklines come from a small ring of samples in memory (150 by default). Quit, and it's gone. Nothing is written to disk.
-- **No AI.** The observations come from a fixed list of rules with plain thresholds in `src/insights.js`. The same snapshot always produces the same list.
+- **No models, no predictions.** Every observation comes from a fixed list of rules with plain thresholds in `src/insights.js`. The same snapshot always produces the same list, every time.
 - **Read-only.** It never edits logs or databases, never changes configuration, never restarts a process. SQLite files are opened read-only.
 - **Not a security scanner.** It tells you which ports are listening and which are reachable from outside the machine. It does not audit them, fingerprint services or check for vulnerabilities.
 

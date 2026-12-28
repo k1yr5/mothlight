@@ -18,9 +18,9 @@ One SQLite detail worth knowing: when mothlight opens a WAL-mode database, SQLit
 
 Only in memory, and only for the sparklines. Each tick mothlight appends CPU, memory and network rates to a small ring buffer — 150 samples by default, configurable with `--history` between 10 and 2000 — and draws the little charts on Pulse from it. When you stop mothlight, that is gone. Nothing is written down, so there is no history to browse from last week or last night. If you need retention and long-range graphs, use a tool built for that.
 
-### Does it use AI?
+### Do the observations come from a model or an outside service?
 
-No. The observations on Pulse come from a fixed list of rules with explicit thresholds, in `src/insights.js`. The same snapshot always produces the same list, every time. There is no model, no external service and no network call. Every rule, its numbers and what to do about it are documented in [INSIGHTS.md](INSIGHTS.md).
+No. Every observation on Pulse is computed on the machine itself from a fixed list of rules with explicit thresholds, in `src/insights.js`. The same snapshot always produces the same list, every time. Nothing is guessed, nothing is sent anywhere, and there is no external service or network call involved. Every rule, its numbers and what to do about it are documented in [INSIGHTS.md](INSIGHTS.md).
 
 ### Does it phone home or include telemetry?
 
