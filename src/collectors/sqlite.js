@@ -9,6 +9,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 
 const MAX_TABLES = 60;
 const MAX_ERROR_LENGTH = 200;
@@ -57,13 +58,26 @@ function supportsReadOnlyOption() {
   return readOnlyOptionSupported;
 }
 
-function openForInspection(DatabaseSync, file) {
-  if (supportsReadOnlyOption()) {
+// SQLite URI filename that asks SQLite itself for a read-only connection (mode=ro). The file
+// URL encoder escapes spaces, '#', '%' and non-ASCII characters so SQLite decodes the exact
+// path back. Only used when the runtime rejects or ignores `{ readOnly: true }`.
+function readOnlyUri(file) {
+  const url = pathToFileURL(path.resolve(file));
+  url.search = "mode=ro";
+  return url.href;
+}
+
+function openForInspection(DatabaseSync, file, { readOnlyOption = true } = {}) {
+  if (readOnlyOption) {
     return new DatabaseSync(file, { readOnly: true });
   }
-  // Older runtime without the readOnly option: open, then immediately switch the connection
-  // to query_only before reading anything. The caller has already verified the file exists.
-  const db = new DatabaseSync(file);
+  // Runtime without a working `readOnly` option: open through a SQLite URI filename with
+  // mode=ro, which makes SQLite open the file with SQLITE_OPEN_READONLY. No write-capable
+  // handle is ever created, so the fallback also works for files the service user may read
+  // but not write. PRAGMA query_only is set as a second layer; if the URI cannot be opened
+  // (for example a build without URI filename support) the error propagates and the file is
+  // reported as ok:false. There is deliberately no read-write open as a last resort.
+  const db = new DatabaseSync(readOnlyUri(file));
   try {
     db.exec("PRAGMA query_only = ON");
   } catch (err) {
@@ -194,7 +208,7 @@ function inspectFile(file) {
   let db = null;
   try {
     const DatabaseSync = getDatabaseSync();
-    db = openForInspection(DatabaseSync, file);
+    db = openForInspection(DatabaseSync, file, { readOnlyOption: supportsReadOnlyOption() });
 
     const pageSize = readNumericPragma(db, "page_size");
     const pageCount = readNumericPragma(db, "page_count");
@@ -300,4 +314,11 @@ function createSqliteCollector(options = {}) {
   };
 }
 
-module.exports = { createSqliteCollector, shortError, MAX_TABLES, MAX_ERROR_LENGTH };
+module.exports = {
+  createSqliteCollector,
+  openForInspection,
+  readOnlyUri,
+  shortError,
+  MAX_TABLES,
+  MAX_ERROR_LENGTH,
+};

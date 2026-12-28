@@ -6,10 +6,13 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 const { DatabaseSync } = require("node:sqlite");
 
 const {
   createSqliteCollector,
+  openForInspection,
+  readOnlyUri,
   shortError,
   MAX_TABLES,
   MAX_ERROR_LENGTH,
@@ -853,4 +856,90 @@ test("reads a database whose file carries the OS read-only attribute", (t) => {
   } finally {
     fs.chmodSync(file, 0o666);
   }
+});
+
+function isSqliteReadOnlyError(err) {
+  return Boolean(err) && (err.errcode === 8 || /readonly|read-only/i.test(String(err.message)));
+}
+
+test("readOnlyUri builds an encoded file: URI with mode=ro from relative or absolute paths", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "shop #1 100% ü.sqlite");
+  fs.writeFileSync(file, "");
+  const expected = pathToFileURL(path.resolve(file)).href + "?mode=ro";
+
+  const uri = readOnlyUri(file);
+  assert.equal(uri, expected);
+  assert.ok(uri.startsWith("file:"));
+  assert.ok(uri.endsWith("?mode=ro"));
+  assert.ok(!uri.includes(" "), "spaces must be percent-encoded");
+  assert.ok(!uri.includes("#"), "'#' must be percent-encoded so it is not read as a fragment");
+  assert.ok(/100%25/.test(uri), "a literal '%' must be encoded as %25");
+  // Relative paths resolve against the working directory, exactly like path.resolve does.
+  assert.equal(readOnlyUri(path.relative(process.cwd(), file)), uri);
+});
+
+test("fallback read-only open via URI refuses every write and leaves the file untouched", (t) => {
+  const dir = tempDir(t);
+  // Spaces, '#', '%' and a non-ASCII letter exercise the URI encoding end to end.
+  const file = path.join(dir, "shop #1 100% ü.sqlite");
+  createDb(
+    file,
+    `CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT);
+     INSERT INTO orders (note) VALUES ('a'), ('b'), ('c');
+     CREATE TABLE empty (x, y);`
+  );
+  const before = snapshotFile(file);
+  const dirBefore = listDir(dir);
+
+  // A plain URI open (no options) is read-only by itself: SQLITE_OPEN_READONLY via mode=ro.
+  const direct = new DatabaseSync(readOnlyUri(file));
+  try {
+    assert.equal(direct.prepare("PRAGMA query_only").get().query_only, 0);
+    assert.throws(() => direct.exec("INSERT INTO orders (note) VALUES ('nope')"), isSqliteReadOnlyError);
+    assert.equal(direct.prepare("SELECT COUNT(*) AS n FROM orders").get().n, 3);
+  } finally {
+    direct.close();
+  }
+
+  // The fallback used when `{ readOnly: true }` is rejected or ignored.
+  const db = openForInspection(DatabaseSync, file, { readOnlyOption: false });
+  try {
+    assert.equal(db.prepare("PRAGMA query_only").get().query_only, 1);
+    assert.equal(db.prepare("PRAGMA page_size").get().page_size, 4096);
+    assert.ok(db.prepare("PRAGMA page_count").get().page_count > 0);
+    assert.equal(db.prepare('PRAGMA table_info("orders")').all().length, 2);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM orders").get().n, 3);
+    assert.throws(() => db.exec("INSERT INTO orders (note) VALUES ('should not land')"), isSqliteReadOnlyError);
+    assert.throws(() => db.exec("DELETE FROM orders"), isSqliteReadOnlyError);
+    assert.throws(() => db.exec("CREATE TABLE sneaky (x)"), isSqliteReadOnlyError);
+    assert.throws(() => db.exec("PRAGMA user_version = 7"), isSqliteReadOnlyError);
+
+    // None of the rejected statements took effect.
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM orders").get().n, 3);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 0);
+    const names = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+      .all()
+      .map((row) => row.name);
+    assert.deepEqual(names, ["empty", "orders", "sqlite_sequence"]);
+  } finally {
+    db.close();
+  }
+
+  assert.deepEqual(snapshotFile(file), before);
+  assert.deepEqual(listDir(dir), dirBefore);
+});
+
+test("fallback read-only open reports an error for a missing file without creating it", (t) => {
+  const dir = tempDir(t);
+  const missing = path.join(dir, "nope #1.sqlite");
+
+  assert.throws(
+    () => openForInspection(DatabaseSync, missing, { readOnlyOption: false }),
+    (err) => err instanceof Error && !isSqliteReadOnlyError(err)
+  );
+  assert.equal(fs.existsSync(missing), false);
+  assert.equal(fs.existsSync(readOnlyUri(missing)), false);
+  assert.deepEqual(listDir(dir), []);
 });
