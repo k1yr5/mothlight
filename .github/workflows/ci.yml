@@ -219,6 +219,38 @@ jobs:
       - name: Build image
         run: docker build --tag mothlight:ci .
 
+      - name: Check image metadata and single-file contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker image inspect mothlight:ci >image-inspect.json
+          node - <<'NODE'
+          const assert = require("node:assert/strict");
+          const fs = require("node:fs");
+          const image = JSON.parse(fs.readFileSync("image-inspect.json", "utf8"))[0];
+          const cfg = image.Config || {};
+          assert.equal(cfg.User, "node", "image runs as the unprivileged node user");
+          assert.ok((cfg.Env || []).includes("NODE_ENV=production"), "NODE_ENV=production");
+          assert.ok(Object.keys(cfg.ExposedPorts || {}).includes("4280/tcp"), "EXPOSE 4280");
+          assert.ok(!cfg.Entrypoint || cfg.Entrypoint.length === 0, "no entrypoint wrapper");
+          assert.deepEqual(
+            cfg.Cmd,
+            ["node", "mothlight.js", "--host", "0.0.0.0", "--port", "4280", "--no-open"],
+            "CMD runs the bundle on 0.0.0.0:4280 without opening a browser",
+          );
+          const healthTest = ((cfg.Healthcheck || {}).Test || []).join(" ");
+          assert.ok(healthTest.includes("/api/healthz"), "HEALTHCHECK probes /api/healthz");
+          console.log("image: user node, NODE_ENV=production, EXPOSE 4280, HEALTHCHECK /api/healthz, CMD runs mothlight.js");
+          NODE
+
+          # The runtime image carries the single-file bundle and its paperwork, nothing else.
+          docker run --rm --entrypoint sh mothlight:ci -c 'ls -A1 /app | sort' >app-files.txt
+          cat app-files.txt
+          test "$(cat app-files.txt)" = "$(printf 'LICENSE\nREADME.md\nmothlight.js\npackage.json')"
+          # No node_modules and no npm install artifacts; /app stays read-only for the node user.
+          docker run --rm --entrypoint sh mothlight:ci -c 'test ! -e /app/node_modules && test ! -e /app/package-lock.json && test ! -w /app'
+          echo "image: /app holds only LICENSE, README.md, mothlight.js and package.json (no node_modules, read-only for node)"
+
       - name: Run with a token from a read-only root filesystem
         shell: bash
         run: |
@@ -313,6 +345,14 @@ jobs:
           # (http://127.0.0.1:4280?token=...); accept either spelling.
           grep -q 'token generated because the bind address is not loopback' container.log
           grep -Eq 'http://127\.0\.0\.1:4280/?\?token=' container.log
+
+          # The generated token in the printed URL actually opens the API.
+          token="$(grep -Eo 'http://127\.0\.0\.1:4280/?\?token=[A-Za-z0-9_-]+' container.log | head -n 1 | sed 's/.*token=//')"
+          test -n "$token"
+          curl -fsS -H "X-Mothlight-Token: $token" http://127.0.0.1:14281/api/healthz >generated-health.json
+          cat generated-health.json
+          echo
+          grep -q '"ok":true' generated-health.json
 
           # With a generated token, the HEALTHCHECK still reports healthy (HTTP 401 counts as up).
           status="unknown"
