@@ -3236,11 +3236,1386 @@ module.exports = { createMothlight, VERSION, SECURITY_HEADERS };
 
 };
 
+__modules["ui/app.js"] = function (module, exports, require) {
+/* mothlight client app — classic script, loaded with defer. No modules, no dependencies.
+ * Connects to /api/stream (SSE), keeps a bounded log ring, and renders every view from
+ * the latest snapshot. All dynamic text goes through textContent / DOM APIs. */
+(function () {
+  "use strict";
+
+  var MAX_LOGS = 1500;
+  var VIEWS = ["pulse", "logs", "network", "processes", "databases", "about"];
+  var LEVELS = ["error", "warn", "info", "debug", "plain"];
+  var DASH = "\u2014";
+  var COLORS = { amber: "#F2B13C", moss: "#84BE8F", coral: "#E2725B", sky: "#7FB3D5" };
+  var NET_PORT_COLS = ["Address", "Proto", "Access", "Process", "PID"];
+  var PROC_COLS = ["PID", "Name", "User", "CPU %", "Memory %", "RSS", "Elapsed", "Command"];
+  var CLI_EXAMPLES = [
+    "# follow specific log files",
+    "node mothlight.js --logs /var/log/nginx/error.log,/srv/app/app.log",
+    "",
+    "# inspect SQLite databases (opened read-only)",
+    "node mothlight.js --db /srv/app/data/shop.sqlite",
+    "",
+    "# pick a port",
+    "node mothlight.js --port 8080",
+    "",
+    "# listen beyond localhost (a token is required)",
+    'node mothlight.js --host 0.0.0.0 --token "choose-a-secret"',
+    "",
+    "# try it with a simulated host",
+    "node mothlight.js --demo",
+  ].join("\n");
+
+  // ---------- state ----------
+  var snapshot = null;
+  var logBuf = []; // { key, line }
+  var seenIds = new Set();
+  var localSeq = 0;
+  var pendingNew = 0;
+  var paused = false;
+  var conn = "connecting"; // connecting | live | down
+  var currentRoute = "pulse";
+  var query = "";
+  var sourceSig = "";
+  var logsRendered = false;
+  var logScroller = null;
+  var logRenderQueued = false;
+  var eventSource = null;
+  var reconnectTimer = null;
+  var sparkData = new Map();
+  var sparkObserver = null;
+  var observedSparks = new Set();
+
+  var intFmt = new Intl.NumberFormat("en-US");
+
+  // ---------- formatting ----------
+  function isNum(v) {
+    return typeof v === "number" && isFinite(v);
+  }
+  function fmtInt(n) {
+    return isNum(n) ? intFmt.format(Math.round(n)) : DASH;
+  }
+  function fmtBytes(n) {
+    if (!isNum(n)) return DASH;
+    var neg = n < 0;
+    var v = Math.abs(n);
+    var units = ["B", "KB", "MB", "GB", "TB"];
+    if (v < 1024) return (neg ? "-" : "") + Math.round(v) + " B";
+    var i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    if (Number(v.toFixed(1)) >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return (neg ? "-" : "") + v.toFixed(1) + " " + units[i];
+  }
+  function fmtRate(n) {
+    return isNum(n) ? fmtBytes(n) + "/s" : DASH;
+  }
+  function fmtPct(n, digits) {
+    if (!isNum(n)) return DASH;
+    return n.toFixed(digits === undefined ? 0 : digits) + "%";
+  }
+  function fmtDuration(sec) {
+    if (!isNum(sec) || sec < 0) return DASH;
+    var s = Math.floor(sec);
+    var d = Math.floor(s / 86400);
+    var h = Math.floor((s % 86400) / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var ss = s % 60;
+    if (d > 0) return d + "d " + h + "h";
+    if (h > 0) return h + "h " + m + "m";
+    if (m > 0) return m + "m " + ss + "s";
+    return ss + "s";
+  }
+  function pad2(n) {
+    return n < 10 ? "0" + n : String(n);
+  }
+  function fmtTime(iso) {
+    if (!iso) return DASH;
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return DASH;
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+  function fmtDateTime(iso) {
+    if (!iso) return DASH;
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return DASH;
+    return (
+      d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) +
+      " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds())
+    );
+  }
+  function fmtAgo(tMs, nowMs) {
+    var diff = Math.max(0, Math.round((nowMs - tMs) / 1000));
+    if (diff < 5) return "just now";
+    if (diff < 60) return diff + "s ago";
+    var m = Math.floor(diff / 60);
+    if (m < 60) return m + "m ago";
+    var h = Math.floor(m / 60);
+    if (h < 48) return h + "h ago";
+    return Math.floor(h / 24) + "d ago";
+  }
+  function txt(v) {
+    return v === null || v === undefined || v === "" ? DASH : String(v);
+  }
+  function fmtAddr(addr, port) {
+    var a = addr === null || addr === undefined || addr === "" ? "*" : String(addr);
+    if (!isNum(port)) return a;
+    if (a.indexOf(":") >= 0 && a.charAt(0) !== "[") return "[" + a + "]:" + port;
+    return a + ":" + port;
+  }
+  function truncate(str, max) {
+    var s = String(str);
+    if (s.length <= max) return s;
+    return s.slice(0, max - 1) + "\u2026";
+  }
+  function plural(n, one, many) {
+    return n === 1 ? one : many;
+  }
+
+  // ---------- DOM helpers ----------
+  function byId(id) {
+    return document.getElementById(id);
+  }
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+  function setText(id, value) {
+    var node = byId(id);
+    if (node) node.textContent = value;
+  }
+  function setHidden(node, hidden) {
+    if (node) node.hidden = Boolean(hidden);
+  }
+  function td(text, className) {
+    var cell = el("td", className || null, text);
+    return cell;
+  }
+  function emptyRow(colspan, message) {
+    var tr = document.createElement("tr");
+    var cell = td(message, "empty");
+    cell.colSpan = colspan;
+    tr.appendChild(cell);
+    return tr;
+  }
+  function safe(fn) {
+    try {
+      fn();
+    } catch (err) {
+      if (window.console && typeof console.error === "function") console.error("mothlight ui:", err);
+    }
+  }
+  function readSelect(id) {
+    var node = byId(id);
+    return node && typeof node.value === "string" ? node.value : "";
+  }
+
+  // Returns the tbody to fill for a table-like container. Works whether the shell authored
+  // a full <table> (or a wrapper with one) or left an empty container.
+  function ensureTable(container, columns) {
+    if (!container) return null;
+    var tbody = null;
+    if (container.tagName === "TBODY") {
+      tbody = container;
+    } else {
+      var table = null;
+      if (container.tagName === "TABLE") table = container;
+      else table = container.querySelector("table");
+      if (!table) {
+        table = el("table", "data-table");
+        container.textContent = "";
+        container.appendChild(table);
+      }
+      var thead = table.querySelector("thead");
+      if (!thead) {
+        thead = document.createElement("thead");
+        table.insertBefore(thead, table.firstChild);
+      }
+      if (!thead.children.length) {
+        var hrow = document.createElement("tr");
+        for (var i = 0; i < columns.length; i++) {
+          var th = el("th", null, columns[i]);
+          th.scope = "col";
+          hrow.appendChild(th);
+        }
+        thead.appendChild(hrow);
+      }
+      tbody = table.querySelector("tbody");
+      if (!tbody) {
+        tbody = document.createElement("tbody");
+        table.appendChild(tbody);
+      }
+    }
+    return tbody;
+  }
+
+  // ---------- sparklines ----------
+  function rgba(hex, alpha) {
+    var h = String(hex || COLORS.amber).replace("#", "");
+    if (h.length === 3) h = h.charAt(0) + h.charAt(0) + h.charAt(1) + h.charAt(1) + h.charAt(2) + h.charAt(2);
+    var n = parseInt(h, 16);
+    if (isNaN(n)) return "rgba(242, 177, 60, " + alpha + ")";
+    return "rgba(" + ((n >> 16) & 255) + ", " + ((n >> 8) & 255) + ", " + (n & 255) + ", " + alpha + ")";
+  }
+  function drawSpark(canvas, values, color) {
+    if (!canvas || typeof canvas.getContext !== "function") return;
+    var w = canvas.clientWidth;
+    var h = canvas.clientHeight;
+    if (!w || !h) return; // hidden view: a resize observer draws it once it has a size
+    var dpr = window.devicePixelRatio || 1;
+    var pw = Math.max(1, Math.round(w * dpr));
+    var ph = Math.max(1, Math.round(h * dpr));
+    if (pw > 8192 || ph > 8192) return;
+    if (canvas.width !== pw) canvas.width = pw;
+    if (canvas.height !== ph) canvas.height = ph;
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    var data = [];
+    if (Array.isArray(values)) {
+      for (var i = 0; i < values.length; i++) if (isNum(values[i])) data.push(values[i]);
+    }
+    if (!data.length) return;
+    if (data.length === 1) data = [data[0], data[0]];
+    var min = Math.min.apply(null, data);
+    var max = Math.max.apply(null, data);
+    if (min > 0) min = 0;
+    if (max <= min) max = min + 1;
+    max = max * 1.08;
+    if (max <= min) max = min + 1;
+    var padTop = 3;
+    var padBottom = 2;
+    var innerH = Math.max(1, h - padTop - padBottom);
+    var xAt = function (idx) {
+      return (idx / (data.length - 1)) * w;
+    };
+    var yAt = function (v) {
+      return padTop + (1 - (v - min) / (max - min)) * innerH;
+    };
+    var fill = ctx.createLinearGradient(0, 0, 0, h);
+    fill.addColorStop(0, rgba(color, 0.28));
+    fill.addColorStop(1, rgba(color, 0.02));
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    for (var a = 0; a < data.length; a++) ctx.lineTo(xAt(a), yAt(data[a]));
+    ctx.lineTo(w, h);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.beginPath();
+    for (var b = 0; b < data.length; b++) {
+      var px = xAt(b);
+      var py = yAt(data[b]);
+      if (b === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = color || COLORS.amber;
+    ctx.lineWidth = 1.75;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.stroke();
+  }
+  function setSpark(canvas, values, color) {
+    if (!canvas) return;
+    var clean = [];
+    if (Array.isArray(values)) {
+      for (var i = 0; i < values.length; i++) if (isNum(values[i])) clean.push(values[i]);
+    }
+    sparkData.set(canvas, { values: clean, color: color });
+    if (sparkObserver && !observedSparks.has(canvas)) {
+      observedSparks.add(canvas);
+      try {
+        sparkObserver.observe(canvas);
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    drawSpark(canvas, clean, color);
+  }
+  function drawAllSparks() {
+    sparkData.forEach(function (entry, canvas) {
+      drawSpark(canvas, entry.values, entry.color);
+    });
+  }
+  function initSparkObserver() {
+    if (typeof ResizeObserver !== "undefined") {
+      sparkObserver = new ResizeObserver(function (entries) {
+        for (var i = 0; i < entries.length; i++) {
+          var target = entries[i].target;
+          var entry = sparkData.get(target);
+          if (entry) drawSpark(target, entry.values, entry.color);
+        }
+      });
+    }
+    var ids = ["stat-cpu", "stat-mem", "stat-disk", "stat-net"];
+    for (var i = 0; i < ids.length; i++) {
+      var tile = byId(ids[i]);
+      var canvas = tile ? tile.querySelector("canvas.spark") : null;
+      if (!canvas) continue;
+      if (sparkObserver && !observedSparks.has(canvas)) {
+        observedSparks.add(canvas);
+        try {
+          sparkObserver.observe(canvas);
+        } catch (_) {
+          /* ignore */
+        }
+      }
+    }
+  }
+  function tileParts(id) {
+    var tile = byId(id);
+    if (!tile) return null;
+    return {
+      value: tile.querySelector(".stat-value"),
+      sub: tile.querySelector(".stat-sub"),
+      canvas: tile.querySelector("canvas.spark"),
+    };
+  }
+
+  // ---------- header, connection state, pause ----------
+  function updateLive() {
+    var indicator = byId("live-indicator");
+    if (indicator) {
+      indicator.dataset.state = conn;
+      indicator.classList.toggle("is-live", conn === "live");
+      indicator.classList.toggle("is-down", conn === "down");
+      indicator.classList.toggle("is-connecting", conn === "connecting");
+    }
+    var dot = byId("live-dot");
+    if (dot) {
+      dot.dataset.state = conn;
+      dot.classList.toggle("is-live", conn === "live");
+      dot.classList.toggle("is-down", conn === "down");
+    }
+    var label = byId("live-label");
+    if (label) {
+      label.textContent = conn === "live" ? "Live" : conn === "down" ? "Reconnecting\u2026" : "Connecting\u2026";
+    }
+    var banner = byId("conn-banner");
+    if (banner) {
+      var show = conn === "down";
+      if (show) banner.textContent = "Connection lost \u2014 retrying\u2026";
+      banner.hidden = !show;
+      banner.classList.toggle("is-visible", show);
+    }
+  }
+  function setConn(state) {
+    conn = state;
+    updateLive();
+  }
+  function updatePauseButton() {
+    var btn = byId("btn-pause");
+    if (!btn) return;
+    btn.textContent = paused ? "Paused \u00b7 " + pendingNew + " new" : "Pause";
+    btn.setAttribute("aria-pressed", paused ? "true" : "false");
+    btn.classList.toggle("is-paused", paused);
+  }
+  function setPaused(next) {
+    paused = Boolean(next);
+    if (!paused) pendingNew = 0;
+    updatePauseButton();
+    if (!paused) safe(renderAll);
+  }
+  function initPause() {
+    var btn = byId("btn-pause");
+    if (btn) {
+      btn.addEventListener("click", function () {
+        setPaused(!paused);
+      });
+    }
+    updatePauseButton();
+  }
+  function updateUpdatedAt() {
+    var node = byId("updated-at");
+    if (!node) return;
+    if (!snapshot) {
+      node.textContent = DASH;
+      return;
+    }
+    var meta = snapshot.meta || {};
+    var t = Date.parse(meta.now || "");
+    if (!isFinite(t)) {
+      node.textContent = DASH;
+      node.title = "";
+      return;
+    }
+    node.textContent = fmtAgo(t, Date.now());
+    node.title = fmtDateTime(meta.now) + " (" + String(meta.now) + ")";
+  }
+  function tickAges() {
+    if (snapshot && !paused) updateUpdatedAt();
+  }
+  function renderHeader() {
+    if (!snapshot) return;
+    var meta = snapshot.meta || {};
+    var host = byId("host-chip");
+    if (host) {
+      host.textContent = txt(meta.hostname);
+      host.title = meta.hostname ? "host " + String(meta.hostname) : "";
+    }
+    var mode = byId("mode-chip");
+    if (mode) {
+      var m = meta.mode === "demo" ? "demo" : meta.mode === "live" ? "live" : null;
+      mode.textContent = m || DASH;
+      if (m) mode.dataset.mode = m;
+    }
+    document.title = meta.hostname ? "mothlight \u00b7 " + String(meta.hostname) : "mothlight";
+    updateUpdatedAt();
+  }
+
+  // ---------- shared mini list ----------
+  function renderMiniList(container, items, emptyText) {
+    if (!container) return;
+    container.textContent = "";
+    if (!items.length) {
+      container.appendChild(el("p", "empty", emptyText));
+      return;
+    }
+    var ul = el("ul", "mini-list");
+    for (var i = 0; i < items.length; i++) ul.appendChild(items[i]);
+    container.appendChild(ul);
+  }
+  function miniRow(mainNodes, metaText) {
+    var li = el("li", "mini-row");
+    var line = el("div", "mini-line");
+    for (var i = 0; i < mainNodes.length; i++) line.appendChild(mainNodes[i]);
+    li.appendChild(line);
+    if (metaText) li.appendChild(el("div", "mini-meta", metaText));
+    return li;
+  }
+
+  // ---------- pulse ----------
+  function severityOf(insight) {
+    var sev = insight && insight.severity;
+    return sev === "warn" || sev === "notice" || sev === "note" ? sev : "note";
+  }
+  function renderInsightList(list) {
+    var box = byId("insight-list");
+    if (!box) return;
+    box.textContent = "";
+    if (!list.length) {
+      box.appendChild(el("li", "empty", "No observations yet. mothlight is still taking its first samples."));
+      return;
+    }
+    for (var i = 0; i < list.length; i++) {
+      var ins = list[i] || {};
+      var sev = severityOf(ins);
+      var item = el("li", "insight insight-" + sev);
+      item.dataset.severity = sev;
+      if (ins.id !== undefined && ins.id !== null) item.dataset.id = String(ins.id);
+      var card = el("article", "card insight-card insight-card-" + sev);
+      var head = el("div", "insight-head");
+      head.appendChild(el("span", "chip chip-" + sev, sev));
+      head.appendChild(el("h3", "insight-title", txt(ins.title)));
+      card.appendChild(head);
+      if (ins.detail !== undefined && ins.detail !== null && ins.detail !== "") {
+        card.appendChild(el("p", "insight-detail", String(ins.detail)));
+      }
+      var evidence = Array.isArray(ins.evidence) ? ins.evidence : [];
+      if (evidence.length) {
+        var ul = el("ul", "insight-evidence");
+        for (var e = 0; e < evidence.length; e++) ul.appendChild(el("li", null, String(evidence[e])));
+        card.appendChild(ul);
+      }
+      item.appendChild(card);
+      box.appendChild(item);
+    }
+  }
+  function lastNumber(arr) {
+    if (!Array.isArray(arr)) return null;
+    for (var i = arr.length - 1; i >= 0; i--) if (isNum(arr[i])) return arr[i];
+    return null;
+  }
+  function sumRate(ifaces, key) {
+    var total = 0;
+    var any = false;
+    for (var i = 0; i < ifaces.length; i++) {
+      var v = ifaces[i] ? ifaces[i][key] : null;
+      if (isNum(v)) {
+        total += v;
+        any = true;
+      }
+    }
+    return any ? total : null;
+  }
+  function renderPulse() {
+    if (!snapshot) return;
+    var sys = snapshot.system || {};
+    var net = snapshot.network || {};
+    var hist = snapshot.history || {};
+    var rawInsights = Array.isArray(snapshot.insights) ? snapshot.insights.filter(Boolean) : [];
+    var nonAll = rawInsights.filter(function (i) {
+      return i.id !== "all-clear";
+    });
+    var n = nonAll.length;
+
+    // headline + sub
+    setText("headline", n === 0 ? "Nothing needs attention." : n === 1 ? "1 thing worth a look." : n + " things worth a look.");
+    var headline = byId("headline");
+    if (headline) {
+      headline.dataset.state = n === 0 ? "calm" : "attention";
+      headline.classList.toggle("is-calm", n === 0);
+      headline.classList.toggle("needs-attention", n > 0);
+    }
+    var sub = "";
+    if (n === 0) {
+      var clear = null;
+      for (var c = 0; c < rawInsights.length; c++) if (rawInsights[c].id === "all-clear") clear = rawInsights[c];
+      sub = clear && clear.detail ? String(clear.detail) : "mothlight is watching this server.";
+    } else {
+      var counts = { warn: 0, notice: 0, note: 0 };
+      for (var k = 0; k < nonAll.length; k++) {
+        var s = severityOf(nonAll[k]);
+        counts[s] += 1;
+      }
+      var parts = [];
+      if (counts.warn) parts.push(counts.warn + " " + plural(counts.warn, "warning", "warnings"));
+      if (counts.notice) parts.push(counts.notice + " " + plural(counts.notice, "notice", "notices"));
+      if (counts.note) parts.push(counts.note + " " + plural(counts.note, "note", "notes"));
+      sub = parts.join(" \u00b7 ");
+    }
+    setText("headline-sub", sub);
+    setText("insight-count", String(n));
+    safe(function () {
+      renderInsightList(rawInsights);
+    });
+
+    // stat tiles
+    var cpu = sys.cpu || {};
+    var tCpu = tileParts("stat-cpu");
+    if (tCpu) {
+      if (tCpu.value) tCpu.value.textContent = fmtPct(cpu.usagePct, 1);
+      if (tCpu.sub) {
+        var cores = isNum(cpu.cores) ? cpu.cores + " " + plural(cpu.cores, "core", "cores") : DASH;
+        tCpu.sub.textContent = cores + " \u00b7 " + txt(cpu.model);
+        tCpu.sub.title = cpu.model ? String(cpu.model) : "";
+      }
+      setSpark(tCpu.canvas, hist.cpu, COLORS.amber);
+    }
+    var mem = sys.mem || {};
+    var tMem = tileParts("stat-mem");
+    if (tMem) {
+      if (tMem.value) tMem.value.textContent = fmtPct(mem.usedPct, 1);
+      if (tMem.sub) tMem.sub.textContent = fmtBytes(mem.usedBytes) + " of " + fmtBytes(mem.totalBytes) + " used";
+      setSpark(tMem.canvas, hist.mem, COLORS.moss);
+    }
+    var disks = Array.isArray(sys.disks) ? sys.disks.filter(Boolean) : [];
+    var topDisk = null;
+    for (var d = 0; d < disks.length; d++) {
+      if (!isNum(disks[d].usedPct)) continue;
+      if (!topDisk || disks[d].usedPct > topDisk.usedPct) topDisk = disks[d];
+    }
+    var tDisk = tileParts("stat-disk");
+    if (tDisk) {
+      if (tDisk.value) tDisk.value.textContent = topDisk ? fmtPct(topDisk.usedPct, 1) : DASH;
+      if (tDisk.sub) {
+        if (topDisk) tDisk.sub.textContent = txt(topDisk.mount) + " \u00b7 " + fmtBytes(topDisk.usedBytes) + " of " + fmtBytes(topDisk.totalBytes);
+        else if (disks.length) tDisk.sub.textContent = txt(disks[0].mount) + " \u00b7 usage not available";
+        else tDisk.sub.textContent = "No disks reported";
+      }
+      var diskSeries = [];
+      if (Array.isArray(hist.disk) && hist.disk.length) diskSeries = hist.disk;
+      else if (topDisk) {
+        var len = Array.isArray(hist.cpu) && hist.cpu.length ? Math.max(2, hist.cpu.length) : 2;
+        for (var di = 0; di < len; di++) diskSeries.push(topDisk.usedPct);
+      }
+      setSpark(tDisk.canvas, diskSeries, COLORS.coral);
+    }
+    var ifaces = Array.isArray(net.interfaces) ? net.interfaces.filter(Boolean) : [];
+    var tNet = tileParts("stat-net");
+    if (tNet) {
+      var histRx = Array.isArray(hist.rxBps) ? hist.rxBps : [];
+      var histTx = Array.isArray(hist.txBps) ? hist.txBps : [];
+      var rx = lastNumber(histRx);
+      var tx = lastNumber(histTx);
+      if (rx === null) rx = sumRate(ifaces, "rxBps");
+      if (tx === null) tx = sumRate(ifaces, "txBps");
+      if (tNet.value) tNet.value.textContent = rx === null && tx === null ? DASH : fmtRate(rx) + " rx";
+      if (tNet.sub) {
+        tNet.sub.textContent = fmtRate(tx) + " tx \u00b7 " + ifaces.length + " " + plural(ifaces.length, "interface", "interfaces");
+      }
+      setSpark(tNet.canvas, histRx, COLORS.sky);
+    }
+
+    // top listeners
+    var ports = Array.isArray(net.ports) ? net.ports.filter(Boolean).slice() : [];
+    ports.sort(function (a, b) {
+      return (
+        (Number(Boolean(b.public)) - Number(Boolean(a.public))) ||
+        ((Number(a.port) || 0) - (Number(b.port) || 0)) ||
+        String(a.addr || "").localeCompare(String(b.addr || ""))
+      );
+    });
+    var portRows = [];
+    for (var p = 0; p < ports.length && p < 8; p++) {
+      var port = ports[p];
+      var isPub = Boolean(port.public);
+      portRows.push(
+        miniRow(
+          [
+            el("span", "mono mini-main", fmtAddr(port.addr, port.port)),
+            el("span", isPub ? "badge badge-public" : "badge badge-loopback", isPub ? "public" : "loopback"),
+          ],
+          txt(port.proto) + " \u00b7 " + txt(port.process) + " \u00b7 pid " + txt(port.pid)
+        )
+      );
+    }
+    renderMiniList(byId("pulse-ports"), portRows, "No listening ports reported.");
+
+    // top processes
+    var procs = Array.isArray(snapshot.processes) ? snapshot.processes.filter(Boolean).slice(0, 5) : [];
+    var procRows = [];
+    for (var j = 0; j < procs.length; j++) {
+      var pr = procs[j];
+      procRows.push(
+        miniRow(
+          [
+            el("span", "mini-main", txt(pr.name)),
+            el("span", "mini-meta mono", fmtPct(pr.cpuPct, 1) + " cpu \u00b7 " + fmtPct(pr.memPct, 1) + " mem"),
+          ],
+          "pid " + txt(pr.pid) + " \u00b7 " + fmtBytes(pr.rssBytes) + " \u00b7 " + txt(pr.elapsed)
+        )
+      );
+    }
+    renderMiniList(byId("pulse-processes"), procRows, "No processes reported.");
+
+    // databases
+    var dbs = Array.isArray(snapshot.dbs) ? snapshot.dbs.filter(Boolean) : [];
+    var dbRows = [];
+    for (var q = 0; q < dbs.length; q++) {
+      var db = dbs[q];
+      var ok = Boolean(db.ok);
+      var tables = Array.isArray(db.tables) ? db.tables : [];
+      var tcount = isNum(db.tableCount) ? db.tableCount : tables.length;
+      dbRows.push(
+        miniRow(
+          [
+            el("span", "mini-main", txt(db.name)),
+            el("span", "chip " + (ok ? "chip-ok" : "chip-error"), ok ? "ok" : "error"),
+          ],
+          fmtBytes(db.sizeBytes) + " \u00b7 WAL " + fmtBytes(db.walBytes) + " \u00b7 " + fmtInt(tcount) + " " + plural(tcount, "table", "tables")
+        )
+      );
+    }
+    renderMiniList(byId("pulse-dbs"), dbRows, "No databases being watched.");
+  }
+
+  // ---------- logs ----------
+  function levelLabel(lvl) {
+    return lvl === "plain" ? "log" : lvl;
+  }
+  function updateCounts() {
+    var err = 0;
+    var warn = 0;
+    var info = 0;
+    for (var i = 0; i < logBuf.length; i++) {
+      var lvl = logBuf[i].line ? logBuf[i].line.level : "";
+      if (lvl === "error") err += 1;
+      else if (lvl === "warn") warn += 1;
+      else if (lvl === "info") info += 1;
+    }
+    setText("count-error", fmtInt(err));
+    setText("count-warn", fmtInt(warn));
+    setText("count-info", fmtInt(info));
+    setText("count-total", fmtInt(logBuf.length));
+  }
+  function findLogScroller(list) {
+    var node = list;
+    while (node && node !== document.body && node !== document.documentElement) {
+      var view = byId("view-logs");
+      if (node === view) break;
+      var style = null;
+      try {
+        style = window.getComputedStyle(node);
+      } catch (_) {
+        style = null;
+      }
+      if (style && /(auto|scroll|overlay)/.test(String(style.overflowY || ""))) return node;
+      node = node.parentElement;
+    }
+    return list;
+  }
+  function updateLogSources(snap) {
+    var sel = byId("log-filter-source");
+    if (!sel) return;
+    var sources = snap && snap.logs && Array.isArray(snap.logs.sources) ? snap.logs.sources.filter(Boolean) : [];
+    var parts = [];
+    for (var i = 0; i < sources.length; i++) parts.push(String(sources[i].id) + "\u0001" + String(sources[i].name || ""));
+    var sig = parts.join("\u0002");
+    if (sig === sourceSig && sel.options && sel.options.length > 0) return;
+    sourceSig = sig;
+    var current = sel.value;
+    sel.textContent = "";
+    var all = el("option", null, "All sources");
+    all.value = "";
+    sel.appendChild(all);
+    var keep = false;
+    for (var s = 0; s < sources.length; s++) {
+      var src = sources[s];
+      var value = src.id === undefined || src.id === null ? "" : String(src.id);
+      var opt = el("option", null, txt(src.name || src.path || value));
+      opt.value = value;
+      sel.appendChild(opt);
+      if (value === current && current !== "") keep = true;
+    }
+    sel.value = keep ? current : "";
+  }
+  function lineMatches(line, level, source, q) {
+    if (level && line.level !== level) return false;
+    if (source && String(line.source) !== source) return false;
+    if (q) {
+      var text = line.text === null || line.text === undefined ? "" : String(line.text);
+      if (text.toLowerCase().indexOf(q) < 0) return false;
+    }
+    return true;
+  }
+  function logRow(line) {
+    var lvl = LEVELS.indexOf(line.level) >= 0 ? line.level : "plain";
+    var li = el("li", "log-row level-" + lvl);
+    li.dataset.level = lvl;
+    if (line.id !== undefined && line.id !== null) li.dataset.id = String(line.id);
+    var time = el("span", "log-time mono", fmtTime(line.at));
+    if (line.at) time.title = String(line.at);
+    li.appendChild(time);
+    li.appendChild(el("span", "chip chip-" + lvl + " log-level", levelLabel(lvl)));
+    li.appendChild(el("span", "log-source", txt(line.sourceName || line.source)));
+    li.appendChild(el("span", "log-text", line.text === null || line.text === undefined ? DASH : String(line.text)));
+    return li;
+  }
+  function renderLogs(opts) {
+    var force = Boolean(opts && opts.force);
+    var list = byId("log-list");
+    if (!list) return;
+    updateCounts();
+    var level = readSelect("log-filter-level");
+    var source = readSelect("log-filter-source");
+    var visible = [];
+    for (var i = 0; i < logBuf.length; i++) {
+      if (lineMatches(logBuf[i].line, level, source, query)) visible.push(logBuf[i].line);
+    }
+    if (!logScroller || !document.documentElement.contains(logScroller)) logScroller = findLogScroller(list);
+    var prevTop = 0;
+    var nearBottom = true;
+    if (logScroller) {
+      prevTop = logScroller.scrollTop;
+      nearBottom = !logsRendered || logScroller.scrollHeight - logScroller.scrollTop - logScroller.clientHeight <= 48;
+    }
+    var frag = document.createDocumentFragment();
+    for (var j = 0; j < visible.length; j++) frag.appendChild(logRow(visible[j]));
+    list.textContent = "";
+    list.appendChild(frag);
+    logsRendered = true;
+    var empty = byId("log-empty");
+    if (empty) {
+      var none = visible.length === 0;
+      empty.hidden = !none;
+      if (none) empty.textContent = logBuf.length === 0 ? "No log lines yet." : "No lines match these filters.";
+    }
+    if (logScroller) {
+      if (force || nearBottom) logScroller.scrollTop = logScroller.scrollHeight;
+      else logScroller.scrollTop = prevTop;
+    }
+  }
+  function scheduleLogsRender() {
+    if (logRenderQueued) return;
+    logRenderQueued = true;
+    var run = function () {
+      logRenderQueued = false;
+      if (!paused && currentRoute === "logs") renderLogs({ force: false });
+    };
+    if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(run);
+    else window.setTimeout(run, 16);
+  }
+  function addLines(lines) {
+    var added = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (!line || typeof line !== "object") continue;
+      var rawId = line.id;
+      var key = rawId === undefined || rawId === null ? "local:" + localSeq++ : String(rawId);
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      logBuf.push({ key: key, line: line });
+      added += 1;
+    }
+    if (added === 0) return;
+    while (logBuf.length > MAX_LOGS) {
+      var old = logBuf.shift();
+      seenIds.delete(old.key);
+    }
+    if (paused) {
+      pendingNew += added;
+      updatePauseButton();
+      return;
+    }
+    updateCounts();
+    scheduleLogsRender();
+  }
+  function clearLogs() {
+    logBuf = [];
+    seenIds.clear();
+    pendingNew = 0;
+    updatePauseButton();
+    updateCounts();
+    renderLogs({ force: true });
+  }
+  function initLogsControls() {
+    var levelSel = byId("log-filter-level");
+    if (levelSel) {
+      if (!levelSel.options || levelSel.options.length === 0) {
+        var opts = [
+          ["", "All levels"],
+          ["error", "Error"],
+          ["warn", "Warn"],
+          ["info", "Info"],
+          ["debug", "Debug"],
+          ["plain", "Log"],
+        ];
+        for (var i = 0; i < opts.length; i++) {
+          var o = el("option", null, opts[i][1]);
+          o.value = opts[i][0];
+          levelSel.appendChild(o);
+        }
+      }
+      levelSel.addEventListener("change", function () {
+        renderLogs({ force: true });
+      });
+    }
+    var srcSel = byId("log-filter-source");
+    if (srcSel) {
+      srcSel.addEventListener("change", function () {
+        renderLogs({ force: true });
+      });
+    }
+    var search = byId("log-search");
+    if (search) {
+      var timer = null;
+      var apply = function () {
+        timer = null;
+        query = String(search.value || "").trim().toLowerCase();
+        renderLogs({ force: true });
+      };
+      var onInput = function () {
+        if (timer) window.clearTimeout(timer);
+        timer = window.setTimeout(apply, 160);
+      };
+      search.addEventListener("input", onInput);
+      search.addEventListener("search", onInput);
+      search.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") {
+          if (timer) window.clearTimeout(timer);
+          apply();
+        }
+      });
+    }
+    var clear = byId("log-clear");
+    if (clear) {
+      clear.addEventListener("click", function () {
+        clearLogs();
+      });
+    }
+  }
+
+  // ---------- network ----------
+  function kvRow(label, value) {
+    var row = el("div", "kv-row");
+    row.appendChild(el("span", "kv-label", label));
+    row.appendChild(el("span", "kv-value mono", value));
+    return row;
+  }
+  function ifaceCard(iface) {
+    var card = el("article", "card iface-card");
+    card.appendChild(el("h3", "iface-name", txt(iface.name)));
+    var addrs = Array.isArray(iface.addresses) ? iface.addresses.filter(Boolean) : [];
+    var list = el("ul", "iface-addrs");
+    if (!addrs.length) list.appendChild(el("li", "empty", "No addresses"));
+    for (var i = 0; i < addrs.length; i++) {
+      var a = addrs[i];
+      var li = el("li", "iface-addr");
+      var bits = [];
+      if (a.family !== null && a.family !== undefined && a.family !== "") bits.push(String(a.family));
+      if (a.address !== null && a.address !== undefined && a.address !== "") bits.push(String(a.address));
+      li.appendChild(el("span", "mono", bits.length ? bits.join(" ") : DASH));
+      if (a.internal) {
+        li.appendChild(document.createTextNode(" "));
+        li.appendChild(el("span", "badge badge-loopback", "loopback"));
+      }
+      list.appendChild(li);
+    }
+    card.appendChild(list);
+    var kv = el("div", "iface-kv");
+    kv.appendChild(kvRow("Receive", fmtRate(iface.rxBps) + " \u00b7 " + fmtBytes(iface.rxBytes) + " total"));
+    kv.appendChild(kvRow("Send", fmtRate(iface.txBps) + " \u00b7 " + fmtBytes(iface.txBytes) + " total"));
+    card.appendChild(kv);
+    return card;
+  }
+  function renderNetwork() {
+    if (!snapshot) return;
+    var net = snapshot.network || {};
+    var ifaces = Array.isArray(net.interfaces) ? net.interfaces.filter(Boolean) : [];
+    var ifaceBox = byId("net-ifaces");
+    if (ifaceBox) {
+      ifaceBox.textContent = "";
+      if (!ifaces.length) ifaceBox.appendChild(el("p", "empty", "No network interfaces reported."));
+      for (var i = 0; i < ifaces.length; i++) ifaceBox.appendChild(ifaceCard(ifaces[i]));
+    }
+    var ports = Array.isArray(net.ports) ? net.ports.filter(Boolean) : [];
+    var ptbody = ensureTable(byId("net-ports"), NET_PORT_COLS);
+    if (ptbody) {
+      ptbody.textContent = "";
+      if (!ports.length) ptbody.appendChild(emptyRow(NET_PORT_COLS.length, "No listening ports reported."));
+      for (var p = 0; p < ports.length; p++) {
+        var port = ports[p];
+        var isPub = Boolean(port.public);
+        var tr = document.createElement("tr");
+        if (isPub) tr.className = "is-public";
+        tr.appendChild(td(fmtAddr(port.addr, port.port), "mono"));
+        tr.appendChild(td(txt(port.proto)));
+        var expCell = document.createElement("td");
+        expCell.appendChild(el("span", isPub ? "badge badge-public" : "badge badge-loopback", isPub ? "public" : "loopback"));
+        tr.appendChild(expCell);
+        tr.appendChild(td(txt(port.process)));
+        tr.appendChild(td(txt(port.pid), "mono num"));
+        ptbody.appendChild(tr);
+      }
+    }
+    var connBox = byId("net-conn-summary");
+    if (connBox) {
+      var c = net.connections || {};
+      connBox.textContent = "";
+      var grid = el("div", "conn-grid");
+      var cells = [
+        ["TCP", c.tcp],
+        ["UDP", c.udp],
+        ["Established", c.established],
+        ["Total", c.total],
+      ];
+      for (var s = 0; s < cells.length; s++) {
+        var cell = el("div", "conn-cell");
+        cell.appendChild(el("span", "conn-num", fmtInt(cells[s][1])));
+        cell.appendChild(el("span", "conn-label", cells[s][0]));
+        grid.appendChild(cell);
+      }
+      connBox.appendChild(grid);
+    }
+    var remBox = byId("net-remotes");
+    if (remBox) {
+      var conns = net.connections || {};
+      var top = Array.isArray(conns.top) ? conns.top.filter(Boolean) : [];
+      var rows = [];
+      for (var r = 0; r < top.length; r++) {
+        var item = top[r];
+        var count = item.count;
+        rows.push(
+          miniRow(
+            [
+              el("span", "mono mini-main", fmtAddr(item.remoteAddr, item.remotePort)),
+              el("span", "chip chip-state", txt(item.state)),
+            ],
+            fmtInt(count) + " " + plural(count, "connection", "connections")
+          )
+        );
+      }
+      renderMiniList(remBox, rows, "No remote peers reported.");
+    }
+  }
+
+  // ---------- processes ----------
+  function renderProcesses() {
+    if (!snapshot) return;
+    var procs = Array.isArray(snapshot.processes) ? snapshot.processes.filter(Boolean) : [];
+    var procEmpty = byId("proc-empty");
+    if (procEmpty) {
+      procEmpty.hidden = procs.length > 0;
+      if (!procs.length) procEmpty.textContent = "No processes reported.";
+    }
+    var tbody = byId("proc-rows");
+    if (tbody) {
+      tbody.textContent = "";
+      if (!procs.length) {
+        tbody.appendChild(emptyRow(PROC_COLS.length, "No processes reported."));
+      }
+      for (var i = 0; i < procs.length; i++) {
+        var p = procs[i];
+        var tr = document.createElement("tr");
+        tr.appendChild(td(txt(p.pid), "mono num"));
+        tr.appendChild(td(txt(p.name), "proc-name"));
+        tr.appendChild(td(txt(p.user)));
+        tr.appendChild(td(fmtPct(p.cpuPct, 1), "mono num"));
+        tr.appendChild(td(fmtPct(p.memPct, 1), "mono num"));
+        tr.appendChild(td(fmtBytes(p.rssBytes), "mono num"));
+        tr.appendChild(td(txt(p.elapsed), "mono"));
+        var cmd = p.command === null || p.command === undefined || p.command === "" ? null : String(p.command);
+        var cmdCell = td(cmd === null ? DASH : truncate(cmd, 180), "mono proc-cmd");
+        if (cmd !== null) cmdCell.title = cmd;
+        tr.appendChild(cmdCell);
+        tbody.appendChild(tr);
+      }
+    }
+    setText(
+      "proc-note",
+      procs.length
+        ? "Showing " + procs.length + " " + plural(procs.length, "process", "processes") + ", highest CPU first."
+        : "No processes reported."
+    );
+  }
+
+  // ---------- databases ----------
+  function dbStat(label, value) {
+    var cell = el("div", "db-stat");
+    cell.appendChild(el("span", "db-stat-label", label));
+    cell.appendChild(el("span", "db-stat-value mono", value));
+    return cell;
+  }
+  function dbCard(db) {
+    var ok = Boolean(db.ok);
+    var card = el("article", "card db-card " + (ok ? "db-ok" : "db-bad"));
+    card.dataset.ok = ok ? "true" : "false";
+    if (db.id !== undefined && db.id !== null) card.dataset.id = String(db.id);
+    var head = el("div", "db-head");
+    head.appendChild(el("h3", "db-name", txt(db.name)));
+    head.appendChild(el("span", "chip " + (ok ? "chip-ok" : "chip-error"), ok ? "ok" : "error"));
+    card.appendChild(head);
+    card.appendChild(el("p", "db-path mono", txt(db.path)));
+    var tables = Array.isArray(db.tables) ? db.tables.filter(Boolean) : [];
+    var pages = db.pageCount;
+    var freePages = db.freelistCount;
+    var freeText = fmtInt(freePages);
+    if (isNum(freePages) && isNum(pages) && pages > 0) {
+      freeText += " (" + ((freePages / pages) * 100).toFixed(1) + "%)";
+    }
+    var stats = el("div", "db-stats");
+    stats.appendChild(dbStat("Size", fmtBytes(db.sizeBytes)));
+    stats.appendChild(dbStat("WAL", fmtBytes(db.walBytes)));
+    stats.appendChild(dbStat("SHM", fmtBytes(db.shmBytes)));
+    stats.appendChild(dbStat("Pages", fmtInt(pages)));
+    stats.appendChild(dbStat("Page size", fmtBytes(db.pageSize)));
+    stats.appendChild(dbStat("Free pages", freeText));
+    card.appendChild(stats);
+    if (db.error !== undefined && db.error !== null && db.error !== "") {
+      card.appendChild(el("p", "db-error", String(db.error)));
+    }
+    var section = el("div", "db-tables");
+    var tcount = tables.length;
+    section.appendChild(el("h4", "db-tables-heading", "Tables (" + tcount + ")"));
+    if (!tables.length) {
+      section.appendChild(el("p", "empty", ok ? "No tables in this database." : "Tables could not be read."));
+    } else {
+      var maxRows = 0;
+      for (var m = 0; m < tables.length; m++) {
+        var r = tables[m].rows;
+        if (isNum(r) && r > maxRows) maxRows = r;
+      }
+      var ul = el("ul", "db-table-list");
+      for (var t = 0; t < tables.length; t++) {
+        var tb = tables[t];
+        var rows = tb.rows;
+        var cols = tb.columns;
+        var li = el("li", "db-table");
+        var line = el("div", "db-table-head");
+        line.appendChild(el("span", "db-table-name mono", txt(tb.name)));
+        line.appendChild(
+          el(
+            "span",
+            "db-table-meta mono",
+            (isNum(rows) ? fmtInt(rows) : DASH) + " " + plural(rows, "row", "rows") + " \u00b7 " + fmtInt(cols) + " " + plural(cols, "col", "cols")
+          )
+        );
+        li.appendChild(line);
+        var bar = el("div", "db-bar");
+        bar.setAttribute("aria-hidden", "true");
+        var fill = el("span", "db-bar-fill");
+        var pct = 0;
+        if (isNum(rows) && rows > 0 && maxRows > 0) {
+          pct = (rows / maxRows) * 100;
+          if (pct < 1.5) pct = 1.5;
+        }
+        fill.style.width = pct.toFixed(1) + "%";
+        bar.appendChild(fill);
+        if (maxRows > 0 && isNum(rows)) bar.title = pct.toFixed(pct >= 10 ? 0 : 1) + "% of the largest table";
+        li.appendChild(bar);
+        ul.appendChild(li);
+      }
+      section.appendChild(ul);
+    }
+    card.appendChild(section);
+    return card;
+  }
+  function renderDatabases() {
+    if (!snapshot) return;
+    var dbs = Array.isArray(snapshot.dbs) ? snapshot.dbs.filter(Boolean) : [];
+    var list = byId("db-list");
+    var empty = byId("db-empty");
+    if (empty) {
+      empty.hidden = dbs.length > 0;
+      if (!dbs.length) empty.textContent = "No SQLite databases are being watched. Start mothlight with --db <path> to inspect one read-only.";
+    }
+    if (!list) return;
+    list.textContent = "";
+    if (!dbs.length) {
+      if (!empty) list.appendChild(el("p", "empty", "No SQLite databases are being watched."));
+      return;
+    }
+    for (var i = 0; i < dbs.length; i++) list.appendChild(dbCard(dbs[i]));
+  }
+
+  // ---------- about ----------
+  function aboutSection(heading, nodes) {
+    var section = el("section", "about-section");
+    section.appendChild(el("h2", "about-heading", heading));
+    for (var i = 0; i < nodes.length; i++) section.appendChild(nodes[i]);
+    return section;
+  }
+  function renderAbout() {
+    if (!snapshot) return;
+    var meta = snapshot.meta || {};
+    setText("version-text", meta.version ? String(meta.version) : DASH);
+    var box = byId("about-content");
+    if (!box) return;
+    box.textContent = "";
+    box.appendChild(
+      aboutSection("Hold a light up to your server", [
+        el(
+          "p",
+          null,
+          "mothlight is a single-file, zero-dependency window into what a machine is doing right now: live logs, listening ports and connections, CPU, memory, disks, network, processes and SQLite databases, plus a short list of plain-language observations computed by simple rules."
+        ),
+        el(
+          "p",
+          null,
+          "It is one file you can copy to any server and run with Node.js 22.5 or newer. No npm install, no cloud, no account, no telemetry, no metrics database."
+        ),
+      ])
+    );
+    box.appendChild(
+      aboutSection("Read-only by design", [
+        el(
+          "p",
+          null,
+          "mothlight never writes to your logs or databases. Log files are only read, SQLite databases are opened read-only, and this page only reads from the local server. Nothing here changes the machine."
+        ),
+        el(
+          "p",
+          null,
+          "It listens on localhost by default. Binding to any other address requires a token, and every page and API response is served from this one process."
+        ),
+      ])
+    );
+    var pre = el("pre", "about-cli");
+    pre.appendChild(el("code", null, CLI_EXAMPLES));
+    box.appendChild(aboutSection("Command line examples", [pre]));
+
+    var dl = el("dl", "about-facts");
+    var facts = [
+      ["Host", txt(meta.hostname)],
+      ["Mode", txt(meta.mode)],
+      ["Platform", [meta.platform, meta.release, meta.arch].filter(Boolean).join(" ") || DASH],
+      ["Node", txt(meta.node)],
+      ["Version", txt(meta.version)],
+      ["Sampling interval", isNum(meta.intervalMs) ? meta.intervalMs + " ms" : DASH],
+      ["History", isNum(meta.historySize) ? meta.historySize + " samples" : DASH],
+      ["Started", fmtDateTime(meta.startedAt)],
+      ["Uptime", fmtDuration((snapshot.system || {}).uptimeSec)],
+      ["Access", meta.remote ? "token required" : "localhost"],
+      ["Read-only", meta.readOnly === false ? "no" : "yes"],
+    ];
+    var errs = Array.isArray(snapshot.errors) ? snapshot.errors.filter(Boolean) : [];
+    if (errs.length) {
+      var notes = [];
+      for (var e = 0; e < errs.length; e++) notes.push(txt(errs[e].component) + ": " + txt(errs[e].message));
+      facts.push(["Collector notes", notes.join("; ")]);
+    }
+    for (var i = 0; i < facts.length; i++) {
+      var row = el("div", "about-fact");
+      row.appendChild(el("dt", null, facts[i][0]));
+      row.appendChild(el("dd", null, facts[i][1]));
+      dl.appendChild(row);
+    }
+    box.appendChild(aboutSection("This instance", [dl]));
+  }
+
+  // ---------- rendering orchestration ----------
+  function renderAll() {
+    if (!snapshot) return;
+    safe(renderHeader);
+    safe(function () {
+      updateLogSources(snapshot);
+    });
+    safe(renderPulse);
+    safe(renderNetwork);
+    safe(renderProcesses);
+    safe(renderDatabases);
+    safe(renderAbout);
+    safe(updateCounts);
+    if (currentRoute === "logs") safe(function () { renderLogs({ force: false }); });
+  }
+  function renderRoute(route) {
+    if (!snapshot) return;
+    if (route === "pulse") renderPulse();
+    else if (route === "network") renderNetwork();
+    else if (route === "processes") renderProcesses();
+    else if (route === "databases") renderDatabases();
+    else if (route === "about") renderAbout();
+    else if (route === "logs") {
+      updateLogSources(snapshot);
+      renderLogs({ force: true });
+    }
+  }
+
+  // ---------- routing ----------
+  function parseRoute() {
+    var hash = String(window.location.hash || "");
+    var m = /^#\/([a-z]+)/i.exec(hash);
+    var r = m ? m[1].toLowerCase() : "pulse";
+    return VIEWS.indexOf(r) >= 0 ? r : "pulse";
+  }
+  function applyRoute(route) {
+    if (VIEWS.indexOf(route) < 0) route = "pulse";
+    currentRoute = route;
+    var wantHash = "#/" + route;
+    if (window.location.hash !== wantHash) {
+      try {
+        window.history.replaceState(null, "", wantHash);
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    for (var i = 0; i < VIEWS.length; i++) {
+      var view = byId("view-" + VIEWS[i]);
+      if (!view) continue;
+      var active = VIEWS[i] === route;
+      view.hidden = !active;
+      view.classList.toggle("active", active);
+      view.classList.toggle("is-active", active);
+    }
+    var links = document.querySelectorAll("#nav a[data-view]");
+    for (var l = 0; l < links.length; l++) {
+      var link = links[l];
+      if (link.getAttribute("data-view") === route) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+    if (route === "logs") safe(function () { renderRoute("logs"); });
+    else if (route === "pulse") {
+      safe(function () { renderRoute("pulse"); });
+      if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(function () { safe(drawAllSparks); });
+      else safe(drawAllSparks);
+    } else safe(function () { renderRoute(route); });
+  }
+
+  // ---------- SSE ----------
+  function onLogsEvent(ev) {
+    var data = null;
+    try {
+      data = JSON.parse(ev.data);
+    } catch (_) {
+      return;
+    }
+    var lines = Array.isArray(data) ? data : data && Array.isArray(data.lines) ? data.lines : [];
+    if (lines.length) safe(function () { addLines(lines); });
+  }
+  function onSnapshotEvent(ev) {
+    var data = null;
+    try {
+      data = JSON.parse(ev.data);
+    } catch (_) {
+      return;
+    }
+    if (!data || typeof data !== "object") return;
+    snapshot = data;
+    if (paused) return;
+    safe(renderAll);
+  }
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    reconnectTimer = window.setTimeout(function () {
+      reconnectTimer = null;
+      connect();
+    }, 4000);
+  }
+  function connect() {
+    if (typeof window.EventSource === "undefined") {
+      setConn("down");
+      return;
+    }
+    if (reconnectTimer) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (eventSource) {
+      try {
+        eventSource.close();
+      } catch (_) {
+        /* ignore */
+      }
+      eventSource = null;
+    }
+    var source = null;
+    try {
+      source = new window.EventSource("/api/stream");
+    } catch (_) {
+      setConn("down");
+      scheduleReconnect();
+      return;
+    }
+    eventSource = source;
+    source.onopen = function () {
+      if (eventSource !== source) return;
+      setConn("live");
+    };
+    source.onerror = function () {
+      if (eventSource !== source) return;
+      setConn("down");
+      // EventSource reconnects by itself while CONNECTING; if the browser gave up (CLOSED), retry.
+      if (source.readyState === 2) scheduleReconnect();
+    };
+    source.addEventListener("logs", onLogsEvent);
+    source.addEventListener("snapshot", onSnapshotEvent);
+  }
+
+  // ---------- boot ----------
+  function init() {
+    document.title = "mothlight";
+    initPause();
+    initLogsControls();
+    initSparkObserver();
+    updateCounts();
+    updateUpdatedAt();
+    updateLive();
+    applyRoute(parseRoute());
+    window.addEventListener("hashchange", function () {
+      // In-page anchors such as the skip link (#main) are not routes.
+      if (!/^#\//.test(String(window.location.hash || ""))) return;
+      applyRoute(parseRoute());
+    });
+    window.addEventListener("resize", function () {
+      safe(drawAllSparks);
+    });
+    window.setInterval(function () {
+      safe(tickAges);
+    }, 1000);
+    connect();
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();
+
+};
+
 __modules["ui/bundle.js"] = function (module, exports, require) {
 // Generated by scripts/build.mjs from src/ui/{index.html,app.css,app.js,icon.svg}.
 // Do not edit by hand: edit those files and run `npm run build`.
 "use strict";
-module.exports = {"html":"<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta name=\"color-scheme\" content=\"dark\">\n  <meta name=\"theme-color\" content=\"#0E1116\">\n  <meta name=\"description\" content=\"Hold a light up to your server: live logs, ports, processes and SQLite files in one calm page.\">\n  <title>mothlight — hold a light up to your server</title>\n  <link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/icon.svg\">\n  <link rel=\"stylesheet\" href=\"/assets/app.css\">\n  <script src=\"/assets/app.js\" defer></script>\n</head>\n<body>\n  <a class=\"skip-link\" href=\"#main\">Skip to main content</a>\n\n  <div id=\"app\" class=\"app\">\n    <header class=\"topbar\" role=\"banner\">\n      <div class=\"topbar-brand\">\n        <h1 class=\"brand\">\n          <a class=\"brand-link\" href=\"#pulse\" data-view=\"pulse\" aria-label=\"mothlight — Pulse\">\n            <img id=\"brand-mark\" class=\"brand-mark\" src=\"/assets/icon.svg\" alt=\"\" width=\"32\" height=\"32\">\n            <span class=\"brand-word\">mothlight</span>\n          </a>\n        </h1>\n      </div>\n\n      <div class=\"topbar-status\">\n        <span class=\"chip chip-host\"><span class=\"chip-key\">host</span> <span class=\"chip-val\" id=\"host-chip\">—</span></span>\n        <span class=\"chip chip-mode\"><span class=\"chip-key\">mode</span> <span class=\"chip-val\" id=\"mode-chip\">—</span></span>\n        <span class=\"live\" id=\"live-indicator\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\">\n          <span class=\"live-dot\" id=\"live-dot\" aria-hidden=\"true\"></span>\n          <span class=\"live-label\" id=\"live-label\">Connecting</span>\n        </span>\n        <span class=\"updated\"><span class=\"updated-key\">updated</span> <span class=\"updated-at\" id=\"updated-at\">—</span></span>\n      </div>\n\n      <div class=\"topbar-actions\">\n        <button type=\"button\" id=\"btn-pause\" class=\"btn btn-quiet\" aria-pressed=\"false\">Pause</button>\n        <a class=\"about-link\" href=\"#about\" data-view=\"about\" aria-label=\"About mothlight\">\n          <svg class=\"icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 11v5.5\"/><circle cx=\"12\" cy=\"7.7\" r=\"0.9\" fill=\"currentColor\" stroke=\"none\"/></svg>\n          <span class=\"about-link-label\">About</span>\n        </a>\n      </div>\n    </header>\n\n    <div id=\"conn-banner\" class=\"conn-banner\" role=\"alert\" hidden></div>\n\n    <div class=\"rail\">\n      <nav id=\"nav\" class=\"nav\" aria-label=\"Sections\">\n        <ul class=\"nav-list\">\n          <li class=\"nav-item\">\n            <a class=\"nav-link\" href=\"#pulse\" data-view=\"pulse\" aria-current=\"page\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 12h4l2.5-6 4 12 2.5-6h5\"/></svg>\n              <span class=\"nav-label\">Pulse</span>\n            </a>\n          </li>\n          <li class=\"nav-item\">\n            <a class=\"nav-link\" href=\"#logs\" data-view=\"logs\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 7h16M4 12h16M4 17h9\"/></svg>\n              <span class=\"nav-label\">Logs</span>\n            </a>\n          </li>\n          <li class=\"nav-item\">\n            <a class=\"nav-link\" href=\"#network\" data-view=\"network\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M3.5 12h17M12 3.5c2.8 2.4 2.8 14.6 0 17M12 3.5c-2.8 2.4-2.8 14.6 0 17\"/></svg>\n              <span class=\"nav-label\">Network</span>\n            </a>\n          </li>\n          <li class=\"nav-item\">\n            <a class=\"nav-link\" href=\"#processes\" data-view=\"processes\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"7\" y=\"7\" width=\"10\" height=\"10\" rx=\"2\"/><path d=\"M9.5 3.5V7M14.5 3.5V7M9.5 17v3.5M14.5 17v3.5M3.5 9.5H7M3.5 14.5H7M17 9.5h3.5M17 14.5h3.5\"/></svg>\n              <span class=\"nav-label\">Processes</span>\n            </a>\n          </li>\n          <li class=\"nav-item\">\n            <a class=\"nav-link\" href=\"#databases\" data-view=\"databases\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><ellipse cx=\"12\" cy=\"6\" rx=\"7.5\" ry=\"3\"/><path d=\"M4.5 6v12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3V6\"/><path d=\"M4.5 12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3\"/></svg>\n              <span class=\"nav-label\">Databases</span>\n            </a>\n          </li>\n          <li class=\"nav-item nav-item-about\">\n            <a class=\"nav-link nav-link-about\" href=\"#about\" data-view=\"about\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 11v5.5\"/><circle cx=\"12\" cy=\"7.7\" r=\"0.9\" fill=\"currentColor\" stroke=\"none\"/></svg>\n              <span class=\"nav-label\">About</span>\n            </a>\n          </li>\n        </ul>\n      </nav>\n    </div>\n\n    <main id=\"main\" class=\"main\" tabindex=\"-1\">\n      <noscript>\n        <p class=\"noscript\">mothlight needs JavaScript to show live data. The raw snapshot is still available at <a href=\"/api/snapshot\">/api/snapshot</a>.</p>\n      </noscript>\n\n      <!-- Pulse -->\n      <section id=\"view-pulse\" class=\"view\" aria-labelledby=\"pulse-title\">\n        <header class=\"view-head\">\n          <h2 id=\"pulse-title\" class=\"view-title\">Pulse</h2>\n          <p class=\"view-lede\">A calm read on this host: whether anything is wrong right now, and where to look.</p>\n        </header>\n\n        <div class=\"headline-block\">\n          <p id=\"headline\" class=\"headline\">Hold a light up to your server.</p>\n          <p id=\"headline-sub\" class=\"headline-sub\">Waiting for the first snapshot from this host.</p>\n        </div>\n\n        <div class=\"stat-grid\" role=\"group\" aria-label=\"Key numbers\">\n          <article id=\"stat-cpu\" class=\"stat-tile stat-tile-cpu\" data-metric=\"cpu\" aria-labelledby=\"stat-cpu-label\">\n            <h3 id=\"stat-cpu-label\" class=\"stat-label\">CPU</h3>\n            <p class=\"stat-value\">—</p>\n            <p class=\"stat-sub\">Waiting for data</p>\n            <canvas class=\"spark\" width=\"240\" height=\"44\" aria-hidden=\"true\"></canvas>\n          </article>\n          <article id=\"stat-mem\" class=\"stat-tile stat-tile-mem\" data-metric=\"mem\" aria-labelledby=\"stat-mem-label\">\n            <h3 id=\"stat-mem-label\" class=\"stat-label\">Memory</h3>\n            <p class=\"stat-value\">—</p>\n            <p class=\"stat-sub\">Waiting for data</p>\n            <canvas class=\"spark\" width=\"240\" height=\"44\" aria-hidden=\"true\"></canvas>\n          </article>\n          <article id=\"stat-disk\" class=\"stat-tile stat-tile-disk\" data-metric=\"disk\" aria-labelledby=\"stat-disk-label\">\n            <h3 id=\"stat-disk-label\" class=\"stat-label\">Disk</h3>\n            <p class=\"stat-value\">—</p>\n            <p class=\"stat-sub\">Waiting for data</p>\n            <canvas class=\"spark\" width=\"240\" height=\"44\" aria-hidden=\"true\"></canvas>\n          </article>\n          <article id=\"stat-net\" class=\"stat-tile stat-tile-net\" data-metric=\"net\" aria-labelledby=\"stat-net-label\">\n            <h3 id=\"stat-net-label\" class=\"stat-label\">Network</h3>\n            <p class=\"stat-value\">—</p>\n            <p class=\"stat-sub\">Waiting for data</p>\n            <canvas class=\"spark\" width=\"240\" height=\"44\" aria-hidden=\"true\"></canvas>\n          </article>\n        </div>\n\n        <div class=\"pulse-grid\">\n          <article class=\"card insights-card\" aria-labelledby=\"insights-title\">\n            <header class=\"card-head\">\n              <h3 id=\"insights-title\" class=\"card-title\">Observations</h3>\n              <span class=\"count-badge\" id=\"insight-count\">0</span>\n            </header>\n            <ul id=\"insight-list\" class=\"insight-list\">\n              <li class=\"placeholder\">Reading the first snapshot…</li>\n            </ul>\n          </article>\n\n          <div class=\"pulse-side\">\n            <article class=\"card pulse-card\" aria-labelledby=\"pulse-ports-title\">\n              <header class=\"card-head\">\n                <h3 id=\"pulse-ports-title\" class=\"card-title\">Listening ports</h3>\n                <a class=\"card-link\" href=\"#network\" data-view=\"network\">Network</a>\n              </header>\n              <div id=\"pulse-ports\" class=\"pulse-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n            </article>\n            <article class=\"card pulse-card\" aria-labelledby=\"pulse-processes-title\">\n              <header class=\"card-head\">\n                <h3 id=\"pulse-processes-title\" class=\"card-title\">Busiest processes</h3>\n                <a class=\"card-link\" href=\"#processes\" data-view=\"processes\">Processes</a>\n              </header>\n              <div id=\"pulse-processes\" class=\"pulse-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n            </article>\n            <article class=\"card pulse-card\" aria-labelledby=\"pulse-dbs-title\">\n              <header class=\"card-head\">\n                <h3 id=\"pulse-dbs-title\" class=\"card-title\">Databases</h3>\n                <a class=\"card-link\" href=\"#databases\" data-view=\"databases\">Databases</a>\n              </header>\n              <div id=\"pulse-dbs\" class=\"pulse-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n            </article>\n          </div>\n        </div>\n      </section>\n\n      <!-- Logs -->\n      <section id=\"view-logs\" class=\"view\" aria-labelledby=\"logs-title\" hidden>\n        <header class=\"view-head\">\n          <h2 id=\"logs-title\" class=\"view-title\">Logs</h2>\n          <p class=\"view-lede\">Lines from the files mothlight is following, newest at the bottom.</p>\n        </header>\n\n        <div class=\"log-toolbar\" role=\"search\" aria-label=\"Filter log lines\">\n          <div class=\"field\">\n            <label class=\"field-label\" for=\"log-filter-level\">Level</label>\n            <select id=\"log-filter-level\" class=\"select\">\n              <option value=\"\" selected>All levels</option>\n              <option value=\"error\">Error</option>\n              <option value=\"warn\">Warn</option>\n              <option value=\"info\">Info</option>\n              <option value=\"debug\">Debug</option>\n              <option value=\"plain\">Plain</option>\n            </select>\n          </div>\n          <div class=\"field\">\n            <label class=\"field-label\" for=\"log-filter-source\">Source</label>\n            <select id=\"log-filter-source\" class=\"select\">\n              <option value=\"\" selected>All sources</option>\n            </select>\n          </div>\n          <div class=\"field field-search\">\n            <label class=\"field-label\" for=\"log-search\">Search</label>\n            <input id=\"log-search\" class=\"input\" type=\"search\" placeholder=\"Filter by text\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\">\n          </div>\n          <button type=\"button\" id=\"log-clear\" class=\"btn btn-quiet log-clear\">Clear view</button>\n        </div>\n\n        <div class=\"log-bar\">\n          <div id=\"log-counts\" class=\"log-counts\" role=\"group\" aria-label=\"Line counts in this view\">\n            <span class=\"count-pill is-error\"><span class=\"count-label\">Errors</span> <span class=\"count-num\" id=\"count-error\">0</span></span>\n            <span class=\"count-pill is-warn\"><span class=\"count-label\">Warns</span> <span class=\"count-num\" id=\"count-warn\">0</span></span>\n            <span class=\"count-pill is-info\"><span class=\"count-label\">Info</span> <span class=\"count-num\" id=\"count-info\">0</span></span>\n            <span class=\"count-pill is-total\"><span class=\"count-label\">Total</span> <span class=\"count-num\" id=\"count-total\">0</span></span>\n          </div>\n          <p class=\"log-hint\">Newest lines stay at the bottom.</p>\n        </div>\n\n        <div class=\"log-panel card\">\n          <ol id=\"log-list\" class=\"log-list\" aria-label=\"Log lines\" tabindex=\"0\"></ol>\n          <p id=\"log-empty\" class=\"empty log-empty\">No log lines yet. New lines will appear here as the files grow.</p>\n        </div>\n      </section>\n\n      <!-- Network -->\n      <section id=\"view-network\" class=\"view\" aria-labelledby=\"network-title\" hidden>\n        <header class=\"view-head\">\n          <h2 id=\"network-title\" class=\"view-title\">Network</h2>\n          <p class=\"view-lede\">Listening ports, open connections and traffic on this host.</p>\n        </header>\n\n        <div class=\"card-grid\">\n          <article class=\"card\" aria-labelledby=\"net-ports-title\">\n            <header class=\"card-head\">\n              <h3 id=\"net-ports-title\" class=\"card-title\">Listening ports</h3>\n              <p class=\"card-note\">Sockets waiting for connections</p>\n            </header>\n            <div id=\"net-ports\" class=\"data-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n          </article>\n\n          <article class=\"card\" aria-labelledby=\"net-conn-title\">\n            <header class=\"card-head\">\n              <h3 id=\"net-conn-title\" class=\"card-title\">Connections</h3>\n              <p class=\"card-note\">TCP and UDP sockets seen on this host</p>\n            </header>\n            <div id=\"net-conn-summary\" class=\"data-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n          </article>\n        </div>\n\n        <article class=\"card\" aria-labelledby=\"net-ifaces-title\">\n          <header class=\"card-head\">\n            <h3 id=\"net-ifaces-title\" class=\"card-title\">Interfaces</h3>\n            <p class=\"card-note\">Addresses and traffic per network interface</p>\n          </header>\n          <div id=\"net-ifaces\" class=\"data-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n        </article>\n\n        <article class=\"card\" aria-labelledby=\"net-remotes-title\">\n          <header class=\"card-head\">\n            <h3 id=\"net-remotes-title\" class=\"card-title\">Top remote peers</h3>\n            <p class=\"card-note\">Where most established connections come from</p>\n          </header>\n          <div id=\"net-remotes\" class=\"data-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n        </article>\n      </section>\n\n      <!-- Processes -->\n      <section id=\"view-processes\" class=\"view\" aria-labelledby=\"processes-title\" hidden>\n        <header class=\"view-head\">\n          <h2 id=\"processes-title\" class=\"view-title\">Processes</h2>\n          <p class=\"view-lede\">The busiest processes on this host right now, highest CPU first.</p>\n        </header>\n\n        <div class=\"card table-card\">\n          <div class=\"table-wrap\" role=\"region\" aria-label=\"Process table\" tabindex=\"0\">\n            <table id=\"proc-table\" class=\"table proc-table\">\n              <caption class=\"sr-only\">Top processes by CPU, up to 15 rows</caption>\n              <thead>\n                <tr>\n                  <th scope=\"col\" class=\"col-num\">PID</th>\n                  <th scope=\"col\">Process</th>\n                  <th scope=\"col\">User</th>\n                  <th scope=\"col\" class=\"col-num\">CPU</th>\n                  <th scope=\"col\" class=\"col-num\">Memory</th>\n                  <th scope=\"col\" class=\"col-num\">RSS</th>\n                  <th scope=\"col\" class=\"col-num\">Elapsed</th>\n                  <th scope=\"col\">Command</th>\n                </tr>\n              </thead>\n              <tbody id=\"proc-rows\"></tbody>\n            </table>\n            <p id=\"proc-empty\" class=\"empty\">Waiting for process data…</p>\n          </div>\n        </div>\n\n        <p id=\"proc-note\" class=\"note\">Showing the 15 busiest processes. A dash means the value is not available on this platform; CPU can pass 100% on multi-core hosts.</p>\n      </section>\n\n      <!-- Databases -->\n      <section id=\"view-databases\" class=\"view\" aria-labelledby=\"databases-title\" hidden>\n        <header class=\"view-head\">\n          <h2 id=\"databases-title\" class=\"view-title\">Databases</h2>\n          <p class=\"view-lede\">SQLite files opened read-only: size, write-ahead log and tables.</p>\n        </header>\n\n        <div id=\"db-list\" class=\"db-list\"></div>\n        <p id=\"db-empty\" class=\"empty db-empty\">No SQLite databases are being watched. Start mothlight with <code>--db</code> and a path to a database file to see it here.</p>\n      </section>\n\n      <!-- About -->\n      <section id=\"view-about\" class=\"view\" aria-labelledby=\"about-title\" hidden>\n        <header class=\"view-head\">\n          <h2 id=\"about-title\" class=\"view-title\">About</h2>\n          <p class=\"view-lede\">Hold a light up to your server.</p>\n        </header>\n\n        <div id=\"about-content\" class=\"prose card\">\n          <p>mothlight is one small file you can run on a server. It opens a calm page that shows what the machine is doing right now — live logs, listening ports, connections, CPU, memory, disks, processes and SQLite files — so you can tell whether anything is wrong and where to look.</p>\n          <h3>What it reads</h3>\n          <ul>\n            <li><strong>Logs</strong> — lines from the files you point it at, tagged by level and source.</li>\n            <li><strong>Network</strong> — listening sockets, connection counts, interfaces and traffic rates.</li>\n            <li><strong>System</strong> — CPU, memory, swap, load, uptime, disks and temperatures.</li>\n            <li><strong>Processes</strong> — the 15 busiest processes, highest CPU first.</li>\n            <li><strong>Databases</strong> — SQLite size, write-ahead log and table row counts.</li>\n            <li><strong>Observations</strong> — plain-language notes from fixed rules, gathered on the Pulse view.</li>\n          </ul>\n          <h3>What it never does</h3>\n          <ul>\n            <li>It never writes to your logs or databases. SQLite files are opened read-only.</li>\n            <li>It keeps no accounts, sends no telemetry and loads nothing from other sites.</li>\n            <li>It listens on <code>127.0.0.1</code> by default. Exposing it to a network requires a token.</li>\n            <li>Its observations come from fixed rules in the source you can read, not from guesswork.</li>\n          </ul>\n        </div>\n\n        <p class=\"about-meta\">mothlight <span id=\"version-text\" class=\"version\">—</span> · <a href=\"https://github.com/k1yr5/mothlight\" rel=\"noopener noreferrer\">github.com/k1yr5/mothlight</a></p>\n      </section>\n    </main>\n\n    <footer class=\"footer\">\n      <p class=\"footer-line\">mothlight · hold a light up to your server · read-only, local by default</p>\n    </footer>\n  </div>\n\n  <template id=\"tpl-empty\">\n    <p class=\"empty\">Nothing to show right now.</p>\n  </template>\n</body>\n</html>\n","css":"","js":"","icon":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" width=\"64\" height=\"64\">\n  <title>mothlight</title>\n  <g transform=\"translate(-4 1.4)\">\n    <path d=\"M38.5 38.5H42M27 50v3.5M15.5 38.5H12M27 27v-3.5M35.1 30.4l2.5-2.5M35.1 46.6l2.5 2.5M18.9 46.6l-2.5 2.5M18.9 30.4l-2.5-2.5\" fill=\"none\" stroke=\"#F2B13C\" stroke-width=\"3.6\" stroke-linecap=\"round\"/>\n    <circle cx=\"27\" cy=\"38.5\" r=\"7\" fill=\"#F2B13C\" stroke=\"#0E1116\" stroke-width=\"2\"/>\n    <g transform=\"rotate(15 44 18)\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n      <path d=\"M43 16.5 29 11 35 24.5 43.5 20Z\" fill=\"#ECE6DA\" stroke=\"#0E1116\" stroke-width=\"3\"/>\n      <path d=\"M45 16.5 59 11 53 24.5 44.5 20Z\" fill=\"#ECE6DA\" stroke=\"#0E1116\" stroke-width=\"3\"/>\n      <path d=\"M44 13.6V19.6\" fill=\"none\" stroke=\"#F2B13C\" stroke-width=\"3.2\"/>\n      <circle cx=\"44\" cy=\"11.6\" r=\"2.5\" fill=\"#F2B13C\" stroke=\"#0E1116\" stroke-width=\"1.5\"/>\n    </g>\n  </g>\n</svg>\n"};
+module.exports = {"html":"<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta name=\"color-scheme\" content=\"dark\">\n  <meta name=\"theme-color\" content=\"#0E1116\">\n  <meta name=\"description\" content=\"Hold a light up to your server: live logs, ports, processes and SQLite files in one calm page.\">\n  <title>mothlight — hold a light up to your server</title>\n  <link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/icon.svg\">\n  <link rel=\"stylesheet\" href=\"/assets/app.css\">\n  <script src=\"/assets/app.js\" defer></script>\n</head>\n<body>\n  <a class=\"skip-link\" href=\"#main\">Skip to main content</a>\n\n  <div id=\"app\" class=\"app\">\n    <header class=\"topbar\" role=\"banner\">\n      <div class=\"topbar-brand\">\n        <h1 class=\"brand\">\n          <a class=\"brand-link\" href=\"#pulse\" data-view=\"pulse\" aria-label=\"mothlight — Pulse\">\n            <img id=\"brand-mark\" class=\"brand-mark\" src=\"/assets/icon.svg\" alt=\"\" width=\"32\" height=\"32\">\n            <span class=\"brand-word\">mothlight</span>\n          </a>\n        </h1>\n      </div>\n\n      <div class=\"topbar-status\">\n        <span class=\"chip chip-host\"><span class=\"chip-key\">host</span> <span class=\"chip-val\" id=\"host-chip\">—</span></span>\n        <span class=\"chip chip-mode\"><span class=\"chip-key\">mode</span> <span class=\"chip-val\" id=\"mode-chip\">—</span></span>\n        <span class=\"live\" id=\"live-indicator\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\">\n          <span class=\"live-dot\" id=\"live-dot\" aria-hidden=\"true\"></span>\n          <span class=\"live-label\" id=\"live-label\">Connecting</span>\n        </span>\n        <span class=\"updated\"><span class=\"updated-key\">updated</span> <span class=\"updated-at\" id=\"updated-at\">—</span></span>\n      </div>\n\n      <div class=\"topbar-actions\">\n        <button type=\"button\" id=\"btn-pause\" class=\"btn btn-quiet\" aria-pressed=\"false\">Pause</button>\n        <a class=\"about-link\" href=\"#about\" data-view=\"about\" aria-label=\"About mothlight\">\n          <svg class=\"icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 11v5.5\"/><circle cx=\"12\" cy=\"7.7\" r=\"0.9\" fill=\"currentColor\" stroke=\"none\"/></svg>\n          <span class=\"about-link-label\">About</span>\n        </a>\n      </div>\n    </header>\n\n    <div id=\"conn-banner\" class=\"conn-banner\" role=\"alert\" hidden></div>\n\n    <div class=\"rail\">\n      <nav id=\"nav\" class=\"nav\" aria-label=\"Sections\">\n        <ul class=\"nav-list\">\n          <li class=\"nav-item\">\n            <a class=\"nav-link\" href=\"#pulse\" data-view=\"pulse\" aria-current=\"page\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 12h4l2.5-6 4 12 2.5-6h5\"/></svg>\n              <span class=\"nav-label\">Pulse</span>\n            </a>\n          </li>\n          <li class=\"nav-item\">\n            <a class=\"nav-link\" href=\"#logs\" data-view=\"logs\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 7h16M4 12h16M4 17h9\"/></svg>\n              <span class=\"nav-label\">Logs</span>\n            </a>\n          </li>\n          <li class=\"nav-item\">\n            <a class=\"nav-link\" href=\"#network\" data-view=\"network\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M3.5 12h17M12 3.5c2.8 2.4 2.8 14.6 0 17M12 3.5c-2.8 2.4-2.8 14.6 0 17\"/></svg>\n              <span class=\"nav-label\">Network</span>\n            </a>\n          </li>\n          <li class=\"nav-item\">\n            <a class=\"nav-link\" href=\"#processes\" data-view=\"processes\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"7\" y=\"7\" width=\"10\" height=\"10\" rx=\"2\"/><path d=\"M9.5 3.5V7M14.5 3.5V7M9.5 17v3.5M14.5 17v3.5M3.5 9.5H7M3.5 14.5H7M17 9.5h3.5M17 14.5h3.5\"/></svg>\n              <span class=\"nav-label\">Processes</span>\n            </a>\n          </li>\n          <li class=\"nav-item\">\n            <a class=\"nav-link\" href=\"#databases\" data-view=\"databases\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><ellipse cx=\"12\" cy=\"6\" rx=\"7.5\" ry=\"3\"/><path d=\"M4.5 6v12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3V6\"/><path d=\"M4.5 12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3\"/></svg>\n              <span class=\"nav-label\">Databases</span>\n            </a>\n          </li>\n          <li class=\"nav-item nav-item-about\">\n            <a class=\"nav-link nav-link-about\" href=\"#about\" data-view=\"about\">\n              <svg class=\"icon nav-icon\" viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" aria-hidden=\"true\" focusable=\"false\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 11v5.5\"/><circle cx=\"12\" cy=\"7.7\" r=\"0.9\" fill=\"currentColor\" stroke=\"none\"/></svg>\n              <span class=\"nav-label\">About</span>\n            </a>\n          </li>\n        </ul>\n      </nav>\n    </div>\n\n    <main id=\"main\" class=\"main\" tabindex=\"-1\">\n      <noscript>\n        <p class=\"noscript\">mothlight needs JavaScript to show live data. The raw snapshot is still available at <a href=\"/api/snapshot\">/api/snapshot</a>.</p>\n      </noscript>\n\n      <!-- Pulse -->\n      <section id=\"view-pulse\" class=\"view\" aria-labelledby=\"pulse-title\">\n        <header class=\"view-head\">\n          <h2 id=\"pulse-title\" class=\"view-title\">Pulse</h2>\n          <p class=\"view-lede\">A calm read on this host: whether anything is wrong right now, and where to look.</p>\n        </header>\n\n        <div class=\"headline-block\">\n          <p id=\"headline\" class=\"headline\">Hold a light up to your server.</p>\n          <p id=\"headline-sub\" class=\"headline-sub\">Waiting for the first snapshot from this host.</p>\n        </div>\n\n        <div class=\"stat-grid\" role=\"group\" aria-label=\"Key numbers\">\n          <article id=\"stat-cpu\" class=\"stat-tile stat-tile-cpu\" data-metric=\"cpu\" aria-labelledby=\"stat-cpu-label\">\n            <h3 id=\"stat-cpu-label\" class=\"stat-label\">CPU</h3>\n            <p class=\"stat-value\">—</p>\n            <p class=\"stat-sub\">Waiting for data</p>\n            <canvas class=\"spark\" width=\"240\" height=\"44\" aria-hidden=\"true\"></canvas>\n          </article>\n          <article id=\"stat-mem\" class=\"stat-tile stat-tile-mem\" data-metric=\"mem\" aria-labelledby=\"stat-mem-label\">\n            <h3 id=\"stat-mem-label\" class=\"stat-label\">Memory</h3>\n            <p class=\"stat-value\">—</p>\n            <p class=\"stat-sub\">Waiting for data</p>\n            <canvas class=\"spark\" width=\"240\" height=\"44\" aria-hidden=\"true\"></canvas>\n          </article>\n          <article id=\"stat-disk\" class=\"stat-tile stat-tile-disk\" data-metric=\"disk\" aria-labelledby=\"stat-disk-label\">\n            <h3 id=\"stat-disk-label\" class=\"stat-label\">Disk</h3>\n            <p class=\"stat-value\">—</p>\n            <p class=\"stat-sub\">Waiting for data</p>\n            <canvas class=\"spark\" width=\"240\" height=\"44\" aria-hidden=\"true\"></canvas>\n          </article>\n          <article id=\"stat-net\" class=\"stat-tile stat-tile-net\" data-metric=\"net\" aria-labelledby=\"stat-net-label\">\n            <h3 id=\"stat-net-label\" class=\"stat-label\">Network</h3>\n            <p class=\"stat-value\">—</p>\n            <p class=\"stat-sub\">Waiting for data</p>\n            <canvas class=\"spark\" width=\"240\" height=\"44\" aria-hidden=\"true\"></canvas>\n          </article>\n        </div>\n\n        <div class=\"pulse-grid\">\n          <article class=\"card insights-card\" aria-labelledby=\"insights-title\">\n            <header class=\"card-head\">\n              <h3 id=\"insights-title\" class=\"card-title\">Observations</h3>\n              <span class=\"count-badge\" id=\"insight-count\">0</span>\n            </header>\n            <ul id=\"insight-list\" class=\"insight-list\">\n              <li class=\"placeholder\">Reading the first snapshot…</li>\n            </ul>\n          </article>\n\n          <div class=\"pulse-side\">\n            <article class=\"card pulse-card\" aria-labelledby=\"pulse-ports-title\">\n              <header class=\"card-head\">\n                <h3 id=\"pulse-ports-title\" class=\"card-title\">Listening ports</h3>\n                <a class=\"card-link\" href=\"#network\" data-view=\"network\">Network</a>\n              </header>\n              <div id=\"pulse-ports\" class=\"pulse-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n            </article>\n            <article class=\"card pulse-card\" aria-labelledby=\"pulse-processes-title\">\n              <header class=\"card-head\">\n                <h3 id=\"pulse-processes-title\" class=\"card-title\">Busiest processes</h3>\n                <a class=\"card-link\" href=\"#processes\" data-view=\"processes\">Processes</a>\n              </header>\n              <div id=\"pulse-processes\" class=\"pulse-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n            </article>\n            <article class=\"card pulse-card\" aria-labelledby=\"pulse-dbs-title\">\n              <header class=\"card-head\">\n                <h3 id=\"pulse-dbs-title\" class=\"card-title\">Databases</h3>\n                <a class=\"card-link\" href=\"#databases\" data-view=\"databases\">Databases</a>\n              </header>\n              <div id=\"pulse-dbs\" class=\"pulse-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n            </article>\n          </div>\n        </div>\n      </section>\n\n      <!-- Logs -->\n      <section id=\"view-logs\" class=\"view\" aria-labelledby=\"logs-title\" hidden>\n        <header class=\"view-head\">\n          <h2 id=\"logs-title\" class=\"view-title\">Logs</h2>\n          <p class=\"view-lede\">Lines from the files mothlight is following, newest at the bottom.</p>\n        </header>\n\n        <div class=\"log-toolbar\" role=\"search\" aria-label=\"Filter log lines\">\n          <div class=\"field\">\n            <label class=\"field-label\" for=\"log-filter-level\">Level</label>\n            <select id=\"log-filter-level\" class=\"select\">\n              <option value=\"\" selected>All levels</option>\n              <option value=\"error\">Error</option>\n              <option value=\"warn\">Warn</option>\n              <option value=\"info\">Info</option>\n              <option value=\"debug\">Debug</option>\n              <option value=\"plain\">Plain</option>\n            </select>\n          </div>\n          <div class=\"field\">\n            <label class=\"field-label\" for=\"log-filter-source\">Source</label>\n            <select id=\"log-filter-source\" class=\"select\">\n              <option value=\"\" selected>All sources</option>\n            </select>\n          </div>\n          <div class=\"field field-search\">\n            <label class=\"field-label\" for=\"log-search\">Search</label>\n            <input id=\"log-search\" class=\"input\" type=\"search\" placeholder=\"Filter by text\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\">\n          </div>\n          <button type=\"button\" id=\"log-clear\" class=\"btn btn-quiet log-clear\">Clear view</button>\n        </div>\n\n        <div class=\"log-bar\">\n          <div id=\"log-counts\" class=\"log-counts\" role=\"group\" aria-label=\"Line counts in this view\">\n            <span class=\"count-pill is-error\"><span class=\"count-label\">Errors</span> <span class=\"count-num\" id=\"count-error\">0</span></span>\n            <span class=\"count-pill is-warn\"><span class=\"count-label\">Warns</span> <span class=\"count-num\" id=\"count-warn\">0</span></span>\n            <span class=\"count-pill is-info\"><span class=\"count-label\">Info</span> <span class=\"count-num\" id=\"count-info\">0</span></span>\n            <span class=\"count-pill is-total\"><span class=\"count-label\">Total</span> <span class=\"count-num\" id=\"count-total\">0</span></span>\n          </div>\n          <p class=\"log-hint\">Newest lines stay at the bottom.</p>\n        </div>\n\n        <div class=\"log-panel card\">\n          <ol id=\"log-list\" class=\"log-list\" aria-label=\"Log lines\" tabindex=\"0\"></ol>\n          <p id=\"log-empty\" class=\"empty log-empty\">No log lines yet. New lines will appear here as the files grow.</p>\n        </div>\n      </section>\n\n      <!-- Network -->\n      <section id=\"view-network\" class=\"view\" aria-labelledby=\"network-title\" hidden>\n        <header class=\"view-head\">\n          <h2 id=\"network-title\" class=\"view-title\">Network</h2>\n          <p class=\"view-lede\">Listening ports, open connections and traffic on this host.</p>\n        </header>\n\n        <div class=\"card-grid\">\n          <article class=\"card\" aria-labelledby=\"net-ports-title\">\n            <header class=\"card-head\">\n              <h3 id=\"net-ports-title\" class=\"card-title\">Listening ports</h3>\n              <p class=\"card-note\">Sockets waiting for connections</p>\n            </header>\n            <div id=\"net-ports\" class=\"data-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n          </article>\n\n          <article class=\"card\" aria-labelledby=\"net-conn-title\">\n            <header class=\"card-head\">\n              <h3 id=\"net-conn-title\" class=\"card-title\">Connections</h3>\n              <p class=\"card-note\">TCP and UDP sockets seen on this host</p>\n            </header>\n            <div id=\"net-conn-summary\" class=\"data-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n          </article>\n        </div>\n\n        <article class=\"card\" aria-labelledby=\"net-ifaces-title\">\n          <header class=\"card-head\">\n            <h3 id=\"net-ifaces-title\" class=\"card-title\">Interfaces</h3>\n            <p class=\"card-note\">Addresses and traffic per network interface</p>\n          </header>\n          <div id=\"net-ifaces\" class=\"data-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n        </article>\n\n        <article class=\"card\" aria-labelledby=\"net-remotes-title\">\n          <header class=\"card-head\">\n            <h3 id=\"net-remotes-title\" class=\"card-title\">Top remote peers</h3>\n            <p class=\"card-note\">Where most established connections come from</p>\n          </header>\n          <div id=\"net-remotes\" class=\"data-slot\"><p class=\"placeholder\">Waiting for data…</p></div>\n        </article>\n      </section>\n\n      <!-- Processes -->\n      <section id=\"view-processes\" class=\"view\" aria-labelledby=\"processes-title\" hidden>\n        <header class=\"view-head\">\n          <h2 id=\"processes-title\" class=\"view-title\">Processes</h2>\n          <p class=\"view-lede\">The busiest processes on this host right now, highest CPU first.</p>\n        </header>\n\n        <div class=\"card table-card\">\n          <div class=\"table-wrap\" role=\"region\" aria-label=\"Process table\" tabindex=\"0\">\n            <table id=\"proc-table\" class=\"table proc-table\">\n              <caption class=\"sr-only\">Top processes by CPU, up to 15 rows</caption>\n              <thead>\n                <tr>\n                  <th scope=\"col\" class=\"col-num\">PID</th>\n                  <th scope=\"col\">Process</th>\n                  <th scope=\"col\">User</th>\n                  <th scope=\"col\" class=\"col-num\">CPU</th>\n                  <th scope=\"col\" class=\"col-num\">Memory</th>\n                  <th scope=\"col\" class=\"col-num\">RSS</th>\n                  <th scope=\"col\" class=\"col-num\">Elapsed</th>\n                  <th scope=\"col\">Command</th>\n                </tr>\n              </thead>\n              <tbody id=\"proc-rows\"></tbody>\n            </table>\n            <p id=\"proc-empty\" class=\"empty\">Waiting for process data…</p>\n          </div>\n        </div>\n\n        <p id=\"proc-note\" class=\"note\">Showing the 15 busiest processes. A dash means the value is not available on this platform; CPU can pass 100% on multi-core hosts.</p>\n      </section>\n\n      <!-- Databases -->\n      <section id=\"view-databases\" class=\"view\" aria-labelledby=\"databases-title\" hidden>\n        <header class=\"view-head\">\n          <h2 id=\"databases-title\" class=\"view-title\">Databases</h2>\n          <p class=\"view-lede\">SQLite files opened read-only: size, write-ahead log and tables.</p>\n        </header>\n\n        <div id=\"db-list\" class=\"db-list\"></div>\n        <p id=\"db-empty\" class=\"empty db-empty\">No SQLite databases are being watched. Start mothlight with <code>--db</code> and a path to a database file to see it here.</p>\n      </section>\n\n      <!-- About -->\n      <section id=\"view-about\" class=\"view\" aria-labelledby=\"about-title\" hidden>\n        <header class=\"view-head\">\n          <h2 id=\"about-title\" class=\"view-title\">About</h2>\n          <p class=\"view-lede\">Hold a light up to your server.</p>\n        </header>\n\n        <div id=\"about-content\" class=\"prose card\">\n          <p>mothlight is one small file you can run on a server. It opens a calm page that shows what the machine is doing right now — live logs, listening ports, connections, CPU, memory, disks, processes and SQLite files — so you can tell whether anything is wrong and where to look.</p>\n          <h3>What it reads</h3>\n          <ul>\n            <li><strong>Logs</strong> — lines from the files you point it at, tagged by level and source.</li>\n            <li><strong>Network</strong> — listening sockets, connection counts, interfaces and traffic rates.</li>\n            <li><strong>System</strong> — CPU, memory, swap, load, uptime, disks and temperatures.</li>\n            <li><strong>Processes</strong> — the 15 busiest processes, highest CPU first.</li>\n            <li><strong>Databases</strong> — SQLite size, write-ahead log and table row counts.</li>\n            <li><strong>Observations</strong> — plain-language notes from fixed rules, gathered on the Pulse view.</li>\n          </ul>\n          <h3>What it never does</h3>\n          <ul>\n            <li>It never writes to your logs or databases. SQLite files are opened read-only.</li>\n            <li>It keeps no accounts, sends no telemetry and loads nothing from other sites.</li>\n            <li>It listens on <code>127.0.0.1</code> by default. Exposing it to a network requires a token.</li>\n            <li>Its observations come from fixed rules in the source you can read, not from guesswork.</li>\n          </ul>\n        </div>\n\n        <p class=\"about-meta\">mothlight <span id=\"version-text\" class=\"version\">—</span> · <a href=\"https://github.com/k1yr5/mothlight\" rel=\"noopener noreferrer\">github.com/k1yr5/mothlight</a></p>\n      </section>\n    </main>\n\n    <footer class=\"footer\">\n      <p class=\"footer-line\">mothlight · hold a light up to your server · read-only, local by default</p>\n    </footer>\n  </div>\n\n  <template id=\"tpl-empty\">\n    <p class=\"empty\">Nothing to show right now.</p>\n  </template>\n</body>\n</html>\n","css":"","js":"/* mothlight client app — classic script, loaded with defer. No modules, no dependencies.\n * Connects to /api/stream (SSE), keeps a bounded log ring, and renders every view from\n * the latest snapshot. All dynamic text goes through textContent / DOM APIs. */\n(function () {\n  \"use strict\";\n\n  var MAX_LOGS = 1500;\n  var VIEWS = [\"pulse\", \"logs\", \"network\", \"processes\", \"databases\", \"about\"];\n  var LEVELS = [\"error\", \"warn\", \"info\", \"debug\", \"plain\"];\n  var DASH = \"\\u2014\";\n  var COLORS = { amber: \"#F2B13C\", moss: \"#84BE8F\", coral: \"#E2725B\", sky: \"#7FB3D5\" };\n  var NET_PORT_COLS = [\"Address\", \"Proto\", \"Access\", \"Process\", \"PID\"];\n  var PROC_COLS = [\"PID\", \"Name\", \"User\", \"CPU %\", \"Memory %\", \"RSS\", \"Elapsed\", \"Command\"];\n  var CLI_EXAMPLES = [\n    \"# follow specific log files\",\n    \"node mothlight.js --logs /var/log/nginx/error.log,/srv/app/app.log\",\n    \"\",\n    \"# inspect SQLite databases (opened read-only)\",\n    \"node mothlight.js --db /srv/app/data/shop.sqlite\",\n    \"\",\n    \"# pick a port\",\n    \"node mothlight.js --port 8080\",\n    \"\",\n    \"# listen beyond localhost (a token is required)\",\n    'node mothlight.js --host 0.0.0.0 --token \"choose-a-secret\"',\n    \"\",\n    \"# try it with a simulated host\",\n    \"node mothlight.js --demo\",\n  ].join(\"\\n\");\n\n  // ---------- state ----------\n  var snapshot = null;\n  var logBuf = []; // { key, line }\n  var seenIds = new Set();\n  var localSeq = 0;\n  var pendingNew = 0;\n  var paused = false;\n  var conn = \"connecting\"; // connecting | live | down\n  var currentRoute = \"pulse\";\n  var query = \"\";\n  var sourceSig = \"\";\n  var logsRendered = false;\n  var logScroller = null;\n  var logRenderQueued = false;\n  var eventSource = null;\n  var reconnectTimer = null;\n  var sparkData = new Map();\n  var sparkObserver = null;\n  var observedSparks = new Set();\n\n  var intFmt = new Intl.NumberFormat(\"en-US\");\n\n  // ---------- formatting ----------\n  function isNum(v) {\n    return typeof v === \"number\" && isFinite(v);\n  }\n  function fmtInt(n) {\n    return isNum(n) ? intFmt.format(Math.round(n)) : DASH;\n  }\n  function fmtBytes(n) {\n    if (!isNum(n)) return DASH;\n    var neg = n < 0;\n    var v = Math.abs(n);\n    var units = [\"B\", \"KB\", \"MB\", \"GB\", \"TB\"];\n    if (v < 1024) return (neg ? \"-\" : \"\") + Math.round(v) + \" B\";\n    var i = 0;\n    while (v >= 1024 && i < units.length - 1) {\n      v /= 1024;\n      i++;\n    }\n    if (Number(v.toFixed(1)) >= 1024 && i < units.length - 1) {\n      v /= 1024;\n      i++;\n    }\n    return (neg ? \"-\" : \"\") + v.toFixed(1) + \" \" + units[i];\n  }\n  function fmtRate(n) {\n    return isNum(n) ? fmtBytes(n) + \"/s\" : DASH;\n  }\n  function fmtPct(n, digits) {\n    if (!isNum(n)) return DASH;\n    return n.toFixed(digits === undefined ? 0 : digits) + \"%\";\n  }\n  function fmtDuration(sec) {\n    if (!isNum(sec) || sec < 0) return DASH;\n    var s = Math.floor(sec);\n    var d = Math.floor(s / 86400);\n    var h = Math.floor((s % 86400) / 3600);\n    var m = Math.floor((s % 3600) / 60);\n    var ss = s % 60;\n    if (d > 0) return d + \"d \" + h + \"h\";\n    if (h > 0) return h + \"h \" + m + \"m\";\n    if (m > 0) return m + \"m \" + ss + \"s\";\n    return ss + \"s\";\n  }\n  function pad2(n) {\n    return n < 10 ? \"0\" + n : String(n);\n  }\n  function fmtTime(iso) {\n    if (!iso) return DASH;\n    var d = new Date(iso);\n    if (isNaN(d.getTime())) return DASH;\n    return pad2(d.getHours()) + \":\" + pad2(d.getMinutes()) + \":\" + pad2(d.getSeconds());\n  }\n  function fmtDateTime(iso) {\n    if (!iso) return DASH;\n    var d = new Date(iso);\n    if (isNaN(d.getTime())) return DASH;\n    return (\n      d.getFullYear() + \"-\" + pad2(d.getMonth() + 1) + \"-\" + pad2(d.getDate()) +\n      \" \" + pad2(d.getHours()) + \":\" + pad2(d.getMinutes()) + \":\" + pad2(d.getSeconds())\n    );\n  }\n  function fmtAgo(tMs, nowMs) {\n    var diff = Math.max(0, Math.round((nowMs - tMs) / 1000));\n    if (diff < 5) return \"just now\";\n    if (diff < 60) return diff + \"s ago\";\n    var m = Math.floor(diff / 60);\n    if (m < 60) return m + \"m ago\";\n    var h = Math.floor(m / 60);\n    if (h < 48) return h + \"h ago\";\n    return Math.floor(h / 24) + \"d ago\";\n  }\n  function txt(v) {\n    return v === null || v === undefined || v === \"\" ? DASH : String(v);\n  }\n  function fmtAddr(addr, port) {\n    var a = addr === null || addr === undefined || addr === \"\" ? \"*\" : String(addr);\n    if (!isNum(port)) return a;\n    if (a.indexOf(\":\") >= 0 && a.charAt(0) !== \"[\") return \"[\" + a + \"]:\" + port;\n    return a + \":\" + port;\n  }\n  function truncate(str, max) {\n    var s = String(str);\n    if (s.length <= max) return s;\n    return s.slice(0, max - 1) + \"\\u2026\";\n  }\n  function plural(n, one, many) {\n    return n === 1 ? one : many;\n  }\n\n  // ---------- DOM helpers ----------\n  function byId(id) {\n    return document.getElementById(id);\n  }\n  function el(tag, className, text) {\n    var node = document.createElement(tag);\n    if (className) node.className = className;\n    if (text !== undefined && text !== null) node.textContent = text;\n    return node;\n  }\n  function setText(id, value) {\n    var node = byId(id);\n    if (node) node.textContent = value;\n  }\n  function setHidden(node, hidden) {\n    if (node) node.hidden = Boolean(hidden);\n  }\n  function td(text, className) {\n    var cell = el(\"td\", className || null, text);\n    return cell;\n  }\n  function emptyRow(colspan, message) {\n    var tr = document.createElement(\"tr\");\n    var cell = td(message, \"empty\");\n    cell.colSpan = colspan;\n    tr.appendChild(cell);\n    return tr;\n  }\n  function safe(fn) {\n    try {\n      fn();\n    } catch (err) {\n      if (window.console && typeof console.error === \"function\") console.error(\"mothlight ui:\", err);\n    }\n  }\n  function readSelect(id) {\n    var node = byId(id);\n    return node && typeof node.value === \"string\" ? node.value : \"\";\n  }\n\n  // Returns the tbody to fill for a table-like container. Works whether the shell authored\n  // a full <table> (or a wrapper with one) or left an empty container.\n  function ensureTable(container, columns) {\n    if (!container) return null;\n    var tbody = null;\n    if (container.tagName === \"TBODY\") {\n      tbody = container;\n    } else {\n      var table = null;\n      if (container.tagName === \"TABLE\") table = container;\n      else table = container.querySelector(\"table\");\n      if (!table) {\n        table = el(\"table\", \"data-table\");\n        container.textContent = \"\";\n        container.appendChild(table);\n      }\n      var thead = table.querySelector(\"thead\");\n      if (!thead) {\n        thead = document.createElement(\"thead\");\n        table.insertBefore(thead, table.firstChild);\n      }\n      if (!thead.children.length) {\n        var hrow = document.createElement(\"tr\");\n        for (var i = 0; i < columns.length; i++) {\n          var th = el(\"th\", null, columns[i]);\n          th.scope = \"col\";\n          hrow.appendChild(th);\n        }\n        thead.appendChild(hrow);\n      }\n      tbody = table.querySelector(\"tbody\");\n      if (!tbody) {\n        tbody = document.createElement(\"tbody\");\n        table.appendChild(tbody);\n      }\n    }\n    return tbody;\n  }\n\n  // ---------- sparklines ----------\n  function rgba(hex, alpha) {\n    var h = String(hex || COLORS.amber).replace(\"#\", \"\");\n    if (h.length === 3) h = h.charAt(0) + h.charAt(0) + h.charAt(1) + h.charAt(1) + h.charAt(2) + h.charAt(2);\n    var n = parseInt(h, 16);\n    if (isNaN(n)) return \"rgba(242, 177, 60, \" + alpha + \")\";\n    return \"rgba(\" + ((n >> 16) & 255) + \", \" + ((n >> 8) & 255) + \", \" + (n & 255) + \", \" + alpha + \")\";\n  }\n  function drawSpark(canvas, values, color) {\n    if (!canvas || typeof canvas.getContext !== \"function\") return;\n    var w = canvas.clientWidth;\n    var h = canvas.clientHeight;\n    if (!w || !h) return; // hidden view: a resize observer draws it once it has a size\n    var dpr = window.devicePixelRatio || 1;\n    var pw = Math.max(1, Math.round(w * dpr));\n    var ph = Math.max(1, Math.round(h * dpr));\n    if (pw > 8192 || ph > 8192) return;\n    if (canvas.width !== pw) canvas.width = pw;\n    if (canvas.height !== ph) canvas.height = ph;\n    var ctx = canvas.getContext(\"2d\");\n    if (!ctx) return;\n    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);\n    ctx.clearRect(0, 0, w, h);\n    var data = [];\n    if (Array.isArray(values)) {\n      for (var i = 0; i < values.length; i++) if (isNum(values[i])) data.push(values[i]);\n    }\n    if (!data.length) return;\n    if (data.length === 1) data = [data[0], data[0]];\n    var min = Math.min.apply(null, data);\n    var max = Math.max.apply(null, data);\n    if (min > 0) min = 0;\n    if (max <= min) max = min + 1;\n    max = max * 1.08;\n    if (max <= min) max = min + 1;\n    var padTop = 3;\n    var padBottom = 2;\n    var innerH = Math.max(1, h - padTop - padBottom);\n    var xAt = function (idx) {\n      return (idx / (data.length - 1)) * w;\n    };\n    var yAt = function (v) {\n      return padTop + (1 - (v - min) / (max - min)) * innerH;\n    };\n    var fill = ctx.createLinearGradient(0, 0, 0, h);\n    fill.addColorStop(0, rgba(color, 0.28));\n    fill.addColorStop(1, rgba(color, 0.02));\n    ctx.beginPath();\n    ctx.moveTo(0, h);\n    for (var a = 0; a < data.length; a++) ctx.lineTo(xAt(a), yAt(data[a]));\n    ctx.lineTo(w, h);\n    ctx.closePath();\n    ctx.fillStyle = fill;\n    ctx.fill();\n    ctx.beginPath();\n    for (var b = 0; b < data.length; b++) {\n      var px = xAt(b);\n      var py = yAt(data[b]);\n      if (b === 0) ctx.moveTo(px, py);\n      else ctx.lineTo(px, py);\n    }\n    ctx.strokeStyle = color || COLORS.amber;\n    ctx.lineWidth = 1.75;\n    ctx.lineJoin = \"round\";\n    ctx.lineCap = \"round\";\n    ctx.stroke();\n  }\n  function setSpark(canvas, values, color) {\n    if (!canvas) return;\n    var clean = [];\n    if (Array.isArray(values)) {\n      for (var i = 0; i < values.length; i++) if (isNum(values[i])) clean.push(values[i]);\n    }\n    sparkData.set(canvas, { values: clean, color: color });\n    if (sparkObserver && !observedSparks.has(canvas)) {\n      observedSparks.add(canvas);\n      try {\n        sparkObserver.observe(canvas);\n      } catch (_) {\n        /* ignore */\n      }\n    }\n    drawSpark(canvas, clean, color);\n  }\n  function drawAllSparks() {\n    sparkData.forEach(function (entry, canvas) {\n      drawSpark(canvas, entry.values, entry.color);\n    });\n  }\n  function initSparkObserver() {\n    if (typeof ResizeObserver !== \"undefined\") {\n      sparkObserver = new ResizeObserver(function (entries) {\n        for (var i = 0; i < entries.length; i++) {\n          var target = entries[i].target;\n          var entry = sparkData.get(target);\n          if (entry) drawSpark(target, entry.values, entry.color);\n        }\n      });\n    }\n    var ids = [\"stat-cpu\", \"stat-mem\", \"stat-disk\", \"stat-net\"];\n    for (var i = 0; i < ids.length; i++) {\n      var tile = byId(ids[i]);\n      var canvas = tile ? tile.querySelector(\"canvas.spark\") : null;\n      if (!canvas) continue;\n      if (sparkObserver && !observedSparks.has(canvas)) {\n        observedSparks.add(canvas);\n        try {\n          sparkObserver.observe(canvas);\n        } catch (_) {\n          /* ignore */\n        }\n      }\n    }\n  }\n  function tileParts(id) {\n    var tile = byId(id);\n    if (!tile) return null;\n    return {\n      value: tile.querySelector(\".stat-value\"),\n      sub: tile.querySelector(\".stat-sub\"),\n      canvas: tile.querySelector(\"canvas.spark\"),\n    };\n  }\n\n  // ---------- header, connection state, pause ----------\n  function updateLive() {\n    var indicator = byId(\"live-indicator\");\n    if (indicator) {\n      indicator.dataset.state = conn;\n      indicator.classList.toggle(\"is-live\", conn === \"live\");\n      indicator.classList.toggle(\"is-down\", conn === \"down\");\n      indicator.classList.toggle(\"is-connecting\", conn === \"connecting\");\n    }\n    var dot = byId(\"live-dot\");\n    if (dot) {\n      dot.dataset.state = conn;\n      dot.classList.toggle(\"is-live\", conn === \"live\");\n      dot.classList.toggle(\"is-down\", conn === \"down\");\n    }\n    var label = byId(\"live-label\");\n    if (label) {\n      label.textContent = conn === \"live\" ? \"Live\" : conn === \"down\" ? \"Reconnecting\\u2026\" : \"Connecting\\u2026\";\n    }\n    var banner = byId(\"conn-banner\");\n    if (banner) {\n      var show = conn === \"down\";\n      if (show) banner.textContent = \"Connection lost \\u2014 retrying\\u2026\";\n      banner.hidden = !show;\n      banner.classList.toggle(\"is-visible\", show);\n    }\n  }\n  function setConn(state) {\n    conn = state;\n    updateLive();\n  }\n  function updatePauseButton() {\n    var btn = byId(\"btn-pause\");\n    if (!btn) return;\n    btn.textContent = paused ? \"Paused \\u00b7 \" + pendingNew + \" new\" : \"Pause\";\n    btn.setAttribute(\"aria-pressed\", paused ? \"true\" : \"false\");\n    btn.classList.toggle(\"is-paused\", paused);\n  }\n  function setPaused(next) {\n    paused = Boolean(next);\n    if (!paused) pendingNew = 0;\n    updatePauseButton();\n    if (!paused) safe(renderAll);\n  }\n  function initPause() {\n    var btn = byId(\"btn-pause\");\n    if (btn) {\n      btn.addEventListener(\"click\", function () {\n        setPaused(!paused);\n      });\n    }\n    updatePauseButton();\n  }\n  function updateUpdatedAt() {\n    var node = byId(\"updated-at\");\n    if (!node) return;\n    if (!snapshot) {\n      node.textContent = DASH;\n      return;\n    }\n    var meta = snapshot.meta || {};\n    var t = Date.parse(meta.now || \"\");\n    if (!isFinite(t)) {\n      node.textContent = DASH;\n      node.title = \"\";\n      return;\n    }\n    node.textContent = fmtAgo(t, Date.now());\n    node.title = fmtDateTime(meta.now) + \" (\" + String(meta.now) + \")\";\n  }\n  function tickAges() {\n    if (snapshot && !paused) updateUpdatedAt();\n  }\n  function renderHeader() {\n    if (!snapshot) return;\n    var meta = snapshot.meta || {};\n    var host = byId(\"host-chip\");\n    if (host) {\n      host.textContent = txt(meta.hostname);\n      host.title = meta.hostname ? \"host \" + String(meta.hostname) : \"\";\n    }\n    var mode = byId(\"mode-chip\");\n    if (mode) {\n      var m = meta.mode === \"demo\" ? \"demo\" : meta.mode === \"live\" ? \"live\" : null;\n      mode.textContent = m || DASH;\n      if (m) mode.dataset.mode = m;\n    }\n    document.title = meta.hostname ? \"mothlight \\u00b7 \" + String(meta.hostname) : \"mothlight\";\n    updateUpdatedAt();\n  }\n\n  // ---------- shared mini list ----------\n  function renderMiniList(container, items, emptyText) {\n    if (!container) return;\n    container.textContent = \"\";\n    if (!items.length) {\n      container.appendChild(el(\"p\", \"empty\", emptyText));\n      return;\n    }\n    var ul = el(\"ul\", \"mini-list\");\n    for (var i = 0; i < items.length; i++) ul.appendChild(items[i]);\n    container.appendChild(ul);\n  }\n  function miniRow(mainNodes, metaText) {\n    var li = el(\"li\", \"mini-row\");\n    var line = el(\"div\", \"mini-line\");\n    for (var i = 0; i < mainNodes.length; i++) line.appendChild(mainNodes[i]);\n    li.appendChild(line);\n    if (metaText) li.appendChild(el(\"div\", \"mini-meta\", metaText));\n    return li;\n  }\n\n  // ---------- pulse ----------\n  function severityOf(insight) {\n    var sev = insight && insight.severity;\n    return sev === \"warn\" || sev === \"notice\" || sev === \"note\" ? sev : \"note\";\n  }\n  function renderInsightList(list) {\n    var box = byId(\"insight-list\");\n    if (!box) return;\n    box.textContent = \"\";\n    if (!list.length) {\n      box.appendChild(el(\"li\", \"empty\", \"No observations yet. mothlight is still taking its first samples.\"));\n      return;\n    }\n    for (var i = 0; i < list.length; i++) {\n      var ins = list[i] || {};\n      var sev = severityOf(ins);\n      var item = el(\"li\", \"insight insight-\" + sev);\n      item.dataset.severity = sev;\n      if (ins.id !== undefined && ins.id !== null) item.dataset.id = String(ins.id);\n      var card = el(\"article\", \"card insight-card insight-card-\" + sev);\n      var head = el(\"div\", \"insight-head\");\n      head.appendChild(el(\"span\", \"chip chip-\" + sev, sev));\n      head.appendChild(el(\"h3\", \"insight-title\", txt(ins.title)));\n      card.appendChild(head);\n      if (ins.detail !== undefined && ins.detail !== null && ins.detail !== \"\") {\n        card.appendChild(el(\"p\", \"insight-detail\", String(ins.detail)));\n      }\n      var evidence = Array.isArray(ins.evidence) ? ins.evidence : [];\n      if (evidence.length) {\n        var ul = el(\"ul\", \"insight-evidence\");\n        for (var e = 0; e < evidence.length; e++) ul.appendChild(el(\"li\", null, String(evidence[e])));\n        card.appendChild(ul);\n      }\n      item.appendChild(card);\n      box.appendChild(item);\n    }\n  }\n  function lastNumber(arr) {\n    if (!Array.isArray(arr)) return null;\n    for (var i = arr.length - 1; i >= 0; i--) if (isNum(arr[i])) return arr[i];\n    return null;\n  }\n  function sumRate(ifaces, key) {\n    var total = 0;\n    var any = false;\n    for (var i = 0; i < ifaces.length; i++) {\n      var v = ifaces[i] ? ifaces[i][key] : null;\n      if (isNum(v)) {\n        total += v;\n        any = true;\n      }\n    }\n    return any ? total : null;\n  }\n  function renderPulse() {\n    if (!snapshot) return;\n    var sys = snapshot.system || {};\n    var net = snapshot.network || {};\n    var hist = snapshot.history || {};\n    var rawInsights = Array.isArray(snapshot.insights) ? snapshot.insights.filter(Boolean) : [];\n    var nonAll = rawInsights.filter(function (i) {\n      return i.id !== \"all-clear\";\n    });\n    var n = nonAll.length;\n\n    // headline + sub\n    setText(\"headline\", n === 0 ? \"Nothing needs attention.\" : n === 1 ? \"1 thing worth a look.\" : n + \" things worth a look.\");\n    var headline = byId(\"headline\");\n    if (headline) {\n      headline.dataset.state = n === 0 ? \"calm\" : \"attention\";\n      headline.classList.toggle(\"is-calm\", n === 0);\n      headline.classList.toggle(\"needs-attention\", n > 0);\n    }\n    var sub = \"\";\n    if (n === 0) {\n      var clear = null;\n      for (var c = 0; c < rawInsights.length; c++) if (rawInsights[c].id === \"all-clear\") clear = rawInsights[c];\n      sub = clear && clear.detail ? String(clear.detail) : \"mothlight is watching this server.\";\n    } else {\n      var counts = { warn: 0, notice: 0, note: 0 };\n      for (var k = 0; k < nonAll.length; k++) {\n        var s = severityOf(nonAll[k]);\n        counts[s] += 1;\n      }\n      var parts = [];\n      if (counts.warn) parts.push(counts.warn + \" \" + plural(counts.warn, \"warning\", \"warnings\"));\n      if (counts.notice) parts.push(counts.notice + \" \" + plural(counts.notice, \"notice\", \"notices\"));\n      if (counts.note) parts.push(counts.note + \" \" + plural(counts.note, \"note\", \"notes\"));\n      sub = parts.join(\" \\u00b7 \");\n    }\n    setText(\"headline-sub\", sub);\n    setText(\"insight-count\", String(n));\n    safe(function () {\n      renderInsightList(rawInsights);\n    });\n\n    // stat tiles\n    var cpu = sys.cpu || {};\n    var tCpu = tileParts(\"stat-cpu\");\n    if (tCpu) {\n      if (tCpu.value) tCpu.value.textContent = fmtPct(cpu.usagePct, 1);\n      if (tCpu.sub) {\n        var cores = isNum(cpu.cores) ? cpu.cores + \" \" + plural(cpu.cores, \"core\", \"cores\") : DASH;\n        tCpu.sub.textContent = cores + \" \\u00b7 \" + txt(cpu.model);\n        tCpu.sub.title = cpu.model ? String(cpu.model) : \"\";\n      }\n      setSpark(tCpu.canvas, hist.cpu, COLORS.amber);\n    }\n    var mem = sys.mem || {};\n    var tMem = tileParts(\"stat-mem\");\n    if (tMem) {\n      if (tMem.value) tMem.value.textContent = fmtPct(mem.usedPct, 1);\n      if (tMem.sub) tMem.sub.textContent = fmtBytes(mem.usedBytes) + \" of \" + fmtBytes(mem.totalBytes) + \" used\";\n      setSpark(tMem.canvas, hist.mem, COLORS.moss);\n    }\n    var disks = Array.isArray(sys.disks) ? sys.disks.filter(Boolean) : [];\n    var topDisk = null;\n    for (var d = 0; d < disks.length; d++) {\n      if (!isNum(disks[d].usedPct)) continue;\n      if (!topDisk || disks[d].usedPct > topDisk.usedPct) topDisk = disks[d];\n    }\n    var tDisk = tileParts(\"stat-disk\");\n    if (tDisk) {\n      if (tDisk.value) tDisk.value.textContent = topDisk ? fmtPct(topDisk.usedPct, 1) : DASH;\n      if (tDisk.sub) {\n        if (topDisk) tDisk.sub.textContent = txt(topDisk.mount) + \" \\u00b7 \" + fmtBytes(topDisk.usedBytes) + \" of \" + fmtBytes(topDisk.totalBytes);\n        else if (disks.length) tDisk.sub.textContent = txt(disks[0].mount) + \" \\u00b7 usage not available\";\n        else tDisk.sub.textContent = \"No disks reported\";\n      }\n      var diskSeries = [];\n      if (Array.isArray(hist.disk) && hist.disk.length) diskSeries = hist.disk;\n      else if (topDisk) {\n        var len = Array.isArray(hist.cpu) && hist.cpu.length ? Math.max(2, hist.cpu.length) : 2;\n        for (var di = 0; di < len; di++) diskSeries.push(topDisk.usedPct);\n      }\n      setSpark(tDisk.canvas, diskSeries, COLORS.coral);\n    }\n    var ifaces = Array.isArray(net.interfaces) ? net.interfaces.filter(Boolean) : [];\n    var tNet = tileParts(\"stat-net\");\n    if (tNet) {\n      var histRx = Array.isArray(hist.rxBps) ? hist.rxBps : [];\n      var histTx = Array.isArray(hist.txBps) ? hist.txBps : [];\n      var rx = lastNumber(histRx);\n      var tx = lastNumber(histTx);\n      if (rx === null) rx = sumRate(ifaces, \"rxBps\");\n      if (tx === null) tx = sumRate(ifaces, \"txBps\");\n      if (tNet.value) tNet.value.textContent = rx === null && tx === null ? DASH : fmtRate(rx) + \" rx\";\n      if (tNet.sub) {\n        tNet.sub.textContent = fmtRate(tx) + \" tx \\u00b7 \" + ifaces.length + \" \" + plural(ifaces.length, \"interface\", \"interfaces\");\n      }\n      setSpark(tNet.canvas, histRx, COLORS.sky);\n    }\n\n    // top listeners\n    var ports = Array.isArray(net.ports) ? net.ports.filter(Boolean).slice() : [];\n    ports.sort(function (a, b) {\n      return (\n        (Number(Boolean(b.public)) - Number(Boolean(a.public))) ||\n        ((Number(a.port) || 0) - (Number(b.port) || 0)) ||\n        String(a.addr || \"\").localeCompare(String(b.addr || \"\"))\n      );\n    });\n    var portRows = [];\n    for (var p = 0; p < ports.length && p < 8; p++) {\n      var port = ports[p];\n      var isPub = Boolean(port.public);\n      portRows.push(\n        miniRow(\n          [\n            el(\"span\", \"mono mini-main\", fmtAddr(port.addr, port.port)),\n            el(\"span\", isPub ? \"badge badge-public\" : \"badge badge-loopback\", isPub ? \"public\" : \"loopback\"),\n          ],\n          txt(port.proto) + \" \\u00b7 \" + txt(port.process) + \" \\u00b7 pid \" + txt(port.pid)\n        )\n      );\n    }\n    renderMiniList(byId(\"pulse-ports\"), portRows, \"No listening ports reported.\");\n\n    // top processes\n    var procs = Array.isArray(snapshot.processes) ? snapshot.processes.filter(Boolean).slice(0, 5) : [];\n    var procRows = [];\n    for (var j = 0; j < procs.length; j++) {\n      var pr = procs[j];\n      procRows.push(\n        miniRow(\n          [\n            el(\"span\", \"mini-main\", txt(pr.name)),\n            el(\"span\", \"mini-meta mono\", fmtPct(pr.cpuPct, 1) + \" cpu \\u00b7 \" + fmtPct(pr.memPct, 1) + \" mem\"),\n          ],\n          \"pid \" + txt(pr.pid) + \" \\u00b7 \" + fmtBytes(pr.rssBytes) + \" \\u00b7 \" + txt(pr.elapsed)\n        )\n      );\n    }\n    renderMiniList(byId(\"pulse-processes\"), procRows, \"No processes reported.\");\n\n    // databases\n    var dbs = Array.isArray(snapshot.dbs) ? snapshot.dbs.filter(Boolean) : [];\n    var dbRows = [];\n    for (var q = 0; q < dbs.length; q++) {\n      var db = dbs[q];\n      var ok = Boolean(db.ok);\n      var tables = Array.isArray(db.tables) ? db.tables : [];\n      var tcount = isNum(db.tableCount) ? db.tableCount : tables.length;\n      dbRows.push(\n        miniRow(\n          [\n            el(\"span\", \"mini-main\", txt(db.name)),\n            el(\"span\", \"chip \" + (ok ? \"chip-ok\" : \"chip-error\"), ok ? \"ok\" : \"error\"),\n          ],\n          fmtBytes(db.sizeBytes) + \" \\u00b7 WAL \" + fmtBytes(db.walBytes) + \" \\u00b7 \" + fmtInt(tcount) + \" \" + plural(tcount, \"table\", \"tables\")\n        )\n      );\n    }\n    renderMiniList(byId(\"pulse-dbs\"), dbRows, \"No databases being watched.\");\n  }\n\n  // ---------- logs ----------\n  function levelLabel(lvl) {\n    return lvl === \"plain\" ? \"log\" : lvl;\n  }\n  function updateCounts() {\n    var err = 0;\n    var warn = 0;\n    var info = 0;\n    for (var i = 0; i < logBuf.length; i++) {\n      var lvl = logBuf[i].line ? logBuf[i].line.level : \"\";\n      if (lvl === \"error\") err += 1;\n      else if (lvl === \"warn\") warn += 1;\n      else if (lvl === \"info\") info += 1;\n    }\n    setText(\"count-error\", fmtInt(err));\n    setText(\"count-warn\", fmtInt(warn));\n    setText(\"count-info\", fmtInt(info));\n    setText(\"count-total\", fmtInt(logBuf.length));\n  }\n  function findLogScroller(list) {\n    var node = list;\n    while (node && node !== document.body && node !== document.documentElement) {\n      var view = byId(\"view-logs\");\n      if (node === view) break;\n      var style = null;\n      try {\n        style = window.getComputedStyle(node);\n      } catch (_) {\n        style = null;\n      }\n      if (style && /(auto|scroll|overlay)/.test(String(style.overflowY || \"\"))) return node;\n      node = node.parentElement;\n    }\n    return list;\n  }\n  function updateLogSources(snap) {\n    var sel = byId(\"log-filter-source\");\n    if (!sel) return;\n    var sources = snap && snap.logs && Array.isArray(snap.logs.sources) ? snap.logs.sources.filter(Boolean) : [];\n    var parts = [];\n    for (var i = 0; i < sources.length; i++) parts.push(String(sources[i].id) + \"\\u0001\" + String(sources[i].name || \"\"));\n    var sig = parts.join(\"\\u0002\");\n    if (sig === sourceSig && sel.options && sel.options.length > 0) return;\n    sourceSig = sig;\n    var current = sel.value;\n    sel.textContent = \"\";\n    var all = el(\"option\", null, \"All sources\");\n    all.value = \"\";\n    sel.appendChild(all);\n    var keep = false;\n    for (var s = 0; s < sources.length; s++) {\n      var src = sources[s];\n      var value = src.id === undefined || src.id === null ? \"\" : String(src.id);\n      var opt = el(\"option\", null, txt(src.name || src.path || value));\n      opt.value = value;\n      sel.appendChild(opt);\n      if (value === current && current !== \"\") keep = true;\n    }\n    sel.value = keep ? current : \"\";\n  }\n  function lineMatches(line, level, source, q) {\n    if (level && line.level !== level) return false;\n    if (source && String(line.source) !== source) return false;\n    if (q) {\n      var text = line.text === null || line.text === undefined ? \"\" : String(line.text);\n      if (text.toLowerCase().indexOf(q) < 0) return false;\n    }\n    return true;\n  }\n  function logRow(line) {\n    var lvl = LEVELS.indexOf(line.level) >= 0 ? line.level : \"plain\";\n    var li = el(\"li\", \"log-row level-\" + lvl);\n    li.dataset.level = lvl;\n    if (line.id !== undefined && line.id !== null) li.dataset.id = String(line.id);\n    var time = el(\"span\", \"log-time mono\", fmtTime(line.at));\n    if (line.at) time.title = String(line.at);\n    li.appendChild(time);\n    li.appendChild(el(\"span\", \"chip chip-\" + lvl + \" log-level\", levelLabel(lvl)));\n    li.appendChild(el(\"span\", \"log-source\", txt(line.sourceName || line.source)));\n    li.appendChild(el(\"span\", \"log-text\", line.text === null || line.text === undefined ? DASH : String(line.text)));\n    return li;\n  }\n  function renderLogs(opts) {\n    var force = Boolean(opts && opts.force);\n    var list = byId(\"log-list\");\n    if (!list) return;\n    updateCounts();\n    var level = readSelect(\"log-filter-level\");\n    var source = readSelect(\"log-filter-source\");\n    var visible = [];\n    for (var i = 0; i < logBuf.length; i++) {\n      if (lineMatches(logBuf[i].line, level, source, query)) visible.push(logBuf[i].line);\n    }\n    if (!logScroller || !document.documentElement.contains(logScroller)) logScroller = findLogScroller(list);\n    var prevTop = 0;\n    var nearBottom = true;\n    if (logScroller) {\n      prevTop = logScroller.scrollTop;\n      nearBottom = !logsRendered || logScroller.scrollHeight - logScroller.scrollTop - logScroller.clientHeight <= 48;\n    }\n    var frag = document.createDocumentFragment();\n    for (var j = 0; j < visible.length; j++) frag.appendChild(logRow(visible[j]));\n    list.textContent = \"\";\n    list.appendChild(frag);\n    logsRendered = true;\n    var empty = byId(\"log-empty\");\n    if (empty) {\n      var none = visible.length === 0;\n      empty.hidden = !none;\n      if (none) empty.textContent = logBuf.length === 0 ? \"No log lines yet.\" : \"No lines match these filters.\";\n    }\n    if (logScroller) {\n      if (force || nearBottom) logScroller.scrollTop = logScroller.scrollHeight;\n      else logScroller.scrollTop = prevTop;\n    }\n  }\n  function scheduleLogsRender() {\n    if (logRenderQueued) return;\n    logRenderQueued = true;\n    var run = function () {\n      logRenderQueued = false;\n      if (!paused && currentRoute === \"logs\") renderLogs({ force: false });\n    };\n    if (typeof window.requestAnimationFrame === \"function\") window.requestAnimationFrame(run);\n    else window.setTimeout(run, 16);\n  }\n  function addLines(lines) {\n    var added = 0;\n    for (var i = 0; i < lines.length; i++) {\n      var line = lines[i];\n      if (!line || typeof line !== \"object\") continue;\n      var rawId = line.id;\n      var key = rawId === undefined || rawId === null ? \"local:\" + localSeq++ : String(rawId);\n      if (seenIds.has(key)) continue;\n      seenIds.add(key);\n      logBuf.push({ key: key, line: line });\n      added += 1;\n    }\n    if (added === 0) return;\n    while (logBuf.length > MAX_LOGS) {\n      var old = logBuf.shift();\n      seenIds.delete(old.key);\n    }\n    if (paused) {\n      pendingNew += added;\n      updatePauseButton();\n      return;\n    }\n    updateCounts();\n    scheduleLogsRender();\n  }\n  function clearLogs() {\n    logBuf = [];\n    seenIds.clear();\n    pendingNew = 0;\n    updatePauseButton();\n    updateCounts();\n    renderLogs({ force: true });\n  }\n  function initLogsControls() {\n    var levelSel = byId(\"log-filter-level\");\n    if (levelSel) {\n      if (!levelSel.options || levelSel.options.length === 0) {\n        var opts = [\n          [\"\", \"All levels\"],\n          [\"error\", \"Error\"],\n          [\"warn\", \"Warn\"],\n          [\"info\", \"Info\"],\n          [\"debug\", \"Debug\"],\n          [\"plain\", \"Log\"],\n        ];\n        for (var i = 0; i < opts.length; i++) {\n          var o = el(\"option\", null, opts[i][1]);\n          o.value = opts[i][0];\n          levelSel.appendChild(o);\n        }\n      }\n      levelSel.addEventListener(\"change\", function () {\n        renderLogs({ force: true });\n      });\n    }\n    var srcSel = byId(\"log-filter-source\");\n    if (srcSel) {\n      srcSel.addEventListener(\"change\", function () {\n        renderLogs({ force: true });\n      });\n    }\n    var search = byId(\"log-search\");\n    if (search) {\n      var timer = null;\n      var apply = function () {\n        timer = null;\n        query = String(search.value || \"\").trim().toLowerCase();\n        renderLogs({ force: true });\n      };\n      var onInput = function () {\n        if (timer) window.clearTimeout(timer);\n        timer = window.setTimeout(apply, 160);\n      };\n      search.addEventListener(\"input\", onInput);\n      search.addEventListener(\"search\", onInput);\n      search.addEventListener(\"keydown\", function (ev) {\n        if (ev.key === \"Enter\") {\n          if (timer) window.clearTimeout(timer);\n          apply();\n        }\n      });\n    }\n    var clear = byId(\"log-clear\");\n    if (clear) {\n      clear.addEventListener(\"click\", function () {\n        clearLogs();\n      });\n    }\n  }\n\n  // ---------- network ----------\n  function kvRow(label, value) {\n    var row = el(\"div\", \"kv-row\");\n    row.appendChild(el(\"span\", \"kv-label\", label));\n    row.appendChild(el(\"span\", \"kv-value mono\", value));\n    return row;\n  }\n  function ifaceCard(iface) {\n    var card = el(\"article\", \"card iface-card\");\n    card.appendChild(el(\"h3\", \"iface-name\", txt(iface.name)));\n    var addrs = Array.isArray(iface.addresses) ? iface.addresses.filter(Boolean) : [];\n    var list = el(\"ul\", \"iface-addrs\");\n    if (!addrs.length) list.appendChild(el(\"li\", \"empty\", \"No addresses\"));\n    for (var i = 0; i < addrs.length; i++) {\n      var a = addrs[i];\n      var li = el(\"li\", \"iface-addr\");\n      var bits = [];\n      if (a.family !== null && a.family !== undefined && a.family !== \"\") bits.push(String(a.family));\n      if (a.address !== null && a.address !== undefined && a.address !== \"\") bits.push(String(a.address));\n      li.appendChild(el(\"span\", \"mono\", bits.length ? bits.join(\" \") : DASH));\n      if (a.internal) {\n        li.appendChild(document.createTextNode(\" \"));\n        li.appendChild(el(\"span\", \"badge badge-loopback\", \"loopback\"));\n      }\n      list.appendChild(li);\n    }\n    card.appendChild(list);\n    var kv = el(\"div\", \"iface-kv\");\n    kv.appendChild(kvRow(\"Receive\", fmtRate(iface.rxBps) + \" \\u00b7 \" + fmtBytes(iface.rxBytes) + \" total\"));\n    kv.appendChild(kvRow(\"Send\", fmtRate(iface.txBps) + \" \\u00b7 \" + fmtBytes(iface.txBytes) + \" total\"));\n    card.appendChild(kv);\n    return card;\n  }\n  function renderNetwork() {\n    if (!snapshot) return;\n    var net = snapshot.network || {};\n    var ifaces = Array.isArray(net.interfaces) ? net.interfaces.filter(Boolean) : [];\n    var ifaceBox = byId(\"net-ifaces\");\n    if (ifaceBox) {\n      ifaceBox.textContent = \"\";\n      if (!ifaces.length) ifaceBox.appendChild(el(\"p\", \"empty\", \"No network interfaces reported.\"));\n      for (var i = 0; i < ifaces.length; i++) ifaceBox.appendChild(ifaceCard(ifaces[i]));\n    }\n    var ports = Array.isArray(net.ports) ? net.ports.filter(Boolean) : [];\n    var ptbody = ensureTable(byId(\"net-ports\"), NET_PORT_COLS);\n    if (ptbody) {\n      ptbody.textContent = \"\";\n      if (!ports.length) ptbody.appendChild(emptyRow(NET_PORT_COLS.length, \"No listening ports reported.\"));\n      for (var p = 0; p < ports.length; p++) {\n        var port = ports[p];\n        var isPub = Boolean(port.public);\n        var tr = document.createElement(\"tr\");\n        if (isPub) tr.className = \"is-public\";\n        tr.appendChild(td(fmtAddr(port.addr, port.port), \"mono\"));\n        tr.appendChild(td(txt(port.proto)));\n        var expCell = document.createElement(\"td\");\n        expCell.appendChild(el(\"span\", isPub ? \"badge badge-public\" : \"badge badge-loopback\", isPub ? \"public\" : \"loopback\"));\n        tr.appendChild(expCell);\n        tr.appendChild(td(txt(port.process)));\n        tr.appendChild(td(txt(port.pid), \"mono num\"));\n        ptbody.appendChild(tr);\n      }\n    }\n    var connBox = byId(\"net-conn-summary\");\n    if (connBox) {\n      var c = net.connections || {};\n      connBox.textContent = \"\";\n      var grid = el(\"div\", \"conn-grid\");\n      var cells = [\n        [\"TCP\", c.tcp],\n        [\"UDP\", c.udp],\n        [\"Established\", c.established],\n        [\"Total\", c.total],\n      ];\n      for (var s = 0; s < cells.length; s++) {\n        var cell = el(\"div\", \"conn-cell\");\n        cell.appendChild(el(\"span\", \"conn-num\", fmtInt(cells[s][1])));\n        cell.appendChild(el(\"span\", \"conn-label\", cells[s][0]));\n        grid.appendChild(cell);\n      }\n      connBox.appendChild(grid);\n    }\n    var remBox = byId(\"net-remotes\");\n    if (remBox) {\n      var conns = net.connections || {};\n      var top = Array.isArray(conns.top) ? conns.top.filter(Boolean) : [];\n      var rows = [];\n      for (var r = 0; r < top.length; r++) {\n        var item = top[r];\n        var count = item.count;\n        rows.push(\n          miniRow(\n            [\n              el(\"span\", \"mono mini-main\", fmtAddr(item.remoteAddr, item.remotePort)),\n              el(\"span\", \"chip chip-state\", txt(item.state)),\n            ],\n            fmtInt(count) + \" \" + plural(count, \"connection\", \"connections\")\n          )\n        );\n      }\n      renderMiniList(remBox, rows, \"No remote peers reported.\");\n    }\n  }\n\n  // ---------- processes ----------\n  function renderProcesses() {\n    if (!snapshot) return;\n    var procs = Array.isArray(snapshot.processes) ? snapshot.processes.filter(Boolean) : [];\n    var procEmpty = byId(\"proc-empty\");\n    if (procEmpty) {\n      procEmpty.hidden = procs.length > 0;\n      if (!procs.length) procEmpty.textContent = \"No processes reported.\";\n    }\n    var tbody = byId(\"proc-rows\");\n    if (tbody) {\n      tbody.textContent = \"\";\n      if (!procs.length) {\n        tbody.appendChild(emptyRow(PROC_COLS.length, \"No processes reported.\"));\n      }\n      for (var i = 0; i < procs.length; i++) {\n        var p = procs[i];\n        var tr = document.createElement(\"tr\");\n        tr.appendChild(td(txt(p.pid), \"mono num\"));\n        tr.appendChild(td(txt(p.name), \"proc-name\"));\n        tr.appendChild(td(txt(p.user)));\n        tr.appendChild(td(fmtPct(p.cpuPct, 1), \"mono num\"));\n        tr.appendChild(td(fmtPct(p.memPct, 1), \"mono num\"));\n        tr.appendChild(td(fmtBytes(p.rssBytes), \"mono num\"));\n        tr.appendChild(td(txt(p.elapsed), \"mono\"));\n        var cmd = p.command === null || p.command === undefined || p.command === \"\" ? null : String(p.command);\n        var cmdCell = td(cmd === null ? DASH : truncate(cmd, 180), \"mono proc-cmd\");\n        if (cmd !== null) cmdCell.title = cmd;\n        tr.appendChild(cmdCell);\n        tbody.appendChild(tr);\n      }\n    }\n    setText(\n      \"proc-note\",\n      procs.length\n        ? \"Showing \" + procs.length + \" \" + plural(procs.length, \"process\", \"processes\") + \", highest CPU first.\"\n        : \"No processes reported.\"\n    );\n  }\n\n  // ---------- databases ----------\n  function dbStat(label, value) {\n    var cell = el(\"div\", \"db-stat\");\n    cell.appendChild(el(\"span\", \"db-stat-label\", label));\n    cell.appendChild(el(\"span\", \"db-stat-value mono\", value));\n    return cell;\n  }\n  function dbCard(db) {\n    var ok = Boolean(db.ok);\n    var card = el(\"article\", \"card db-card \" + (ok ? \"db-ok\" : \"db-bad\"));\n    card.dataset.ok = ok ? \"true\" : \"false\";\n    if (db.id !== undefined && db.id !== null) card.dataset.id = String(db.id);\n    var head = el(\"div\", \"db-head\");\n    head.appendChild(el(\"h3\", \"db-name\", txt(db.name)));\n    head.appendChild(el(\"span\", \"chip \" + (ok ? \"chip-ok\" : \"chip-error\"), ok ? \"ok\" : \"error\"));\n    card.appendChild(head);\n    card.appendChild(el(\"p\", \"db-path mono\", txt(db.path)));\n    var tables = Array.isArray(db.tables) ? db.tables.filter(Boolean) : [];\n    var pages = db.pageCount;\n    var freePages = db.freelistCount;\n    var freeText = fmtInt(freePages);\n    if (isNum(freePages) && isNum(pages) && pages > 0) {\n      freeText += \" (\" + ((freePages / pages) * 100).toFixed(1) + \"%)\";\n    }\n    var stats = el(\"div\", \"db-stats\");\n    stats.appendChild(dbStat(\"Size\", fmtBytes(db.sizeBytes)));\n    stats.appendChild(dbStat(\"WAL\", fmtBytes(db.walBytes)));\n    stats.appendChild(dbStat(\"SHM\", fmtBytes(db.shmBytes)));\n    stats.appendChild(dbStat(\"Pages\", fmtInt(pages)));\n    stats.appendChild(dbStat(\"Page size\", fmtBytes(db.pageSize)));\n    stats.appendChild(dbStat(\"Free pages\", freeText));\n    card.appendChild(stats);\n    if (db.error !== undefined && db.error !== null && db.error !== \"\") {\n      card.appendChild(el(\"p\", \"db-error\", String(db.error)));\n    }\n    var section = el(\"div\", \"db-tables\");\n    var tcount = tables.length;\n    section.appendChild(el(\"h4\", \"db-tables-heading\", \"Tables (\" + tcount + \")\"));\n    if (!tables.length) {\n      section.appendChild(el(\"p\", \"empty\", ok ? \"No tables in this database.\" : \"Tables could not be read.\"));\n    } else {\n      var maxRows = 0;\n      for (var m = 0; m < tables.length; m++) {\n        var r = tables[m].rows;\n        if (isNum(r) && r > maxRows) maxRows = r;\n      }\n      var ul = el(\"ul\", \"db-table-list\");\n      for (var t = 0; t < tables.length; t++) {\n        var tb = tables[t];\n        var rows = tb.rows;\n        var cols = tb.columns;\n        var li = el(\"li\", \"db-table\");\n        var line = el(\"div\", \"db-table-head\");\n        line.appendChild(el(\"span\", \"db-table-name mono\", txt(tb.name)));\n        line.appendChild(\n          el(\n            \"span\",\n            \"db-table-meta mono\",\n            (isNum(rows) ? fmtInt(rows) : DASH) + \" \" + plural(rows, \"row\", \"rows\") + \" \\u00b7 \" + fmtInt(cols) + \" \" + plural(cols, \"col\", \"cols\")\n          )\n        );\n        li.appendChild(line);\n        var bar = el(\"div\", \"db-bar\");\n        bar.setAttribute(\"aria-hidden\", \"true\");\n        var fill = el(\"span\", \"db-bar-fill\");\n        var pct = 0;\n        if (isNum(rows) && rows > 0 && maxRows > 0) {\n          pct = (rows / maxRows) * 100;\n          if (pct < 1.5) pct = 1.5;\n        }\n        fill.style.width = pct.toFixed(1) + \"%\";\n        bar.appendChild(fill);\n        if (maxRows > 0 && isNum(rows)) bar.title = pct.toFixed(pct >= 10 ? 0 : 1) + \"% of the largest table\";\n        li.appendChild(bar);\n        ul.appendChild(li);\n      }\n      section.appendChild(ul);\n    }\n    card.appendChild(section);\n    return card;\n  }\n  function renderDatabases() {\n    if (!snapshot) return;\n    var dbs = Array.isArray(snapshot.dbs) ? snapshot.dbs.filter(Boolean) : [];\n    var list = byId(\"db-list\");\n    var empty = byId(\"db-empty\");\n    if (empty) {\n      empty.hidden = dbs.length > 0;\n      if (!dbs.length) empty.textContent = \"No SQLite databases are being watched. Start mothlight with --db <path> to inspect one read-only.\";\n    }\n    if (!list) return;\n    list.textContent = \"\";\n    if (!dbs.length) {\n      if (!empty) list.appendChild(el(\"p\", \"empty\", \"No SQLite databases are being watched.\"));\n      return;\n    }\n    for (var i = 0; i < dbs.length; i++) list.appendChild(dbCard(dbs[i]));\n  }\n\n  // ---------- about ----------\n  function aboutSection(heading, nodes) {\n    var section = el(\"section\", \"about-section\");\n    section.appendChild(el(\"h2\", \"about-heading\", heading));\n    for (var i = 0; i < nodes.length; i++) section.appendChild(nodes[i]);\n    return section;\n  }\n  function renderAbout() {\n    if (!snapshot) return;\n    var meta = snapshot.meta || {};\n    setText(\"version-text\", meta.version ? String(meta.version) : DASH);\n    var box = byId(\"about-content\");\n    if (!box) return;\n    box.textContent = \"\";\n    box.appendChild(\n      aboutSection(\"Hold a light up to your server\", [\n        el(\n          \"p\",\n          null,\n          \"mothlight is a single-file, zero-dependency window into what a machine is doing right now: live logs, listening ports and connections, CPU, memory, disks, network, processes and SQLite databases, plus a short list of plain-language observations computed by simple rules.\"\n        ),\n        el(\n          \"p\",\n          null,\n          \"It is one file you can copy to any server and run with Node.js 22.5 or newer. No npm install, no cloud, no account, no telemetry, no metrics database.\"\n        ),\n      ])\n    );\n    box.appendChild(\n      aboutSection(\"Read-only by design\", [\n        el(\n          \"p\",\n          null,\n          \"mothlight never writes to your logs or databases. Log files are only read, SQLite databases are opened read-only, and this page only reads from the local server. Nothing here changes the machine.\"\n        ),\n        el(\n          \"p\",\n          null,\n          \"It listens on localhost by default. Binding to any other address requires a token, and every page and API response is served from this one process.\"\n        ),\n      ])\n    );\n    var pre = el(\"pre\", \"about-cli\");\n    pre.appendChild(el(\"code\", null, CLI_EXAMPLES));\n    box.appendChild(aboutSection(\"Command line examples\", [pre]));\n\n    var dl = el(\"dl\", \"about-facts\");\n    var facts = [\n      [\"Host\", txt(meta.hostname)],\n      [\"Mode\", txt(meta.mode)],\n      [\"Platform\", [meta.platform, meta.release, meta.arch].filter(Boolean).join(\" \") || DASH],\n      [\"Node\", txt(meta.node)],\n      [\"Version\", txt(meta.version)],\n      [\"Sampling interval\", isNum(meta.intervalMs) ? meta.intervalMs + \" ms\" : DASH],\n      [\"History\", isNum(meta.historySize) ? meta.historySize + \" samples\" : DASH],\n      [\"Started\", fmtDateTime(meta.startedAt)],\n      [\"Uptime\", fmtDuration((snapshot.system || {}).uptimeSec)],\n      [\"Access\", meta.remote ? \"token required\" : \"localhost\"],\n      [\"Read-only\", meta.readOnly === false ? \"no\" : \"yes\"],\n    ];\n    var errs = Array.isArray(snapshot.errors) ? snapshot.errors.filter(Boolean) : [];\n    if (errs.length) {\n      var notes = [];\n      for (var e = 0; e < errs.length; e++) notes.push(txt(errs[e].component) + \": \" + txt(errs[e].message));\n      facts.push([\"Collector notes\", notes.join(\"; \")]);\n    }\n    for (var i = 0; i < facts.length; i++) {\n      var row = el(\"div\", \"about-fact\");\n      row.appendChild(el(\"dt\", null, facts[i][0]));\n      row.appendChild(el(\"dd\", null, facts[i][1]));\n      dl.appendChild(row);\n    }\n    box.appendChild(aboutSection(\"This instance\", [dl]));\n  }\n\n  // ---------- rendering orchestration ----------\n  function renderAll() {\n    if (!snapshot) return;\n    safe(renderHeader);\n    safe(function () {\n      updateLogSources(snapshot);\n    });\n    safe(renderPulse);\n    safe(renderNetwork);\n    safe(renderProcesses);\n    safe(renderDatabases);\n    safe(renderAbout);\n    safe(updateCounts);\n    if (currentRoute === \"logs\") safe(function () { renderLogs({ force: false }); });\n  }\n  function renderRoute(route) {\n    if (!snapshot) return;\n    if (route === \"pulse\") renderPulse();\n    else if (route === \"network\") renderNetwork();\n    else if (route === \"processes\") renderProcesses();\n    else if (route === \"databases\") renderDatabases();\n    else if (route === \"about\") renderAbout();\n    else if (route === \"logs\") {\n      updateLogSources(snapshot);\n      renderLogs({ force: true });\n    }\n  }\n\n  // ---------- routing ----------\n  function parseRoute() {\n    var hash = String(window.location.hash || \"\");\n    var m = /^#\\/([a-z]+)/i.exec(hash);\n    var r = m ? m[1].toLowerCase() : \"pulse\";\n    return VIEWS.indexOf(r) >= 0 ? r : \"pulse\";\n  }\n  function applyRoute(route) {\n    if (VIEWS.indexOf(route) < 0) route = \"pulse\";\n    currentRoute = route;\n    var wantHash = \"#/\" + route;\n    if (window.location.hash !== wantHash) {\n      try {\n        window.history.replaceState(null, \"\", wantHash);\n      } catch (_) {\n        /* ignore */\n      }\n    }\n    for (var i = 0; i < VIEWS.length; i++) {\n      var view = byId(\"view-\" + VIEWS[i]);\n      if (!view) continue;\n      var active = VIEWS[i] === route;\n      view.hidden = !active;\n      view.classList.toggle(\"active\", active);\n      view.classList.toggle(\"is-active\", active);\n    }\n    var links = document.querySelectorAll(\"#nav a[data-view]\");\n    for (var l = 0; l < links.length; l++) {\n      var link = links[l];\n      if (link.getAttribute(\"data-view\") === route) link.setAttribute(\"aria-current\", \"page\");\n      else link.removeAttribute(\"aria-current\");\n    }\n    if (route === \"logs\") safe(function () { renderRoute(\"logs\"); });\n    else if (route === \"pulse\") {\n      safe(function () { renderRoute(\"pulse\"); });\n      if (typeof window.requestAnimationFrame === \"function\") window.requestAnimationFrame(function () { safe(drawAllSparks); });\n      else safe(drawAllSparks);\n    } else safe(function () { renderRoute(route); });\n  }\n\n  // ---------- SSE ----------\n  function onLogsEvent(ev) {\n    var data = null;\n    try {\n      data = JSON.parse(ev.data);\n    } catch (_) {\n      return;\n    }\n    var lines = Array.isArray(data) ? data : data && Array.isArray(data.lines) ? data.lines : [];\n    if (lines.length) safe(function () { addLines(lines); });\n  }\n  function onSnapshotEvent(ev) {\n    var data = null;\n    try {\n      data = JSON.parse(ev.data);\n    } catch (_) {\n      return;\n    }\n    if (!data || typeof data !== \"object\") return;\n    snapshot = data;\n    if (paused) return;\n    safe(renderAll);\n  }\n  function scheduleReconnect() {\n    if (reconnectTimer) return;\n    reconnectTimer = window.setTimeout(function () {\n      reconnectTimer = null;\n      connect();\n    }, 4000);\n  }\n  function connect() {\n    if (typeof window.EventSource === \"undefined\") {\n      setConn(\"down\");\n      return;\n    }\n    if (reconnectTimer) {\n      window.clearTimeout(reconnectTimer);\n      reconnectTimer = null;\n    }\n    if (eventSource) {\n      try {\n        eventSource.close();\n      } catch (_) {\n        /* ignore */\n      }\n      eventSource = null;\n    }\n    var source = null;\n    try {\n      source = new window.EventSource(\"/api/stream\");\n    } catch (_) {\n      setConn(\"down\");\n      scheduleReconnect();\n      return;\n    }\n    eventSource = source;\n    source.onopen = function () {\n      if (eventSource !== source) return;\n      setConn(\"live\");\n    };\n    source.onerror = function () {\n      if (eventSource !== source) return;\n      setConn(\"down\");\n      // EventSource reconnects by itself while CONNECTING; if the browser gave up (CLOSED), retry.\n      if (source.readyState === 2) scheduleReconnect();\n    };\n    source.addEventListener(\"logs\", onLogsEvent);\n    source.addEventListener(\"snapshot\", onSnapshotEvent);\n  }\n\n  // ---------- boot ----------\n  function init() {\n    document.title = \"mothlight\";\n    initPause();\n    initLogsControls();\n    initSparkObserver();\n    updateCounts();\n    updateUpdatedAt();\n    updateLive();\n    applyRoute(parseRoute());\n    window.addEventListener(\"hashchange\", function () {\n      // In-page anchors such as the skip link (#main) are not routes.\n      if (!/^#\\//.test(String(window.location.hash || \"\"))) return;\n      applyRoute(parseRoute());\n    });\n    window.addEventListener(\"resize\", function () {\n      safe(drawAllSparks);\n    });\n    window.setInterval(function () {\n      safe(tickAges);\n    }, 1000);\n    connect();\n  }\n\n  if (document.readyState === \"loading\") document.addEventListener(\"DOMContentLoaded\", init);\n  else init();\n})();\n","icon":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" width=\"64\" height=\"64\">\n  <title>mothlight</title>\n  <g transform=\"translate(-4 1.4)\">\n    <path d=\"M38.5 38.5H42M27 50v3.5M15.5 38.5H12M27 27v-3.5M35.1 30.4l2.5-2.5M35.1 46.6l2.5 2.5M18.9 46.6l-2.5 2.5M18.9 30.4l-2.5-2.5\" fill=\"none\" stroke=\"#F2B13C\" stroke-width=\"3.6\" stroke-linecap=\"round\"/>\n    <circle cx=\"27\" cy=\"38.5\" r=\"7\" fill=\"#F2B13C\" stroke=\"#0E1116\" stroke-width=\"2\"/>\n    <g transform=\"rotate(15 44 18)\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n      <path d=\"M43 16.5 29 11 35 24.5 43.5 20Z\" fill=\"#ECE6DA\" stroke=\"#0E1116\" stroke-width=\"3\"/>\n      <path d=\"M45 16.5 59 11 53 24.5 44.5 20Z\" fill=\"#ECE6DA\" stroke=\"#0E1116\" stroke-width=\"3\"/>\n      <path d=\"M44 13.6V19.6\" fill=\"none\" stroke=\"#F2B13C\" stroke-width=\"3.2\"/>\n      <circle cx=\"44\" cy=\"11.6\" r=\"2.5\" fill=\"#F2B13C\" stroke=\"#0E1116\" stroke-width=\"1.5\"/>\n    </g>\n  </g>\n</svg>\n"};
 
 };
 
