@@ -155,6 +155,32 @@ test("detectLevel: inflected error words are recognised and negations still win"
   assert.equal(detectLevel("no exceptions but one failure"), "error");
 });
 
+test("detectLevel: structured zero counts do not raise the level", () => {
+  assert.equal(detectLevel("requests=120 errors=0 latency_ms=14"), "plain");
+  assert.equal(detectLevel("report: errors: 0, warnings: 0, failures=0"), "plain");
+  assert.equal(detectLevel("error_count=0 warnings_count=0"), "plain");
+  assert.equal(detectLevel("failures: none, problems: 0"), "plain");
+  assert.equal(detectLevel("errors: 0, warnings: 3"), "warn");
+  assert.equal(detectLevel("errors=0 timeouts=2"), "error");
+  assert.equal(detectLevel("errors: 1"), "error");
+  assert.equal(detectLevel("error rate 0.5%"), "error");
+  assert.equal(detectLevel("errors=00"), "error");
+  assert.equal(detectLevel("error=0", "warn"), "warn");
+});
+
+test("detectLevel: debug wins over info unless the line opens with an info token", () => {
+  assert.equal(detectLevel("debug: info cache warmed"), "debug");
+  assert.equal(detectLevel("DEBUG sending info payload"), "debug");
+  assert.equal(detectLevel("sending info with trace enabled"), "debug");
+  assert.equal(detectLevel("[trace] request info loaded"), "debug");
+  assert.equal(detectLevel("INFO verbose logging enabled"), "info");
+  assert.equal(detectLevel("notice: debug endpoint disabled"), "info");
+  assert.equal(detectLevel("[INFO] debug mode is off"), "info");
+  assert.equal(detectLevel("INFO: disk error while flushing"), "error");
+  assert.equal(detectLevel("debug: slow warning threshold hit"), "warn");
+  assert.equal(detectLevel("verbose: query info"), "debug");
+});
+
 test("detectLevel: hint only applies when text has no signal", () => {
   assert.equal(detectLevel("all good", "info"), "info");
   assert.equal(detectLevel("all good", "debug"), "debug");

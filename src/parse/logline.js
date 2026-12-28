@@ -24,6 +24,11 @@ const DEBUG_RE = /\b(?:debug|trace|verbose)\b/i;
 const INFO_RE = /\b(?:info|notice)\b/i;
 // "no errors", "0 warnings", "no exceptions", ... should not trip the keyword rules.
 const NEGATED_RE = /\b(?:no|zero|0|without)\s+(?:errors?|warnings?|failures?|exceptions?|tracebacks?|timeouts?|problems?|issues?)\b/gi;
+// Structured zero counts such as "errors=0", "errors: 0", "warnings=0", "error_count: 0" are just as quiet.
+const ZERO_COUNT_RE = /\b(?:errors?|warnings?|failures?|exceptions?|tracebacks?|timeouts?|problems?|issues?|fatals?|panics?)(?:_?(?:count|total|num))?\s*[:=]\s*(?:0|none)\b/gi;
+// A level token that opens the line ("INFO ...", "[debug] ...") breaks debug-vs-info ties.
+const LEADING_DEBUG_RE = /^\s*\[?(?:debug|dbg|trace|verbose)(?:\]|\b)/i;
+const LEADING_INFO_RE = /^\s*\[?(?:info|notice)(?:\]|\b)/i;
 
 const TIME_KEYS = ["time", "ts", "timestamp", "@timestamp"];
 const LEVEL_KEYS = ["level", "severity", "lvl", "levelname", "log.level", "priority"];
@@ -120,11 +125,20 @@ function keywordLevel(text) {
   if (text === null || text === undefined) return null;
   const s = String(text);
   if (!s) return null;
-  const cleaned = s.replace(NEGATED_RE, " ");
+  const cleaned = s.replace(NEGATED_RE, " ").replace(ZERO_COUNT_RE, " ");
   if (ERROR_RE.test(cleaned)) return "error";
   if (WARN_RE.test(cleaned)) return "warn";
-  if (INFO_RE.test(cleaned)) return "info";
-  if (DEBUG_RE.test(cleaned)) return "debug";
+  const dbg = DEBUG_RE.test(cleaned);
+  const inf = INFO_RE.test(cleaned);
+  if (dbg && inf) {
+    // Both words appear: "debug" is the rarer, more specific signal and wins unless the
+    // line explicitly opens with an info/notice level token ("INFO verbose logging on").
+    if (LEADING_DEBUG_RE.test(cleaned)) return "debug";
+    if (LEADING_INFO_RE.test(cleaned)) return "info";
+    return "debug";
+  }
+  if (dbg) return "debug";
+  if (inf) return "info";
   return null;
 }
 
