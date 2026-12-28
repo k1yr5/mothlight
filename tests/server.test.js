@@ -1,0 +1,626 @@
+// HTTP + SSE contract tests for src/server.js (docs/SPEC.md §5, §6, §8).
+// Run with: node --test tests/server.test.js
+
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const {
+  PKG,
+  CSP,
+  SECURITY_HEADERS,
+  LEVELS,
+  DEMO_SKIP,
+  startServer,
+  withServer,
+  httpGet,
+  rawRequest,
+  openRaw,
+  openSse,
+  waitFor,
+  hasInsight,
+  assertInsightShape,
+  assertInsightsOrder,
+  assertLineShape,
+  assertSnapshotShape,
+} = require("./helpers.js");
+
+const DEMO = { timeout: 20000, skip: DEMO_SKIP };
+const BASE = { timeout: 20000 };
+const SECRET = "s3cret-token";
+
+function assertSecurityHeaders(headers, label) {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    assert.equal(headers.get(name), value, `${label}: ${name} header`);
+  }
+}
+
+function assertNoCors(headers, label) {
+  assert.equal(headers.get("access-control-allow-origin"), null, `${label}: no CORS allow-origin header`);
+  assert.equal(headers.get("access-control-allow-credentials"), null, `${label}: no CORS allow-credentials header`);
+}
+
+function idsOf(lines) {
+  return lines.map((l) => l.id);
+}
+
+function assertIncreasingIds(ids, label) {
+  for (let i = 1; i < ids.length; i++) {
+    assert.ok(ids[i] > ids[i - 1], `${label}: ids strictly increasing (${ids[i - 1]} -> ${ids[i]})`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// healthz
+// ---------------------------------------------------------------------------
+
+test("GET /api/healthz returns the service identity as JSON", BASE, async () => {
+  await withServer({}, async ({ base }) => {
+    const r = await httpGet(base + "/api/healthz");
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get("content-type"), /^application\/json/);
+    assert.deepEqual(r.json, { ok: true, name: "mothlight", version: PKG.version });
+    assert.equal(r.json.ok, true);
+    assert.equal(r.json.name, "mothlight");
+    assert.equal(r.json.version, PKG.version);
+    assertSecurityHeaders(r.headers, "/api/healthz");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// snapshot shape (demo mode)
+// ---------------------------------------------------------------------------
+
+test("GET /api/snapshot has meta/system/network/processes/logs/dbs/insights/history with SPEC types (demo)", DEMO, async () => {
+  await withServer({}, async ({ base }) => {
+    const r = await httpGet(base + "/api/snapshot");
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get("content-type"), /^application\/json/);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    assertSecurityHeaders(r.headers, "/api/snapshot");
+    assertSnapshotShape(r.json, { demo: true, token: false, intervalMs: 200, history: 30 });
+    assert.deepEqual(r.json.errors, [], "demo runtime reports no component errors");
+    assert.equal(r.json.meta.mode, "demo");
+    assert.equal(r.json.meta.hostname, "kestrel-vps");
+    assert.ok(r.json.history.cpu.length >= 1, "at least one history sample after start()");
+    // demo host must never leak the real machine identity
+    assert.equal(r.json.meta.platform, "linux");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /api/logs filters
+// ---------------------------------------------------------------------------
+
+test("GET /api/logs supports limit/level/source/q filters over newest-last lines", DEMO, async () => {
+  await withServer({ intervalMs: 150 }, async ({ base }) => {
+    // Wait until the demo has produced a healthy mix of lines, including errors and several sources.
+    await waitFor(
+      async () => {
+        const r = await httpGet(base + "/api/logs?limit=2000");
+        if (!r.json || !Array.isArray(r.json.lines)) return false;
+        const lines = r.json.lines;
+        return lines.length >= 25 && lines.some((l) => l.level === "error") && new Set(lines.map((l) => l.source)).size >= 2;
+      },
+      { timeoutMs: 6000, label: "demo log lines with errors from several sources" }
+    );
+
+    const everything = await httpGet(base + "/api/logs?limit=2000");
+    assert.equal(everything.status, 200);
+    assert.match(everything.headers.get("content-type"), /^application\/json/);
+    assert.equal(typeof everything.json.total, "number");
+    assert.ok(Array.isArray(everything.json.lines));
+    assert.equal(everything.json.total, everything.json.lines.length, "limit=2000 returns every buffered line");
+    const all = everything.json.lines;
+    for (const line of all) assertLineShape(line);
+    assertIncreasingIds(idsOf(all), "all lines");
+
+    // default limit is 300, newest-last
+    const def = await httpGet(base + "/api/logs");
+    assert.equal(def.status, 200);
+    assert.ok(def.json.lines.length <= 300, "default limit is 300");
+    assert.equal(def.json.total, all.length);
+    assert.deepEqual(idsOf(def.json.lines), idsOf(all.slice(-300)), "default view is the newest 300 lines");
+    assertIncreasingIds(idsOf(def.json.lines), "default lines");
+
+    // limit
+    const lim = await httpGet(base + "/api/logs?limit=10");
+    assert.equal(lim.status, 200);
+    assert.equal(lim.json.lines.length, 10);
+    assert.equal(lim.json.total, all.length);
+    assert.deepEqual(idsOf(lim.json.lines), idsOf(all.slice(-10)), "limit keeps the newest lines");
+
+    const lim1 = await httpGet(base + "/api/logs?limit=1");
+    assert.equal(lim1.json.lines.length, 1);
+    assert.equal(lim1.json.lines[0].id, all[all.length - 1].id, "limit=1 returns the newest line");
+
+    // limit is capped at 2000
+    const capped = await httpGet(base + "/api/logs?limit=99999");
+    assert.equal(capped.status, 200);
+    assert.ok(capped.json.lines.length <= 2000, "limit max is 2000");
+    assert.equal(capped.json.total, all.length);
+
+    // level: exact match, every level value is accepted
+    for (const level of LEVELS) {
+      const r = await httpGet(base + "/api/logs?limit=2000&level=" + level);
+      assert.equal(r.status, 200);
+      const expected = all.filter((l) => l.level === level);
+      assert.deepEqual(idsOf(r.json.lines), idsOf(expected), `level=${level} returns exactly the matching lines`);
+      assert.equal(r.json.total, expected.length);
+      for (const line of r.json.lines) assert.equal(line.level, level);
+      assertIncreasingIds(idsOf(r.json.lines), `level=${level}`);
+    }
+    assert.ok(all.some((l) => l.level === "error"), "demo produced error lines to filter");
+    assert.ok(all.some((l) => l.level === "info"), "demo produced info lines to filter");
+
+    // source: exact match on source id
+    const sources = [...new Set(all.map((l) => l.source))];
+    assert.ok(sources.length >= 2, "demo lines come from at least two sources");
+    for (const source of sources) {
+      const r = await httpGet(base + "/api/logs?limit=2000&source=" + encodeURIComponent(source));
+      assert.equal(r.status, 200);
+      const expected = all.filter((l) => l.source === source);
+      assert.deepEqual(idsOf(r.json.lines), idsOf(expected), `source=${source} returns exactly the matching lines`);
+      assert.equal(r.json.total, expected.length);
+      for (const line of r.json.lines) assert.equal(line.source, source);
+    }
+    const noSource = await httpGet(base + "/api/logs?source=no-such-source");
+    assert.equal(noSource.status, 200);
+    assert.deepEqual(noSource.json.lines, []);
+    assert.equal(noSource.json.total, 0);
+
+    // q: case-insensitive substring on text
+    const sample = all.find((l) => l.text.split(/\s+/).some((w) => /^[a-z]{5,}$/i.test(w))) || all[all.length - 1];
+    const word = (sample.text.match(/[a-z]{5,}/i) || [sample.text.slice(0, 4) || "x"])[0];
+    const needle = word.toUpperCase();
+    const qr = await httpGet(base + "/api/logs?limit=2000&q=" + encodeURIComponent(needle));
+    assert.equal(qr.status, 200);
+    const expectedQ = all.filter((l) => l.text.toLowerCase().includes(word.toLowerCase()));
+    assert.ok(expectedQ.length >= 1, "the chosen needle matches at least one line");
+    assert.deepEqual(idsOf(qr.json.lines), idsOf(expectedQ), "q matches case-insensitively on text");
+    assert.equal(qr.json.total, expectedQ.length);
+    for (const line of qr.json.lines) assert.ok(line.text.toLowerCase().includes(word.toLowerCase()));
+
+    const noQ = await httpGet(base + "/api/logs?q=" + encodeURIComponent("zzz-no-such-log-entry-zzz"));
+    assert.equal(noQ.status, 200);
+    assert.deepEqual(noQ.json.lines, []);
+    assert.equal(noQ.json.total, 0);
+
+    // combined filters + limit apply together
+    const errLine = all.find((l) => l.level === "error");
+    const errWord = (errLine.text.match(/[a-z0-9]{4,}/i) || [errLine.text.slice(0, 3) || "e"])[0];
+    const comboParams = new URLSearchParams({ level: "error", source: errLine.source, q: errWord, limit: "2" });
+    const combo = await httpGet(base + "/api/logs?" + comboParams.toString());
+    assert.equal(combo.status, 200);
+    const expectedCombo = all.filter(
+      (l) => l.level === "error" && l.source === errLine.source && l.text.toLowerCase().includes(errWord.toLowerCase())
+    );
+    assert.deepEqual(idsOf(combo.json.lines), idsOf(expectedCombo.slice(-2)), "combined filters then newest-2 limit");
+    assert.equal(combo.json.total, expectedCombo.length);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /api/insights
+// ---------------------------------------------------------------------------
+
+test("GET /api/insights returns { insights } in severity/id order, matching the snapshot", DEMO, async () => {
+  await withServer({}, async ({ base }) => {
+    let before;
+    let r;
+    let after;
+    await waitFor(
+      async () => {
+        before = (await httpGet(base + "/api/snapshot")).json;
+        r = await httpGet(base + "/api/insights");
+        after = (await httpGet(base + "/api/snapshot")).json;
+        const served = r.json && Array.isArray(r.json.insights) ? r.json.insights : [];
+        const ids = [...before.insights, ...served, ...after.insights];
+        return hasInsight(ids, "disk-high") && hasInsight(ids, "port-open") && hasInsight(ids, "sqlite-wal");
+      },
+      { timeoutMs: 5000, intervalMs: 120, label: "demo insights disk-high, port-open, sqlite-wal" }
+    );
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get("content-type"), /^application\/json/);
+    assert.ok(r.json && typeof r.json === "object" && !Array.isArray(r.json), "body is an object");
+    assert.ok(Array.isArray(r.json.insights), "body.insights is an array");
+    for (const ins of r.json.insights) assertInsightShape(ins);
+    assertInsightsOrder(r.json.insights);
+
+    const known = new Set([...before.insights, ...after.insights].map((i) => i.id));
+    for (const ins of r.json.insights) {
+      assert.ok(known.has(ins.id), `insight ${ins.id} appears in the neighbouring snapshots`);
+    }
+    // /api/insights mirrors snapshot.insights exactly when no tick happened around it
+    if (before.insights.map((i) => i.id).join("|") === after.insights.map((i) => i.id).join("|")) {
+      assert.deepEqual(r.json.insights, before.insights, "/api/insights equals snapshot.insights");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 404s
+// ---------------------------------------------------------------------------
+
+test("unknown /api/* routes return 404 JSON; unknown static paths return 404 text/plain", BASE, async () => {
+  await withServer({}, async ({ base }) => {
+    for (const path of ["/api/nope", "/api/", "/api/snapshot/extra", "/api/v1/healthz"]) {
+      const r = await httpGet(base + path);
+      assert.equal(r.status, 404, `${path} status`);
+      assert.match(r.headers.get("content-type"), /^application\/json/, `${path} content-type`);
+      assert.ok(r.json && typeof r.json === "object", `${path} JSON body`);
+      assert.equal(typeof r.json.error, "string");
+      assert.ok(r.json.error.length > 0, `${path} has an error message`);
+      assertSecurityHeaders(r.headers, path);
+      assertNoCors(r.headers, path);
+    }
+
+    for (const path of ["/nope.txt", "/assets/unknown.js", "/assets/", "/src/server.js", "/package.json", "/index.htm"]) {
+      const r = await httpGet(base + path);
+      assert.equal(r.status, 404, `${path} status`);
+      assert.match(r.headers.get("content-type"), /^text\/plain/, `${path} content-type`);
+      assert.ok(!r.text.trim().startsWith("{"), `${path} is not JSON`);
+      assert.ok(!r.text.includes(SECRET), `${path} does not leak config`);
+      assertSecurityHeaders(r.headers, path);
+      assertNoCors(r.headers, path);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// security headers + CSP
+// ---------------------------------------------------------------------------
+
+test("every response carries the exact security headers and CSP", BASE, async () => {
+  await withServer({}, async ({ base }) => {
+    const checks = [
+      ["/", 200],
+      ["/api/healthz", 200],
+      ["/api/snapshot", 200],
+      ["/api/logs", 200],
+      ["/api/insights", 200],
+      ["/api/nope", 404],
+      ["/nope.txt", 404],
+      ["/assets/app.css", 200],
+      ["/assets/app.js", 200],
+      ["/assets/icon.svg", 200],
+    ];
+    for (const [path, status] of checks) {
+      const r = await httpGet(base + path);
+      assert.equal(r.status, status, `${path} status`);
+      assert.equal(r.headers.get("content-security-policy"), CSP, `${path} CSP is exact`);
+      assert.equal(r.headers.get("x-content-type-options"), "nosniff", `${path} nosniff`);
+      assert.equal(r.headers.get("referrer-policy"), "no-referrer", `${path} referrer-policy`);
+      assert.equal(r.headers.get("x-frame-options"), "DENY", `${path} frame options`);
+      assert.equal(r.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=()", `${path} permissions-policy`);
+      assertNoCors(r.headers, path);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// static assets
+// ---------------------------------------------------------------------------
+
+test("GET / serves the HTML shell and /assets/* return 200 with the right content types", BASE, async () => {
+  await withServer({}, async ({ base }) => {
+    const page = await httpGet(base + "/");
+    assert.equal(page.status, 200);
+    assert.equal(page.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.match(page.text, /<!doctype html>|<html/i);
+    assert.equal(page.headers.get("cache-control"), "no-cache");
+    assertNoCors(page.headers, "/");
+
+    const assets = [
+      ["/assets/app.css", /^text\/css; charset=utf-8$/],
+      ["/assets/app.js", /^(text|application)\/javascript; charset=utf-8$/],
+      ["/assets/icon.svg", /^image\/svg\+xml(; charset=utf-8)?$/],
+    ];
+    for (const [path, contentType] of assets) {
+      const r = await httpGet(base + path);
+      assert.equal(r.status, 200, `${path} status`);
+      assert.match(r.headers.get("content-type"), contentType, `${path} content-type`);
+      assert.equal(r.headers.get("cache-control"), "no-cache", `${path} cache-control`);
+      assert.equal(typeof r.text, "string", `${path} body is text`);
+      if (path === "/assets/icon.svg") assert.match(r.text, /<svg[\s>]/i, "icon is an SVG document");
+      assertSecurityHeaders(r.headers, path);
+      assertNoCors(r.headers, path);
+    }
+
+    // no directory listing / file serving beyond the bundled assets
+    const dir = await httpGet(base + "/assets");
+    assert.equal(dir.status, 404);
+    assert.match(dir.headers.get("content-type"), /^text\/plain/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SSE (no token)
+// ---------------------------------------------------------------------------
+
+test("GET /api/stream sends SSE headers (text/event-stream, no-store, keep-alive, X-Accel-Buffering: no)", BASE, async () => {
+  await withServer({}, async ({ base }) => {
+    const stream = await openRaw(base + "/api/stream");
+    try {
+      assert.equal(stream.status, 200);
+      assert.match(stream.headers["content-type"], /^text\/event-stream/, "content-type");
+      assert.match(stream.headers["cache-control"], /no-store/, "cache-control no-store");
+      assert.equal(stream.headers["connection"], "keep-alive", "Connection: keep-alive");
+      assert.equal(stream.headers["x-accel-buffering"], "no", "X-Accel-Buffering: no");
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+        assert.equal(stream.headers[name], value, `SSE ${name} header`);
+      }
+      assert.equal(stream.headers["access-control-allow-origin"], undefined, "no CORS header on SSE");
+    } finally {
+      stream.destroy();
+    }
+  });
+});
+
+test("GET /api/stream with fetch delivers event: logs then event: snapshot within 3 s", DEMO, async () => {
+  await withServer({}, async ({ base }) => {
+    const sse = await openSse(base + "/api/stream");
+    try {
+      assert.equal(sse.status, 200);
+      assert.match(sse.headers.get("content-type"), /^text\/event-stream/);
+      const logsEv = await waitFor(() => sse.events.find((e) => e.event === "logs"), {
+        timeoutMs: 3000,
+        label: "first SSE logs event",
+      });
+      const snapEv = await waitFor(() => sse.events.find((e) => e.event === "snapshot"), {
+        timeoutMs: 3000,
+        label: "first SSE snapshot event",
+      });
+      assert.equal(sse.events[0].event, "logs", "logs event arrives first");
+      assert.equal(sse.events[1].event, "snapshot", "snapshot event arrives second");
+
+      assert.ok(logsEv.data && Array.isArray(logsEv.data.lines), "logs event data.lines is an array");
+      assert.ok(logsEv.data.lines.length >= 1, "initial logs frame carries buffered lines");
+      assert.ok(logsEv.data.lines.length <= 400, "initial logs frame carries at most 400 lines");
+      for (const line of logsEv.data.lines) assertLineShape(line);
+      assertIncreasingIds(idsOf(logsEv.data.lines), "initial logs frame");
+
+      assertSnapshotShape(snapEv.data, { demo: true, intervalMs: 200, history: 30 });
+
+      // Event payloads are single-line JSON in data: and frames are separated by blank lines.
+      assert.ok(sse.raw.includes("event: logs\ndata: "), "raw stream has event: logs with data: line");
+      assert.ok(sse.raw.includes("event: snapshot\ndata: "), "raw stream has event: snapshot with data: line");
+      const frames = sse.raw.split("\n\n").filter((f) => f.startsWith("event: "));
+      assert.ok(frames.length >= 2);
+      for (const frame of frames) {
+        const dataLines = frame.split("\n").filter((l) => l.startsWith("data:"));
+        assert.equal(dataLines.length, 1, "each event payload is a single data: line");
+        assert.doesNotThrow(() => JSON.parse(dataLines[0].slice(5).trim()), "data: line is valid JSON");
+      }
+
+      // The next tick pushes another snapshot over the same connection.
+      await waitFor(() => sse.events.filter((e) => e.event === "snapshot").length >= 2, {
+        timeoutMs: 3000,
+        label: "second SSE snapshot event",
+      });
+      const snaps = sse.events.filter((e) => e.event === "snapshot").map((e) => e.data);
+      assert.ok(snaps[1].history.cpu.length > snaps[0].history.cpu.length, "later SSE snapshot has more history samples");
+    } finally {
+      sse.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// token mode
+// ---------------------------------------------------------------------------
+
+test("token mode: /api/* requires the token via header, bearer, cookie or ?token= (303 + HttpOnly SameSite=Strict cookie)", DEMO, async () => {
+  await withServer({ token: SECRET }, async ({ base }) => {
+    // missing token
+    const bare = await httpGet(base + "/api/snapshot");
+    assert.equal(bare.status, 401);
+    assert.match(bare.headers.get("content-type"), /^application\/json/);
+    assert.deepEqual(bare.json, { error: "A token is required." });
+    assertSecurityHeaders(bare.headers, "401 /api/snapshot");
+    assert.equal(bare.headers.get("set-cookie"), null, "no cookie is set on a plain 401");
+
+    // wrong tokens of every kind
+    const wrongCases = [
+      { headers: { "X-Mothlight-Token": "wrong" } },
+      { headers: { "X-Mothlight-Token": SECRET + "-extra" } },
+      { headers: { "X-Mothlight-Token": SECRET.slice(0, -1) } },
+      { headers: { Authorization: "Bearer nope" } },
+      { headers: { Authorization: "Bearer " } },
+      { headers: { Authorization: "Basic " + SECRET } },
+      { headers: { Cookie: "ml_token=wrong" } },
+      { headers: { Cookie: "other=" + SECRET } },
+      { headers: { "X-Mothlight-Token": "wrong", Cookie: "ml_token=also-wrong" } },
+    ];
+    for (const opts of wrongCases) {
+      const r = await httpGet(base + "/api/snapshot", opts);
+      assert.equal(r.status, 401, `401 for ${JSON.stringify(opts.headers)}`);
+      assert.deepEqual(r.json, { error: "A token is required." });
+      assert.equal(r.headers.get("set-cookie"), null, "no cookie on wrong token");
+      assert.ok(!r.text.includes(SECRET), "401 body never echoes the configured token");
+    }
+    for (const path of ["/api/logs?token=nope", "/api/healthz?token=nope", "/api/insights?token=", "/api/stream?token=nope"]) {
+      const r = await httpGet(base + path);
+      assert.equal(r.status, 401, `401 for ${path}`);
+      assert.deepEqual(r.json, { error: "A token is required." });
+      assert.equal(r.headers.get("set-cookie"), null, "no cookie for a wrong query token");
+    }
+
+    // X-Mothlight-Token header
+    const viaHeader = await httpGet(base + "/api/snapshot", { headers: { "X-Mothlight-Token": SECRET } });
+    assert.equal(viaHeader.status, 200);
+    assertSnapshotShape(viaHeader.json, { demo: true, token: true, intervalMs: 200, history: 30 });
+    assert.equal(viaHeader.json.meta.remote, true);
+    assert.equal(viaHeader.json.meta.mode, "demo");
+    assert.equal(viaHeader.headers.get("set-cookie"), null);
+
+    // Authorization: Bearer
+    const viaBearer = await httpGet(base + "/api/snapshot", { headers: { Authorization: `Bearer ${SECRET}` } });
+    assert.equal(viaBearer.status, 200);
+    assert.equal(viaBearer.json.meta.remote, true);
+    assertSnapshotShape(viaBearer.json, { demo: true, token: true });
+
+    // healthz and logs also require the token
+    const health = await httpGet(base + "/api/healthz", { headers: { "X-Mothlight-Token": SECRET } });
+    assert.equal(health.status, 200);
+    assert.equal(health.json.ok, true);
+
+    // ?token= → 303 redirect to the same URL without the query + cookie
+    const viaQuery = await httpGet(base + "/api/snapshot?token=" + SECRET);
+    assert.equal(viaQuery.status, 303);
+    assert.equal(viaQuery.headers.get("location"), "/api/snapshot");
+    assert.equal(viaQuery.text, "", "303 has an empty body");
+    const setCookie = viaQuery.headers.get("set-cookie");
+    assert.ok(setCookie, "303 sets a cookie");
+    assert.match(setCookie, /^ml_token=s3cret-token;/, "cookie name is ml_token with the token value");
+    assert.match(setCookie, /HttpOnly/i, "cookie is HttpOnly");
+    assert.match(setCookie, /SameSite=Strict/i, "cookie is SameSite=Strict");
+    assert.match(setCookie, /Path=\//, "cookie path is /");
+    assert.match(setCookie, /Max-Age=2592000/, "cookie lasts 30 days");
+    assert.ok(!/;\s*Secure/i.test(setCookie), "cookie is not marked Secure on plain http loopback");
+    assertSecurityHeaders(viaQuery.headers, "303 token redirect");
+    const cookiePair = setCookie.split(";")[0];
+
+    // the cookie alone is accepted
+    const viaCookie = await httpGet(base + "/api/snapshot", { headers: { Cookie: cookiePair } });
+    assert.equal(viaCookie.status, 200);
+    assertSnapshotShape(viaCookie.json, { demo: true, token: true });
+
+    // query token + other params: redirect keeps the other params, drops only token
+    const withParams = await httpGet(base + "/api/logs?level=error&token=" + SECRET + "&limit=5");
+    assert.equal(withParams.status, 303);
+    const loc = new URL(withParams.headers.get("location"), base);
+    assert.equal(loc.pathname, "/api/logs");
+    assert.equal(loc.searchParams.get("token"), null, "redirect target has no token");
+    assert.equal(loc.searchParams.get("level"), "error");
+    assert.equal(loc.searchParams.get("limit"), "5");
+    assert.equal(loc.search, "?level=error&limit=5");
+
+    // static assets and unknown API routes also sit behind the token
+    const asset = await httpGet(base + "/assets/app.js");
+    assert.equal(asset.status, 401);
+    assert.match(asset.headers.get("content-type"), /^text\/html/);
+    assert.ok(!asset.text.includes(SECRET), "token page never contains the token");
+
+    const notFound = await httpGet(base + "/api/does-not-exist", { headers: { "X-Mothlight-Token": SECRET } });
+    assert.equal(notFound.status, 404);
+    assert.ok(notFound.json && typeof notFound.json.error === "string");
+    assert.ok(!notFound.text.includes(SECRET), "404 body never reveals config");
+    const notFoundPlain = await httpGet(base + "/does-not-exist", { headers: { "X-Mothlight-Token": SECRET } });
+    assert.equal(notFoundPlain.status, 404);
+    assert.match(notFoundPlain.headers.get("content-type"), /^text\/plain/);
+    assert.ok(!notFoundPlain.text.includes(SECRET), "plain 404 never reveals config");
+
+    // SSE works with header/cookie auth
+    const sse = await openSse(base + "/api/stream", { headers: { Cookie: cookiePair } });
+    try {
+      assert.equal(sse.status, 200);
+      assert.match(sse.headers.get("content-type"), /^text\/event-stream/);
+      const snapEv = await waitFor(() => sse.events.find((e) => e.event === "snapshot"), {
+        timeoutMs: 3000,
+        label: "token-mode SSE snapshot",
+      });
+      assert.equal(snapEv.data.meta.remote, true);
+    } finally {
+      sse.close();
+    }
+    const sseBare = await httpGet(base + "/api/stream");
+    assert.equal(sseBare.status, 401);
+    assert.deepEqual(sseBare.json, { error: "A token is required." });
+  });
+});
+
+test("token mode: browser flow – / shows a token form, ?token= sets the cookie and redirects to /", DEMO, async () => {
+  await withServer({ token: SECRET }, async ({ base }) => {
+    const root = await httpGet(base + "/");
+    assert.equal(root.status, 401);
+    assert.match(root.headers.get("content-type"), /^text\/html/);
+    assert.match(root.text, /<form[\s>]/i, "token form is present");
+    assert.match(root.text, /name="token"/, "token input is present");
+    assert.ok(!root.text.includes(SECRET), "token page does not reveal the token");
+    assertSecurityHeaders(root.headers, "401 /");
+
+    const wrong = await httpGet(base + "/?token=nope");
+    assert.equal(wrong.status, 401);
+    assert.match(wrong.text, /<form[\s>]/i, "wrong token re-renders the form");
+    assert.ok(!wrong.text.includes(SECRET), "wrong-token page does not reveal the token");
+    assert.equal(wrong.headers.get("set-cookie"), null, "wrong token sets no cookie");
+
+    const good = await httpGet(base + "/?token=" + SECRET);
+    assert.equal(good.status, 303);
+    assert.equal(good.headers.get("location"), "/", "redirect strips the token query");
+    const setCookie = good.headers.get("set-cookie");
+    assert.ok(setCookie && /^ml_token=s3cret-token;/.test(setCookie), "cookie is set on /");
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+    const cookiePair = setCookie.split(";")[0];
+
+    const page = await httpGet(base + "/", { headers: { Cookie: cookiePair } });
+    assert.equal(page.status, 200);
+    assert.equal(page.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.ok(!page.text.includes(SECRET), "served page never embeds the token");
+
+    // other query params survive the redirect
+    const extra = await httpGet(base + "/?token=" + SECRET + "&view=logs");
+    assert.equal(extra.status, 303);
+    assert.equal(extra.headers.get("location"), "/?view=logs");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ephemeral ports
+// ---------------------------------------------------------------------------
+
+test("port 0 picks a distinct ephemeral loopback port and reports it in the URL", BASE, async () => {
+  const a = await startServer();
+  const b = await startServer();
+  try {
+    for (const srv of [a, b]) {
+      assert.ok(Number.isInteger(srv.port) && srv.port > 0 && srv.port < 65536, `ephemeral port (got ${srv.port})`);
+      assert.equal(srv.base, `http://127.0.0.1:${srv.port}`);
+      assert.equal(srv.info.url, srv.base);
+      assert.equal(srv.info.port, srv.port);
+      assert.equal(srv.info.host, "127.0.0.1");
+      assert.ok(srv.app.server.listening, "HTTP server is listening");
+      const h = await httpGet(srv.base + "/api/healthz");
+      assert.equal(h.status, 200);
+      assert.equal(h.json.ok, true);
+    }
+    assert.notEqual(a.port, b.port, "two runtimes on port 0 get different ports");
+  } finally {
+    await a.close();
+    await b.close();
+    assert.equal(a.app.server.listening, false);
+    assert.equal(b.app.server.listening, false);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// misc contract details
+// ---------------------------------------------------------------------------
+
+test("raw HTTP response carries security headers on / too, and HEAD /api/healthz works", BASE, async () => {
+  await withServer({}, async ({ base }) => {
+    const root = await rawRequest(base + "/");
+    assert.equal(root.status, 200);
+    assert.match(root.headers["content-type"], /^text\/html; charset=utf-8/);
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      assert.equal(root.headers[name], value, `raw / ${name}`);
+    }
+    assert.equal(root.headers["access-control-allow-origin"], undefined);
+    assert.match(root.text, /<html/i);
+
+    const head = await rawRequest(base + "/api/healthz", { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(head.text, "");
+    assert.match(head.headers["content-type"], /^application\/json/);
+  });
+});
+
+test("server.stop() is idempotent and closes the listener", BASE, async () => {
+  const srv = await startServer();
+  await srv.close();
+  assert.equal(srv.app.server.listening, false);
+  await srv.close();
+  await assert.rejects(() => fetch(srv.base + "/api/healthz"));
+});
