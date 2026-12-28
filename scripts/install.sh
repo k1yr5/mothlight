@@ -16,10 +16,12 @@
 #   curl -fsSLo install.sh https://raw.githubusercontent.com/k1yr5/mothlight/main/scripts/install.sh
 #   less install.sh && sh install.sh
 #     Save the script, read it, then run it. Do not pipe it straight from curl into sh: save it
-#     first so you can inspect what runs on your machine. The script downloads exactly one file,
+#     first so you can inspect what runs on your machine.
+#
+# The script downloads exactly one file,
 #   https://raw.githubusercontent.com/k1yr5/mothlight/<VERSION>/mothlight.js
-# checks that Node.js 22.5 or newer is available, marks the file executable and prints the
-# next steps.
+# checks that Node.js 22.5 or newer is available, verifies the bundle runs, marks it executable
+# and prints the next steps.
 
 set -eu
 
@@ -111,6 +113,11 @@ case "$first_line" in
 	*) fail "the downloaded file is not a mothlight bundle (unexpected first line)." ;;
 esac
 grep -q 'mothlight' "$tmp" 2>/dev/null || fail "the downloaded file does not look like mothlight."
+reported="$(node "$tmp" --version 2>/dev/null || true)"
+case "$reported" in
+	'mothlight '*) ;;
+	*) fail "the downloaded bundle did not run under Node.js v$node_version (got '${reported:-no version output}')." ;;
+esac
 
 # ---------- 4. Install ----------
 chmod 755 "$tmp" || fail "could not make '$tmp' executable."
@@ -119,7 +126,8 @@ trap - EXIT HUP INT TERM
 
 # ---------- 5. Next steps ----------
 say ""
-say "Installed mothlight ($VERSION) to $target"
+bundle_version="${reported#mothlight }"
+say "Installed mothlight $bundle_version ($VERSION) to $target"
 say "Node.js v$node_version detected."
 say ""
 say "Next steps:"

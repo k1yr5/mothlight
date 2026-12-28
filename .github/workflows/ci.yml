@@ -87,10 +87,129 @@ jobs:
 
           # /api/stream -> SSE frames begin with "event:"
           curl -sN --max-time 3 http://127.0.0.1:18123/api/stream >stream.txt || true
-          head -c 256 stream.txt | grep -q 'event:'
+          chunk="$(head -c 256 stream.txt)"
+          [[ "$chunk" == *"event:"* ]]
 
           # /assets/app.js -> 200
           code="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18123/assets/app.js)"
           test "$code" = "200"
 
           echo "smoke: OK (healthz, snapshot, stream, assets/app.js)"
+
+  container:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build --tag mothlight:ci .
+
+      - name: Run with a token from a read-only root filesystem
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --name mothlight-token \
+            --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --health-interval=1s --health-retries=3 --health-start-period=0s \
+            --publish 127.0.0.1:14280:4280 \
+            --env MOTHLIGHT_TOKEN=ci-token-not-a-secret \
+            mothlight:ci
+
+          cleanup() {
+            docker rm --force mothlight-token >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          ready=0
+          for _ in $(seq 1 40); do
+            if curl -fsS -H 'X-Mothlight-Token: ci-token-not-a-secret' http://127.0.0.1:14280/api/healthz >health.json 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::container did not become ready; logs:"
+            docker logs mothlight-token || true
+            exit 1
+          fi
+
+          cat health.json
+          echo
+          grep -q '"ok":true' health.json
+
+          # Without the token, API requests are refused.
+          code="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:14280/api/healthz)"
+          test "$code" = "401"
+
+          # The image runs as the unprivileged "node" user.
+          test "$(docker exec mothlight-token id -un)" = "node"
+
+          # The image HEALTHCHECK reports healthy.
+          status="unknown"
+          for _ in $(seq 1 30); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' mothlight-token)"
+            [ "$status" = "healthy" ] && break
+            sleep 1
+          done
+          if [ "$status" != "healthy" ]; then
+            echo "::error::container health status is '$status'; health log:"
+            docker inspect --format '{{json .State.Health}}' mothlight-token || true
+            docker logs mothlight-token || true
+            exit 1
+          fi
+
+      - name: Run without a token (generated token is printed in the logs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --name mothlight-generated \
+            --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --health-interval=1s --health-retries=3 --health-start-period=0s \
+            --publish 127.0.0.1:14281:4280 \
+            mothlight:ci
+
+          cleanup() {
+            docker rm --force mothlight-generated >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          ready=0
+          for _ in $(seq 1 40); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:14281/api/healthz 2>/dev/null || true)"
+            if [ "$code" = "401" ]; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::container did not start; logs:"
+            docker logs mothlight-generated || true
+            exit 1
+          fi
+
+          # The generated token appears in the startup banner so the operator can open the URL.
+          docker logs mothlight-generated >container.log 2>&1
+          cat container.log
+          grep -q 'token generated because the bind address is not loopback' container.log
+          grep -q 'http://127.0.0.1:4280/?token=' container.log
+
+          # With a generated token, the HEALTHCHECK still reports healthy (HTTP 401 counts as up).
+          status="unknown"
+          for _ in $(seq 1 30); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' mothlight-generated)"
+            [ "$status" = "healthy" ] && break
+            sleep 1
+          done
+          if [ "$status" != "healthy" ]; then
+            echo "::error::container health status is '$status'; health log:"
+            docker inspect --format '{{json .State.Health}}' mothlight-generated || true
+            docker logs mothlight-generated || true
+            exit 1
+          fi
