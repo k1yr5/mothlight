@@ -350,6 +350,16 @@ test("GET / serves the HTML shell and /assets/* return 200 with the right conten
       assertNoCors(r.headers, path);
     }
 
+    // Bodies are served verbatim from the generated UI bundle, not placeholders. Raw requests
+    // are used so fetch cannot strip a leading BOM from the served bytes.
+    const bundle = require("../src/ui/bundle.js");
+    assert.ok(bundle.html.length > 0 && bundle.css.length > 0 && bundle.js.length > 0 && bundle.icon.length > 0, "UI bundle assets are non-empty");
+    for (const [path, prop] of [["/", "html"], ["/assets/app.css", "css"], ["/assets/app.js", "js"], ["/assets/icon.svg", "icon"]]) {
+      const r = await rawRequest(base + path);
+      assert.equal(r.status, 200, `${path} status`);
+      assert.equal(r.text, bundle[prop], `${path} serves bundle.${prop} verbatim`);
+    }
+
     // no directory listing / file serving beyond the bundled assets
     const dir = await httpGet(base + "/assets");
     assert.equal(dir.status, 404);
@@ -376,6 +386,36 @@ test("GET /api/stream sends SSE headers (text/event-stream, no-store, keep-alive
       assert.equal(stream.headers["access-control-allow-origin"], undefined, "no CORS header on SSE");
     } finally {
       stream.destroy();
+    }
+  });
+});
+
+test("GET /api/stream caps the initial logs frame at the newest 400 buffered lines", DEMO, async () => {
+  // One tick per call with a long interval: no background tick can alter the buffer while we
+  // compare the SSE backlog with /api/logs.
+  await withServer({ intervalMs: 60000 }, async ({ base, app }) => {
+    for (let i = 0; i < 240; i++) await app.tickNow();
+    const logs = await httpGet(base + "/api/logs?limit=2000");
+    assert.equal(logs.status, 200);
+    assert.ok(logs.json.lines.length > 400, `need more than 400 buffered lines (got ${logs.json.lines.length})`);
+    assert.ok(logs.json.lines.length < 2000, "buffer still holds every line produced by the test");
+
+    const sse = await openSse(base + "/api/stream");
+    try {
+      const logsEv = await waitFor(() => sse.events.find((e) => e.event === "logs"), {
+        timeoutMs: 3000,
+        label: "capped initial logs frame",
+      });
+      assert.equal(logsEv.data.lines.length, 400, "initial logs frame carries exactly 400 lines");
+      assert.deepEqual(idsOf(logsEv.data.lines), idsOf(logs.json.lines.slice(-400)), "initial frame is the newest 400 buffered lines");
+      const snapEv = await waitFor(() => sse.events.find((e) => e.event === "snapshot"), {
+        timeoutMs: 3000,
+        label: "snapshot after capped initial logs frame",
+      });
+      assert.equal(snapEv.data.meta.intervalMs, 60000);
+      assert.equal(snapEv.data.history.cpu.length, 30, "240 manual ticks fill the 30-sample history");
+    } finally {
+      sse.close();
     }
   });
 });
@@ -638,6 +678,36 @@ test("raw HTTP response carries security headers on / too, and HEAD /api/healthz
     assert.equal(head.text, "");
     assert.match(head.headers["content-type"], /^application\/json/);
   });
+});
+
+test("history keeps the newest config.history samples, oldest → newest, aligned across metrics", BASE, async () => {
+  const srv = await startServer({ intervalMs: 60000, history: 10 });
+  try {
+    const seenCpu = [];
+    const seenMem = [];
+    // start() already took one sample; take 14 more so the 10-sample ring must drop old ones.
+    for (let i = 0; i < 14; i++) {
+      const snap = await srv.app.tickNow();
+      seenCpu.push(Math.round((Number(snap.system.cpu.usagePct) || 0) * 10) / 10);
+      seenMem.push(Math.round((Number(snap.system.mem.usedPct) || 0) * 10) / 10);
+    }
+    const r = await httpGet(srv.base + "/api/snapshot");
+    assert.equal(r.status, 200);
+    const snap = r.json;
+    const h = snap.history;
+    assert.equal(snap.meta.historySize, 10);
+    for (const k of ["cpu", "mem", "rxBps", "txBps"]) {
+      assert.equal(h[k].length, 10, `history.${k} is trimmed to config.history`);
+    }
+    assert.deepEqual(h.cpu, seenCpu.slice(-10), "cpu history is the newest 10 samples in oldest → newest order");
+    assert.deepEqual(h.mem, seenMem.slice(-10), "mem history is the newest 10 samples in oldest → newest order");
+    const rx = snap.network.interfaces.reduce((sum, iface) => sum + (Number(iface.rxBps) || 0), 0);
+    const tx = snap.network.interfaces.reduce((sum, iface) => sum + (Number(iface.txBps) || 0), 0);
+    assert.equal(h.rxBps[h.rxBps.length - 1], Math.round(rx), "newest rxBps sample is the current interface rate sum");
+    assert.equal(h.txBps[h.txBps.length - 1], Math.round(tx), "newest txBps sample is the current interface rate sum");
+  } finally {
+    await srv.close();
+  }
 });
 
 test("server.stop() is idempotent and closes the listener", BASE, async () => {
