@@ -29,6 +29,31 @@ jobs:
       - name: Check installer syntax
         run: sh -n scripts/install.sh
 
+      - name: Lint installer with ShellCheck
+        run: shellcheck --shell=sh scripts/install.sh
+
+      - name: Installer end-to-end check (main branch pushes)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d)"
+          installed=0
+          for attempt in 1 2 3 4 5; do
+            # raw.githubusercontent.com can trail a fresh push by a few seconds.
+            if DEST="$dest" VERSION=main sh scripts/install.sh; then
+              installed=1
+              break
+            fi
+            sleep 4
+          done
+          if [ "$installed" -ne 1 ]; then
+            echo "::error::scripts/install.sh could not install the bundle from main"
+            exit 1
+          fi
+          cmp -s "$dest/mothlight.js" mothlight.js
+          "$dest/mothlight.js" --version
+
       - name: Validate docker-compose.yml
         env:
           MOTHLIGHT_TOKEN: ci-placeholder-not-a-secret
