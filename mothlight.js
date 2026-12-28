@@ -5583,7 +5583,10 @@ function parseMeminfo(text) {
  * Filesystem names and mount points may contain spaces, so the capacity
  * column (`NN%`) anchors the row: the four tokens before it are filesystem,
  * total, used and available; everything after it is the mount point.
- * Header lines, wrapped filesystem names and `df:` error lines are skipped.
+ * Header lines, `df:` error lines and zero-block rows with `-` capacity are
+ * skipped. BSD/macOS df wraps a long filesystem name onto its own line with
+ * an indented numeric continuation line below it; those are joined back
+ * together (the continuation must start with whitespace and follow the name).
  *
  * @param {string|Buffer} text
  * @returns {Array<{mount: string, fs: string, totalBytes: number, usedBytes: number, availBytes: number, usedPct: number}>}
@@ -5592,6 +5595,7 @@ function parseDf(text) {
   const raw = toText(text);
   if (!raw.trim()) return [];
   const out = [];
+  let pendingFs = null;
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -5603,13 +5607,23 @@ function parseDf(text) {
         break;
       }
     }
-    if (capIdx < 4) continue;
-    const fsTokens = tokens.slice(0, capIdx - 3);
+    const indented = /^[ \t]/.test(line);
+    if (capIdx === -1) {
+      // A name-only line (wrapped filesystem) is remembered for the next
+      // indented continuation line; errors and stray indented junk clear it.
+      if (indented || /^df:/.test(trimmed)) pendingFs = null;
+      else pendingFs = trimmed;
+      continue;
+    }
+    let fsTokens = capIdx >= 4 ? tokens.slice(0, capIdx - 3) : [];
+    if (capIdx === 3 && pendingFs !== null && indented) fsTokens = [pendingFs];
+    pendingFs = null;
+    if (fsTokens.length === 0 || capIdx < 3) continue;
     const totalRaw = tokens[capIdx - 3];
     const usedRaw = tokens[capIdx - 2];
     const availRaw = tokens[capIdx - 1];
     const mount = tokens.slice(capIdx + 1).join(' ');
-    if (fsTokens.length === 0 || !mount) continue;
+    if (!mount) continue;
     if (!/^\d+$/.test(totalRaw) || !/^\d+$/.test(usedRaw) || !/^\d+$/.test(availRaw)) continue;
     const pct = parseInt(tokens[capIdx], 10);
     out.push({

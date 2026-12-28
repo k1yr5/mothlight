@@ -261,6 +261,59 @@ test('parseDf: header-only, empty, junk, Buffer and CRLF input', () => {
   ]);
 });
 
+test('parseDf: wrapped long filesystem names (BSD/macOS) join their indented continuation row', () => {
+  const text = [
+    'Filesystem 1024-blocks Used Available Capacity Mounted on',
+    '//nas.example.com/very-long-share-name',
+    '                1048576    524288    524288      50% /mnt/team share',
+    '/dev/disk3s1s1   971350180  10268708 536688920       2% /',
+    'devfs                  200       200         0     100% /dev',
+  ].join('\n');
+  assert.deepEqual(parseDf(text), [
+    {
+      mount: '/mnt/team share',
+      fs: '//nas.example.com/very-long-share-name',
+      totalBytes: 1048576 * KIB,
+      usedBytes: 524288 * KIB,
+      availBytes: 524288 * KIB,
+      usedPct: 50,
+    },
+    {
+      mount: '/',
+      fs: '/dev/disk3s1s1',
+      totalBytes: 971350180 * KIB,
+      usedBytes: 10268708 * KIB,
+      availBytes: 536688920 * KIB,
+      usedPct: 2,
+    },
+    { mount: '/dev', fs: 'devfs', totalBytes: 200 * KIB, usedBytes: 200 * KIB, availBytes: 0, usedPct: 100 },
+  ]);
+
+  // First data row wrapped directly under the header (tabs indent too).
+  const firstWrapped = parseDf(
+    [
+      'Filesystem 1024-blocks Used Available Capacity Mounted on',
+      'very-long-nfs-export-name:/srv/data',
+      '\t2048 1024 1024 50% /mnt/data',
+    ].join('\n')
+  );
+  assert.deepEqual(
+    firstWrapped.map((d) => [d.fs, d.mount, d.usedPct]),
+    [['very-long-nfs-export-name:/srv/data', '/mnt/data', 50]]
+  );
+
+  // CRLF + Buffer input behaves the same.
+  assert.deepEqual(parseDf(Buffer.from(text.replace(/\n/g, '\r\n'), 'utf8')), parseDf(text));
+
+  // Conservative: orphan continuation rows, error lines before a continuation,
+  // non-indented numeric rows and bad numbers never borrow a pending name.
+  assert.deepEqual(parseDf('                1048576    524288    524288      50% /mnt/orphan'), []);
+  assert.deepEqual(parseDf('df: /mnt/nfs: Resource temporarily unavailable\n   1048576 524288 524288 50% /mnt/nfs'), []);
+  assert.deepEqual(parseDf('some-pending-name\n1048576 524288 524288 50% /mnt/flat'), []);
+  assert.deepEqual(parseDf('pending-name\n   garbage 524288 524288 50% /mnt/nfs'), []);
+  assert.deepEqual(parseDf('pending-name\n   10 5 5 - /mnt/nfs'), []);
+});
+
 test('parseDf: zero-block pseudo filesystems with "-" capacity are skipped (real GNU df output)', () => {
   const text = [
     'Filesystem     1024-blocks    Used Available Capacity Mounted on',
