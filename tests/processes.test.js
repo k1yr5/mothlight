@@ -611,6 +611,48 @@ test('collector (linux): failures yield [], and a later successful call recovers
   assert.equal(list[0].cpuPct, 5.5);
 });
 
+test('collector (win32): derived memPct is clamped to 0..100 even when rss exceeds totalmem', () => {
+  const rows = [
+    { Id: 1, ProcessName: 'tiny', CPU: 1, WorkingSet64: 0 },
+    { Id: 2, ProcessName: 'half', CPU: 2, WorkingSet64: 512 * 1024 * 1024 },
+    { Id: 3, ProcessName: 'huge', CPU: 3, WorkingSet64: 4 * 1024 * 1024 * 1024 },
+  ];
+  const list = createProcessCollector({
+    platform: 'win32',
+    exec: makeExec(JSON.stringify(rows)),
+    totalmem: () => 1024 * 1024 * 1024, // 1 GiB total, 'huge' reports 4 GiB
+  }).collect();
+  assert.deepEqual(list.map((p) => p.pid), [1, 2, 3]);
+  assert.equal(list[0].memPct, 0);
+  assert.equal(list[1].memPct, 50);
+  assert.equal(list[2].memPct, 100);
+  for (const p of list) assert.ok(p.memPct >= 0 && p.memPct <= 100);
+
+  const tinyTotal = createProcessCollector({
+    platform: 'win32',
+    exec: makeExec(JSON.stringify({ Id: 9, ProcessName: 'p', CPU: null, WorkingSet64: 4096 })),
+    totalmem: 1024,
+  }).collect();
+  assert.equal(tinyTotal[0].memPct, 100);
+});
+
+test('collector: non-object opts, null totalmem and non-numeric totalmem do not throw', () => {
+  const text = [PS_HEADER, psRow({ pid: 7, cpu: 1, command: '/bin/sh' })].join('\n');
+  for (const totalmem of [null, 'not-a-number', NaN]) {
+    const list = createProcessCollector({ platform: 'linux', exec: makeExec(text), totalmem }).collect();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].pid, 7);
+  }
+  const one = JSON.stringify({ Id: 3, ProcessName: 'p', CPU: null, WorkingSet64: 2048 });
+  for (const totalmem of [null, 'not-a-number', NaN]) {
+    const list = createProcessCollector({ platform: 'win32', exec: makeExec(one), totalmem }).collect();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].memPct, null);
+  }
+  assert.equal(typeof createProcessCollector(null).collect, 'function');
+  assert.equal(typeof createProcessCollector('nope').collect, 'function');
+});
+
 test('collector: each collect() call returns a fresh array', () => {
   const text = [PS_HEADER, psRow({ pid: 7, cpu: 1, command: '/bin/sh' })].join('\n');
   const exec = makeExec(text);
