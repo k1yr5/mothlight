@@ -1382,10 +1382,13 @@
     var links = document.querySelectorAll("#nav a[data-view], .topbar-actions a.about-link[data-view]");
     for (var l = 0; l < links.length; l++) {
       var link = links[l];
-      // About is reachable from both the rail nav and the top bar. Both shortcuts carry
-      // aria-current so the nav landmark and the always-visible header control agree; CSS
-      // keeps a single amber affordance on desktop and the top-bar icon is all that shows on phones.
-      if (link.getAttribute("data-view") === route) link.setAttribute("aria-current", "page");
+      var isCurrent = link.getAttribute("data-view") === route;
+      // About is reachable from both the rail and the top bar. The top-bar shortcut carries
+      // aria-current (it is the control visible at every width), while the rail copy is only
+      // styled as quieted by the stylesheet while the top-bar link is current; two elements
+      // claiming aria-current="page" for the same page is a duplicate for assistive tech.
+      if (link.classList.contains("nav-link-about")) isCurrent = false;
+      if (isCurrent) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     }
     // Opening another section starts at its top, not at the outer scroll position left behind
