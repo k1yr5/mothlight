@@ -99,8 +99,9 @@ application JSON, and extracts a timestamp from the bracketed or leading date in
 The dates printed inside the text follow the fixed simulated clock, so they advance with the
 tick and interval but do not match the `at` field on a run that started at a different time.
 
-**Network.** `eth0` has `10.0.0.24` and a `fe80::` link-local address; `lo` has the loopback
-addresses. Receive rates are 40–900 KB/s with a 4–12 MB/s spike around ticks 16–18, and
+**Network.** `eth0` has `10.0.0.24` (a `/24` host address on `10.0.0.0/24`) and a `fe80::`
+link-local address; `lo` has the loopback addresses. Receive rates are 40–900 KB/s with a
+4–12 MB/s spike around ticks 16–18, and
 cumulative byte counters grow with every tick. Tick 0 is the baseline total; from tick 1 on,
 each interface's counter increases by exactly its reported rate × the sampling interval, so
 the delta between two samples divided by `intervalMs` matches the `rxBps` / `txBps` shown on
@@ -154,6 +155,9 @@ It also checks the documented bounds across 24 seeds,
 drives the host through `logs.collect()` alone (60 calls, clock, ids and counters), checks
 that a missing or invalid `intervalMs` falls back to 2000, and confirms every `collect()`
 returns fresh copies so mutating a snapshot cannot leak into the next one. A dedicated check
+confirms that the default base time is captured when `createDemo()` runs (not lazily at the
+first collect), so sleeping before the first call never shifts the tick-0 timestamps and
+tick-1 lines still fall inside `(base, base + interval]`. Another check
 confirms that each tick's cumulative interface byte deltas equal the reported rates times the
 interval for `eth0` and `lo` at 500 ms, 1500 ms and 2000 ms. A 2,000-tick
 long run checks for drift: bounds hold, log ids and timestamps keep moving forward, `/var`

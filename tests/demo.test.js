@@ -458,6 +458,29 @@ test("determinism: same seed gives identical CPU, logs and full snapshot with a 
   }
 });
 
+test("default base time is captured at createDemo(): tick-0 timestamps ignore time spent before the first collect", () => {
+  const before = Date.now();
+  const demo = createDemo({ intervalMs: 2000 });
+  const createdAt = Date.now();
+  // Sleep past the creation window so a base captured lazily at the first collect() would
+  // push the tick-0 timestamps beyond createdAt.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 45);
+  const tick0 = collectSnapshot(demo);
+  const tick1 = collectSnapshot(demo);
+  const latestTick0 = Math.max(...tick0.logs.sources.map((s) => Date.parse(s.lastAt)));
+  // The backlog's last line is 6 s before the base time; nginx-access owns it.
+  const base = latestTick0 + 6000;
+  assert.ok(base >= before && base <= createdAt, `base ${new Date(base).toISOString()} sits between createDemo() start and return`);
+  assert.equal(tick0.logs.sources.find((s) => s.id === "nginx-access").lastAt, new Date(base - 6000).toISOString());
+  assert.equal(tick0.logs.newLines.length, 40);
+  assert.equal(tick0.system.uptimeSec, 86400 * 9, "uptime does not include the delay before the first collect");
+  const firstTick1 = Math.min(...tick1.logs.newLines.map((l) => Date.parse(l.at)));
+  assert.ok(firstTick1 > base && firstTick1 <= base + 2000, "tick-1 lines sit inside (base, base + interval]");
+  assert.equal(demo.system.collect(null).uptimeSec, 86400 * 9 + 4, "tick 2 uptime counts ticks, not wall-clock time");
+  const tick2Lines = demo.logs.collect().newLines;
+  assert.ok(tick2Lines.every((l) => Date.parse(l.at) > base + 2000 && Date.parse(l.at) <= base + 4000), "tick-2 lines sit inside (base + interval, base + 2 * interval]");
+});
+
 test("demo module performs no filesystem, OS, process, socket or SQLite access", () => {
   const demoPath = require.resolve("../src/demo.js");
   const source = fs.readFileSync(demoPath, "utf8");
