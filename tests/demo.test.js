@@ -657,3 +657,171 @@ test("collected objects are fresh copies: mutating one snapshot never leaks into
   assert.deepEqual(againDirty, againClean);
   assert.notEqual(againDirty.system.cpu.usagePct, 999);
 });
+
+test("long run (2,000 ticks): no drift, finite values, /var caps at 94%, twin instances stay identical", () => {
+  const intervalMs = 2000;
+  const opts = { intervalMs, seed: 0x51a7c0de, now: FIXED_NOW };
+  const demo = createDemo(opts);
+  const twin = createDemo(opts);
+  const sourceIds = ["nginx-access", "nginx-error", "app"];
+  const totals = {};
+  for (const id of sourceIds) totals[id] = { lineCount: 0, errorCount: 0, warnCount: 0, lastAt: null };
+  let prevId = 0;
+  let prevAt = -Infinity;
+  let prevRx = -1;
+  let prevTx = -1;
+  let prevOrders = null;
+  let ordersGrowth = 0;
+  let prevVarUsed = -1;
+  let capTick = null;
+  let minSpread = Infinity;
+  let minCore = Infinity;
+  let maxCore = -Infinity;
+  let varAt356 = null;
+  let varAt0 = null;
+  let ownSnapAt600 = null;
+  let twinSnapAt600 = null;
+  let lastSnap = null;
+
+  const started = performance.now();
+  for (let t = 0; t < 2000; t++) {
+    const snap = collectSnapshot(demo);
+    lastSnap = snap;
+    if (t <= 600) {
+      const twinSnap = collectSnapshot(twin);
+      if (t === 600) {
+        ownSnapAt600 = snap;
+        twinSnapAt600 = twinSnap;
+      }
+      // Cheap identity check on every early tick; the full deep check is done at tick 600.
+      assert.deepEqual(snap.system.cpu, twinSnap.system.cpu, "twin CPU matches at tick " + t);
+    }
+    const { system, network, processes, logs, sqlite } = snap;
+
+    // system
+    assert.equal(system.uptimeSec, 86400 * 9 + t * 2);
+    assert.equal(system.cpu.cores, 4);
+    assert.ok(Number.isFinite(system.cpu.usagePct));
+    if (t >= 8 && t <= 12) assert.ok(system.cpu.usagePct >= 52 && system.cpu.usagePct <= 82, "burst cpu at tick " + t);
+    else assert.ok(system.cpu.usagePct >= 18 && system.cpu.usagePct <= 45, "normal cpu at tick " + t);
+    assert.equal(system.cpu.perCore.length, 4);
+    const spread = Math.max(...system.cpu.perCore) - Math.min(...system.cpu.perCore);
+    minSpread = Math.min(minSpread, spread);
+    for (const p of system.cpu.perCore) {
+      assert.ok(Number.isFinite(p) && p >= 0 && p <= 100, "perCore in 0..100 at tick " + t);
+      if (p < minCore) minCore = p;
+      if (p > maxCore) maxCore = p;
+    }
+    assert.ok(system.mem.usedPct >= 58 && system.mem.usedPct <= 72);
+    assert.equal(system.mem.usedBytes + system.mem.availableBytes, system.mem.totalBytes);
+    for (const l of system.load) assert.ok(Number.isFinite(l) && l >= 0.4 && l <= 2.1);
+    assert.equal(system.temps.length, 4);
+    for (const temp of system.temps) assert.ok(temp.celsius >= 41 && temp.celsius <= 55);
+    const [, varDisk, bootDisk] = system.disks;
+    assert.equal(system.disks[1].mount, "/var");
+    if (t === 0) varAt0 = varDisk.usedPct;
+    if (t === 356) varAt356 = varDisk.usedPct;
+    if (varDisk.usedPct >= 94 && capTick === null) capTick = t;
+    const expectedVarPct = Math.min(94, 86.875 + 0.02 * t);
+    assert.ok(Math.abs(varDisk.usedPct - expectedVarPct) < 0.02, `var % at tick ${t}: ${varDisk.usedPct} vs ${expectedVarPct}`);
+    assert.ok(varDisk.usedPct <= 94, "/var never exceeds its 94% cap");
+    assert.ok(varDisk.usedBytes >= prevVarUsed, "/var used never shrinks");
+    assert.ok(varDisk.availBytes > 0 && varDisk.availBytes === varDisk.totalBytes - varDisk.usedBytes, "/var shrinks toward full, never past it");
+    prevVarUsed = varDisk.usedBytes;
+    assert.equal(bootDisk.usedBytes, Math.round(0.2 * GIB));
+
+    // network
+    const eth0 = network.interfaces.find((i) => i.name === "eth0");
+    assert.ok(Number.isSafeInteger(eth0.rxBytes) && Number.isSafeInteger(eth0.txBytes), "cumulative counters stay exact integers");
+    assert.ok(eth0.rxBytes > prevRx && eth0.txBytes > prevTx, "cumulative bytes grow at tick " + t);
+    prevRx = eth0.rxBytes;
+    prevTx = eth0.txBytes;
+    if (t >= 16 && t <= 18) assert.ok(eth0.rxBps >= 4 * MIB && eth0.rxBps <= 12 * MIB, "spike at tick " + t);
+    else assert.ok(eth0.rxBps >= 40 * KIB && eth0.rxBps <= 900 * KIB, "normal rx at tick " + t);
+    assert.ok(eth0.txBps > 0);
+    const c = network.connections;
+    assert.ok(c.established >= 23 && c.established <= 41 && c.tcp >= 26 && c.tcp <= 48 && c.udp === 6);
+
+    // processes
+    assert.equal(processes.length, 12);
+    const node = processes[0];
+    assert.equal(node.name, "node");
+    if (t >= 9 && t <= 11) assert.equal(node.cpuPct, 96);
+    else assert.ok(node.cpuPct >= 38 && node.cpuPct <= 72, "node cpu at tick " + t);
+    for (let i = 1; i < processes.length; i++) assert.ok(processes[i - 1].cpuPct >= processes[i].cpuPct);
+
+    // logs
+    if (t === 0) assert.equal(logs.newLines.length, 40);
+    else assert.ok(logs.newLines.length >= 2 && logs.newLines.length <= 6, `tick ${t} yields 2-6 lines`);
+    for (const line of logs.newLines) {
+      assert.ok(line.id > prevId, "ids keep increasing at tick " + t);
+      prevId = line.id;
+      assert.ok(LEVELS.has(line.level));
+      const at = Date.parse(line.at);
+      assert.ok(at > prevAt, "log timestamps stay ordered at tick " + t);
+      prevAt = at;
+      if (t === 0) assert.ok(at < FIXED_NOW);
+      else assert.ok(at > FIXED_NOW + (t - 1) * intervalMs && at <= FIXED_NOW + t * intervalMs, `tick ${t} line inside its interval`);
+      const tot = totals[line.source];
+      tot.lineCount += 1;
+      if (line.level === "error") tot.errorCount += 1;
+      if (line.level === "warn") tot.warnCount += 1;
+      tot.lastAt = line.at;
+    }
+    if (t > 0) {
+      const errLines = logs.newLines.filter((l) => l.source === "nginx-error").length;
+      if (BURST_TICKS.has(t)) assert.ok(errLines >= 1, "burst at tick " + t);
+      else assert.equal(errLines, 0, "no error burst at tick " + t);
+    }
+    for (const s of logs.sources) {
+      const tot = totals[s.id];
+      assert.equal(s.lineCount, tot.lineCount);
+      assert.equal(s.errorCount, tot.errorCount);
+      assert.equal(s.warnCount, tot.warnCount);
+      assert.equal(s.lastAt, tot.lastAt);
+    }
+
+    // sqlite
+    const [sessions, shop] = sqlite.dbs;
+    assert.equal(sessions.name, "sessions.sqlite");
+    assert.equal(sessions.pageCount, 487);
+    assert.equal(shop.name, "shop.sqlite");
+    assert.equal(shop.pageCount, 52352 + t, "pageCount tracks tick " + t);
+    assert.equal(shop.sizeBytes, shop.pageSize * shop.pageCount);
+    assert.ok(shop.walBytes >= 38 * MIB && shop.walBytes <= 46 * MIB, "WAL stays in band at tick " + t);
+    const orders = shop.tables[0].rows;
+    assert.equal(shop.tables[0].name, "orders");
+    if (prevOrders !== null) {
+      const delta = orders - prevOrders;
+      assert.ok(delta >= 3 && delta <= 9, `orders delta ${delta} at tick ${t}`);
+      ordersGrowth += delta;
+    }
+    prevOrders = orders;
+  }
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 3000, `2,000 ticks (two instances for the first 601) took ${elapsed.toFixed(1)} ms`);
+
+  // /var creeps +0.02%/tick and reaches its 94% cap at tick 357, then holds.
+  assert.ok(varAt0 < 87 && varAt0 > 86.8);
+  assert.ok(varAt356 > varAt0 + 7.0 && varAt356 < 94);
+  assert.equal(capTick, 357, "/var reaches its 94% cap at tick 357");
+  assert.equal(lastSnap.system.disks[1].usedPct, 94);
+
+  // Per-core CPU values genuinely vary around the aggregate and across the run.
+  assert.ok(minSpread > 0, "every tick spreads load across cores");
+  assert.ok(minCore < 15 && maxCore > 90, `perCore spans a wide range (${minCore}..${maxCore})`);
+  assert.ok(ordersGrowth >= 3 * 1999 && ordersGrowth <= 9 * 1999, "orders grow 3-9 rows on every tick");
+  assert.ok(prevOrders > 1_424_000 && prevOrders < 1_425_000, "orders reach ~1.424M rows after 2,000 ticks");
+  assert.equal(prevId, totals["nginx-access"].lineCount + totals["nginx-error"].lineCount + totals.app.lineCount);
+  assert.ok(totals.app.lineCount > 1000 && totals["nginx-access"].lineCount > 1000);
+
+  // No NaN/Infinity/undefined can hide in a late snapshot: JSON round-trip is lossless.
+  assert.deepEqual(JSON.parse(JSON.stringify(lastSnap)), lastSnap, "tick-1999 snapshot survives JSON round-trip");
+  assert.deepEqual(lastSnap, JSON.parse(JSON.stringify(lastSnap)));
+
+  // Two instances with the same options are identical at tick 600, long after the burst windows.
+  assert.equal(ownSnapAt600.sqlite.dbs[1].pageCount, 52352 + 600);
+  assert.ok(ownSnapAt600.logs.newLines.length >= 2 && ownSnapAt600.logs.newLines.length <= 6);
+  assert.deepEqual(twinSnapAt600, ownSnapAt600, "tick-600 snapshots of twin instances match exactly");
+  assert.deepEqual(JSON.parse(JSON.stringify(twinSnapAt600)), twinSnapAt600, "tick-600 snapshot survives JSON round-trip");
+});

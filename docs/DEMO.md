@@ -44,12 +44,13 @@ anchored to the base time captured when the demo is created.
 **Host and mode.** The header shows `kestrel-vps`, mode `demo`, and the read-only indicator.
 The demo never reports "All quiet": disk, port, WAL and log observations are always present.
 
-**Pulse.** CPU sits around 18–45% and bursts toward 82% around ticks 8–12. Memory runs at
+**Pulse.** CPU sits around 18–45% and bursts toward 82% around ticks 8–12; the four per-core
+readings spread around that total, each core carrying its own load. Memory runs at
 58–72% of 8 GiB, swap is steady at 0.4 of 2 GiB, load stays within 0.4–2.1, and the four
 core temperatures stay between 41 and 55 °C. Uptime starts at nine days. Disk `/` is 14 of
 38 GiB (ext4, about 37%), `/boot` is 0.2 of 1 GiB (xfs), and `/var` starts near 86.9% of
-96 GiB (ext4) and creeps upward by 0.02 percentage points per tick, which triggers the
-disk notice.
+96 GiB (ext4) and creeps upward by 0.02 percentage points per tick until it caps at 94% on
+tick 357, which keeps the disk notice lit without ever pretending the disk is completely full.
 
 **Logs.** Three sources are followed:
 
@@ -124,5 +125,9 @@ and counters, database fields, determinism across two instances and the absence 
 filesystem, OS or module access. It also checks the documented bounds across 24 seeds,
 drives the host through `logs.collect()` alone (60 calls, clock, ids and counters), checks
 that a missing or invalid `intervalMs` falls back to 2000, and confirms every `collect()`
-returns fresh copies so mutating a snapshot cannot leak into the next one. A 60-tick run
-takes only a few milliseconds.
+returns fresh copies so mutating a snapshot cannot leak into the next one. A 2,000-tick
+long run checks for drift: bounds hold, log ids and timestamps keep moving forward, `/var`
+reaches its 94% cap on tick 357 and stays there, cumulative byte counters stay exact
+integers, WAL and memory waves never wander, late snapshots survive a JSON round-trip, and
+two instances with the same options are still identical at tick 600. A 60-tick run takes
+only a few milliseconds, and the 2,000-tick run well under a second.
