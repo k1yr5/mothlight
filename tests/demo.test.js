@@ -1279,6 +1279,58 @@ test("runtime integration: createMothlight in demo mode keeps every component on
   }
 });
 
+test("demo log text agrees with the real line parser: levels, timestamps and shapes", () => {
+  const { parseLogLine } = require("../src/parse/logline.js");
+  const demo = createDemo({ intervalMs: 2000, now: FIXED_NOW });
+  const seen = { "nginx-access": 0, "nginx-error": 0, app: 0 };
+  const statuses = new Set();
+
+  for (let t = 0; t < 60; t++) {
+    const { newLines } = demo.logs.collect();
+    for (const line of newLines) {
+      const parsed = parseLogLine(line.text, { sourceId: line.source, sourceName: line.sourceName });
+      assert.equal(parsed.level, line.level, `${line.source} level agrees with the parser at tick ${t}: ${line.text.slice(0, 120)}`);
+      assert.ok(isIso(parsed.at), `${line.source} text carries a parseable timestamp at tick ${t}`);
+      assert.equal(typeof parsed.text, "string");
+      assert.ok(parsed.text.length > 0, "parser keeps the message text");
+      seen[line.source] += 1;
+
+      if (line.source === "app") {
+        const obj = JSON.parse(line.text);
+        assert.deepEqual(Object.keys(obj), ["time", "level", "msg", "reqId", "ms"], "app JSON keys");
+        assert.equal(parsed.at, obj.time, "parser returns the JSON time field");
+        assert.equal(obj.level, line.level, "JSON level matches the line level");
+        assert.match(obj.reqId, /^[0-9a-f]{6}$/);
+        assert.ok(Number.isInteger(obj.ms) && obj.ms >= 12 && obj.ms <= 180, "ms in 12..180");
+        assert.ok(parsed.text.startsWith(obj.msg), "parsed text starts with the JSON msg");
+        assert.ok(parsed.text.includes("reqId=" + obj.reqId) && parsed.text.includes("ms=" + obj.ms), "reqId and ms survive parsing");
+      } else if (line.source === "nginx-access") {
+        const m = line.text.match(/^(\S+) - - \[(\d{2})\/([A-Z][a-z]{2})\/(\d{4}):(\d{2}):(\d{2}):(\d{2}) \+0000\] "([A-Z]+) (\S+) HTTP\/1\.1" (\d{3}) (\d+) "-" "[^"]+"$/);
+        assert.ok(m, "access line parses as combined log format at tick " + t);
+        const status = Number(m[10]);
+        statuses.add(status);
+        assert.equal(line.level, status >= 500 ? "error" : status >= 400 ? "warn" : "info", "access level follows the status code");
+        const stamp = Date.UTC(Number(m[4]), ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].indexOf(m[3]), Number(m[2]), Number(m[5]), Number(m[6]), Number(m[7]));
+        assert.equal(Date.parse(parsed.at), stamp, "parser reads the access timestamp from the text");
+        assert.ok(parsed.text.includes(m[8] + " " + m[9] + " HTTP/1.1"), "parser keeps method and path");
+      } else {
+        assert.equal(line.source, "nginx-error");
+        assert.ok(line.text.includes("[error]"), "nginx error lines carry the [error] tag");
+        assert.ok(line.text.includes("connect() failed (111: Connection refused) while connecting to upstream"), "upstream error wording");
+        const m = line.text.match(/^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2}) /);
+        assert.ok(m, "nginx error timestamp shape");
+        assert.equal(Date.parse(parsed.at), Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])), "parser reads the nginx error timestamp");
+        assert.equal(line.level, "error");
+      }
+    }
+  }
+
+  assert.equal(seen["nginx-access"], 158, "access lines over 60 ticks");
+  assert.equal(seen.app, 120, "app lines over 60 ticks");
+  assert.equal(seen["nginx-error"], 24, "six backlog errors plus two on each of the nine burst ticks");
+  for (const status of [200, 204, 304, 301, 404, 500, 502]) assert.ok(statuses.has(status), "access log includes status " + status);
+});
+
 test("runtime integration: a fresh runtime without ticks still reports the demo host identity", async () => {
   const { createMothlight } = require("../src/server.js");
   const rt = createMothlight({ demo: true, intervalMs: 2000, history: 30, port: 0, host: "127.0.0.1" });

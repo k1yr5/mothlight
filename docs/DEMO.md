@@ -92,7 +92,12 @@ starts; the 2–6 new lines returned for tick `t` (t ≥ 1) fall between `base +
 interval` and `base + t × interval`, the interval that ends at the tick-`t` snapshot, so a
 line is never dated later than the sample that reports it. Line text uses a fixed simulated
 clock so two runs produce identical messages; the `at` and `lastAt` fields use the run's own
-base time.
+base time. The wording is the same shape real services write: the live line parser
+(`src/parse/logline.js`) reads every demo line back to the same level, splits access lines
+into method, path and status, pulls `time`, `level`, `msg`, `reqId` and `ms` out of the
+application JSON, and extracts a timestamp from the bracketed or leading date in nginx lines.
+The dates printed inside the text follow the fixed simulated clock, so they advance with the
+tick and interval but do not match the `at` field on a run that started at a different time.
 
 **Network.** `eth0` has `10.0.0.24` and a `fe80::` link-local address; `lo` has the loopback
 addresses. Receive rates are 40–900 KB/s with a 4–12 MB/s spike around ticks 16–18, and
@@ -140,7 +145,12 @@ tick `t`'s sample covers; the 40-line tick-0 backlog is timestamped just before 
 
 `tests/demo.test.js` covers the interface, 60 ticks of realistic values, log ids, levels
 and counters, database fields, determinism across two instances and the absence of any
-filesystem, OS or module access. It also checks the documented bounds across 24 seeds,
+filesystem, OS or module access. A parser check feeds the first 60 ticks through the live
+line parser (`src/parse/logline.js`) and asserts that every line keeps its level, that access
+text carries a readable method, path, status and timestamp, that nginx errors mention
+`connect() failed (111: Connection refused) while connecting to upstream`, and that application
+JSON holds the documented keys, a six-character hex `reqId` and an `ms` between 12 and 180.
+It also checks the documented bounds across 24 seeds,
 drives the host through `logs.collect()` alone (60 calls, clock, ids and counters), checks
 that a missing or invalid `intervalMs` falls back to 2000, and confirms every `collect()`
 returns fresh copies so mutating a snapshot cannot leak into the next one. A dedicated check
