@@ -1025,3 +1025,26 @@ test('collector (win32): PowerShell output with a JSON log line before the listi
   assert.equal(exec.calls[0].file, 'powershell');
   assert.deepEqual(list.map((p) => [p.pid, p.name, p.rssBytes]), [[701, 'worker', 8192]]);
 });
+
+test('parseWindowsProcesses: bracket noise is scanned once, not rescanned per opener', () => {
+  // Regression: every unmatched "[" used to rescan the rest of the payload, so
+  // a modest banner of stray openers blocked the process collector for seconds.
+  const payloads = [
+    '[a'.repeat(50000),
+    '[x'.repeat(50000) + ']'.repeat(49999),
+    '{'.repeat(25000) + '["a"',
+  ];
+  for (const raw of payloads) {
+    const started = process.hrtime.bigint();
+    const list = parseWindowsProcesses(raw);
+    const ms = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.deepEqual(list, [], `unexpected rows for payload of ${raw.length} chars`);
+    assert.ok(ms < 1500, `payload of ${raw.length} chars took ${ms.toFixed(0)} ms`);
+  }
+  // The balanced document behind unmatched opener noise is still recovered.
+  const doc = JSON.stringify([{ Id: 21, ProcessName: 'svc', WorkingSet64: 2048 }]);
+  const recovered = parseWindowsProcesses(`[a`.repeat(30000) + '\n' + doc);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].pid, 21);
+  assert.equal(recovered[0].rssBytes, 2048);
+});

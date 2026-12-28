@@ -4280,9 +4280,12 @@ function mapWindowsProcess(obj) {
 
 // End index of the JSON value that opens at `start`, or -1 when the brackets
 // never balance (truncated document). String literals and escapes are skipped
-// so braces inside command names or paths cannot close the scan early.
-function scanJsonValue(text, start) {
-  const stack = [text[start] === '[' ? ']' : '}'];
+// so braces inside command names or paths cannot close the scan early. When
+// `matches` (a Map) is passed, every opener the scan reaches is recorded in it:
+// its closing index when the brackets balanced, or -1 when they did not, so a
+// later start inside the same text is answered without scanning again.
+function scanJsonValue(text, start, matches) {
+  const stack = [{ close: text[start] === '[' ? ']' : '}', pos: start }];
   let inString = false;
   let escaped = false;
   for (let i = start + 1; i < text.length; i += 1) {
@@ -4294,13 +4297,19 @@ function scanJsonValue(text, start) {
       continue;
     }
     if (ch === '"') inString = true;
-    else if (ch === '{' || ch === '[') stack.push(ch === '{' ? '}' : ']');
+    else if (ch === '{' || ch === '[') stack.push({ close: ch === '{' ? '}' : ']', pos: i });
     else if (ch === '}' || ch === ']') {
-      if (stack.length === 0 || stack[stack.length - 1] !== ch) return -1;
+      const top = stack[stack.length - 1];
+      if (!top || top.close !== ch) {
+        if (matches) for (const open of stack) matches.set(open.pos, -1);
+        return -1;
+      }
       stack.pop();
+      if (matches) matches.set(top.pos, i);
       if (stack.length === 0) return i;
     }
   }
+  if (matches) for (const open of stack) matches.set(open.pos, -1);
   return -1;
 }
 
@@ -4315,6 +4324,10 @@ function scanJsonValue(text, start) {
 // is returned so an unrelated object printed before the process listing (for
 // example a warning payload) cannot hide the listing behind it.
 function extractEmbeddedJsonCandidates(text) {
+  // Shared across starts: a failed or balanced scan resolves every opener it
+  // touched, so prose full of stray "[" (or "[" repeated thousands of times)
+  // is walked once instead of rescanning the rest of the text per candidate.
+  const matches = new Map();
   const values = [];
   let start = 0;
   while (start < text.length) {
@@ -4323,7 +4336,8 @@ function extractEmbeddedJsonCandidates(text) {
       start += 1;
       continue;
     }
-    const end = scanJsonValue(text, start);
+    let end = matches.get(start);
+    if (end === undefined) end = scanJsonValue(text, start, matches);
     if (end < 0) {
       if (ch === '{') return values;
       const next = text.slice(start + 1).trimStart()[0];
