@@ -252,6 +252,15 @@ journalctl -u mothlight -n 20          # prints the local URL: http://127.0.0.1:
 
 `scripts/install.sh` is a plain POSIX shell script; save it and read it rather than piping it from `curl`. With no variables it installs `/usr/local/bin/mothlight` when that directory is writable, and otherwise leaves `./mothlight.js` in the current directory. `DEST=/opt/mothlight` puts it where the unit expects it (prefix with `sudo` when the directory belongs to root), and `VERSION=v0.1.0` (or a branch name) chooses what is downloaded; the default is `main`.
 
+Before it moves anything into place, the script checks that Node.js 22.5 or newer is on `PATH` and that the downloaded file answers `mothlight --version`. To pin the download to an exact file, pass its SHA-256; when given, the checksum is verified first and nothing is run or installed unless it matches:
+
+```bash
+# install a specific tag and refuse anything whose checksum does not match
+sudo DEST=/opt/mothlight VERSION=v0.1.0 SHA256=<64 hex digits> sh scripts/install.sh
+```
+
+Take the checksum from the release notes for that tag, or from a trusted checkout of the same revision with `sha256sum mothlight.js` (or `shasum -a 256 mothlight.js`). With `SHA256=` set, a mismatch stops the script before anything is installed. Without it, the script trusts the GitHub URL it downloads from. Upgrading later is the same command with a newer `VERSION`, followed by `sudo systemctl restart mothlight` if you run the unit.
+
 The shipped `ExecStart=` is:
 
 ```

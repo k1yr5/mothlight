@@ -70,6 +70,16 @@ Keep mothlight on loopback with a token, and have the proxy forward to `127.0.0.
 
 Stop it with Ctrl+C, then delete `mothlight.js`. That is everything. There is no uninstall script, no package to remove, no service left running, no config directory, no database and no files in your home directory. If you added a systemd unit or a container around it, remove those as you would any other — then delete the file. (If you enabled the browser cookie, clearing cookies for the host clears that too.)
 
+### How do I install it, and how do I upgrade it?
+
+Pick whichever fits. All three end with the same single file:
+
+- **Download it.** Grab `mothlight.js` from the [latest release](https://github.com/k1yr5/mothlight/releases/latest) and copy it to the server, for example `scp mothlight.js you@server:/opt/mothlight/`.
+- **Use the installer script.** `scripts/install.sh` downloads `mothlight.js` from the repository, checks that Node.js 22.5 or newer is present, and puts the file in place. `DEST=/opt/mothlight` installs for the shipped systemd unit, `VERSION=v0.1.0` picks a tag or branch (default `main`), and `SHA256=<64 hex digits>` makes the script refuse anything whose checksum does not match. Save the script and read it first; the steps are written out in [USAGE.md](USAGE.md#systemd).
+- **Clone the repository.** `git clone https://github.com/k1yr5/mothlight.git`, then run `node mothlight.js` or `node scripts/build.mjs` from the checkout.
+
+Upgrading is replacing that one file and restarting: download the new `mothlight.js` over the old one (or re-run the installer with a newer `VERSION`), then `sudo systemctl restart mothlight` if you run the unit, or stop and start the container if you use Docker. There is no package database, no lockfile and no migration. The release notes list the SHA-256 of the bundled file so you can check what you got.
+
 ### Why is it called mothlight?
 
 A mothlight is a small lamp you hold up at night to see what is in front of you. That is all this is: something light, carried to where you need it, that shows you what is there and then goes out again.

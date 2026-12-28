@@ -95,6 +95,7 @@ Packaging is included in the repository:
   ```bash
   sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mothlight
   sudo DEST=/opt/mothlight sh scripts/install.sh   # downloads mothlight.js into /opt/mothlight
+  # pin it: sudo DEST=/opt/mothlight VERSION=v0.1.0 SHA256=<64 hex digits> sh scripts/install.sh
   sudo install -m 0644 packaging/mothlight.service /etc/systemd/system/mothlight.service
   sudo systemctl daemon-reload && sudo systemctl enable --now mothlight
   ```
