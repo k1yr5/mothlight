@@ -479,13 +479,13 @@
     for (var i = 0; i < list.length; i++) {
       var ins = list[i] || {};
       var sev = severityOf(ins);
-      var item = el("li", "insight-item");
+      var item = el("li", "insight insight-item insight-" + sev);
       item.dataset.severity = sev;
       if (ins.id !== undefined && ins.id !== null) item.dataset.id = String(ins.id);
       var card = el("article", "insight-card insight-card-" + sev + " is-" + sev);
       card.dataset.severity = sev;
       var head = el("div", "insight-head");
-      head.appendChild(el("span", "badge badge-" + sev, sev));
+      head.appendChild(el("span", "chip chip-" + sev, sev));
       head.appendChild(el("h3", "insight-title", txt(ins.title)));
       card.appendChild(head);
       if (ins.detail !== undefined && ins.detail !== null && ins.detail !== "") {
@@ -650,7 +650,7 @@
         miniRow(
           [
             el("span", "mono mini-main", fmtAddr(port.addr, port.port)),
-            el("span", isPub ? "badge is-public" : "badge badge-loopback", isPub ? "public" : "loopback"),
+            el("span", isPub ? "badge badge-public" : "badge badge-loopback", isPub ? "public" : "loopback"),
           ],
           txt(port.proto) + " \u00b7 " + txt(port.process) + " \u00b7 pid " + txt(port.pid)
         )
@@ -687,7 +687,7 @@
         miniRow(
           [
             el("span", "mini-main", txt(db.name)),
-            el("span", ok ? "badge badge-note" : "badge badge-error", ok ? "ok" : "error"),
+            el("span", ok ? "chip chip-ok" : "chip chip-error", ok ? "ok" : "error"),
           ],
           fmtBytes(db.sizeBytes) + " \u00b7 WAL " + fmtBytes(db.walBytes) + " \u00b7 " + fmtInt(tcount) + " " + plural(tcount, "table", "tables")
         )
@@ -710,11 +710,11 @@
     return [];
   }
   function levelBadgeClass(lvl) {
-    if (lvl === "error") return "badge badge-error";
-    if (lvl === "warn") return "badge badge-warn-level";
-    if (lvl === "info") return "badge badge-info";
-    if (lvl === "debug") return "badge badge-debug";
-    return "badge badge-plain";
+    if (lvl === "error") return "chip chip-error";
+    if (lvl === "warn") return "chip chip-warn";
+    if (lvl === "info") return "chip chip-info";
+    if (lvl === "debug") return "chip chip-debug";
+    return "chip chip-plain";
   }
   function updateCounts() {
     var base = visibleBase();
@@ -992,7 +992,7 @@
         tr.appendChild(td(fmtAddr(port.addr, port.port), "mono"));
         tr.appendChild(td(txt(port.proto)));
         var expCell = document.createElement("td");
-        expCell.appendChild(el("span", isPub ? "badge is-public" : "badge badge-loopback", isPub ? "public" : "loopback"));
+        expCell.appendChild(el("span", isPub ? "badge badge-public" : "badge badge-loopback", isPub ? "public" : "loopback"));
         tr.appendChild(expCell);
         tr.appendChild(td(txt(port.process)));
         tr.appendChild(td(txt(port.pid), "mono num"));
@@ -1030,7 +1030,7 @@
           miniRow(
             [
               el("span", "mono mini-main", fmtAddr(item.remoteAddr, item.remotePort)),
-              el("span", "badge badge-plain", txt(item.state)),
+              el("span", "chip chip-state", txt(item.state)),
             ],
             fmtInt(count) + " " + plural(count, "connection", "connections")
           )
@@ -1095,7 +1095,7 @@
     if (db.id !== undefined && db.id !== null) card.dataset.id = String(db.id);
     var head = el("div", "db-head");
     head.appendChild(el("h3", "db-name", txt(db.name)));
-    head.appendChild(el("span", ok ? "badge badge-note" : "badge badge-error", ok ? "ok" : "error"));
+    head.appendChild(el("span", ok ? "chip chip-ok" : "chip chip-error", ok ? "ok" : "error"));
     card.appendChild(head);
     card.appendChild(el("p", "db-path mono", txt(db.path)));
     var tables = Array.isArray(db.tables) ? db.tables.filter(Boolean) : [];
@@ -1323,7 +1323,7 @@
       view.classList.toggle("active", active);
       view.classList.toggle("is-active", active);
     }
-    var links = document.querySelectorAll("#nav a[data-view]");
+    var links = document.querySelectorAll("#nav a[data-view], .topbar-actions a.about-link[data-view]");
     for (var l = 0; l < links.length; l++) {
       var link = links[l];
       if (link.getAttribute("data-view") === route) link.setAttribute("aria-current", "page");
