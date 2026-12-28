@@ -2,6 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const os = require('node:os');
+const path = require('node:path');
 
 const {
   parseMeminfo,
@@ -1235,6 +1237,47 @@ test('defaultExecFn: returns stdout, keeps complete df rows after a non-zero exi
   const timedOut = defaultExecFn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { ...EXEC_OPTS, timeout: 150 });
   assert.equal(timedOut, null);
   assert.ok(Date.now() - started < 5000, 'timeout must abort the child promptly');
+});
+
+test('collector: flat single-core times object as prev drives the delta', () => {
+  // A prev shaped like one core's raw times (no { model, speed, times } wrapper).
+  const cur = [coreTimes({ user: 150, sys: 10, idle: 1040 })]; // +200 total, +140 idle -> 60/200 busy
+  const collector = createSystemCollector(baseOpts({ cpus: () => cur }));
+  const prev = { model: 'Fake Xeon', speed: 2400, user: 100, nice: 0, sys: 0, idle: 900, irq: 0 };
+  assert.deepEqual(collector.collect(prev).cpu, { model: 'Fake Xeon', cores: 1, usagePct: 30, perCore: [30] });
+});
+
+test('collector (linux without procfs/sysfs): default readFile/readdir failures degrade gracefully', () => {
+  const missing = path.join(os.tmpdir(), 'mothlight-no-such-dir-for-system-tests');
+  const collector = createSystemCollector({
+    platform: 'linux',
+    cpus: () => [coreTimes({ user: 20, sys: 10, idle: 70 })],
+    totalmem: () => 8 * GIB,
+    freemem: () => 2 * GIB,
+    loadavg: () => [0.1, 0.2, 0.3],
+    uptime: () => 55.5,
+    hostProc: `${missing}/`, // trailing slash is trimmed; meminfo read fails -> os.freemem fallback, no swap
+    thermalDir: `${missing}/thermal`,
+    statfs: () => FALLBACK_STAT,
+    execFn: () => null,
+  });
+  const snap = collector.collect();
+  assert.deepEqual(snap, {
+    cpu: { model: 'Fake Xeon', cores: 1, usagePct: 30, perCore: [30] },
+    mem: {
+      totalBytes: 8 * GIB,
+      usedBytes: 6 * GIB,
+      availableBytes: 2 * GIB,
+      usedPct: 75,
+      swapTotalBytes: 0,
+      swapUsedBytes: 0,
+      swapUsedPct: 0,
+    },
+    load: [0.1, 0.2, 0.3],
+    uptimeSec: 55,
+    disks: [FALLBACK_DISK],
+    temps: [],
+  });
 });
 
 test('collector (linux): thermal zones are ordered numerically (zone2 before zone10)', () => {
