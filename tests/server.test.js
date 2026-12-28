@@ -647,3 +647,202 @@ test("server.stop() is idempotent and closes the listener", BASE, async () => {
   await srv.close();
   await assert.rejects(() => fetch(srv.base + "/api/healthz"));
 });
+
+// ---------------------------------------------------------------------------
+// /api/logs limit edge cases
+// ---------------------------------------------------------------------------
+
+test("GET /api/logs limit edge cases: non-numeric → 400 JSON, zero/negative clamp to 1, decimals truncate, empty uses default", DEMO, async () => {
+  await withServer({ intervalMs: 150 }, async ({ base }) => {
+    for (const bad of ["abc", "12abc", "Infinity", "null", "1,5"]) {
+      const r = await httpGet(base + "/api/logs?limit=" + encodeURIComponent(bad));
+      assert.equal(r.status, 400, `limit=${bad} status`);
+      assert.match(r.headers.get("content-type"), /^application\/json/, `limit=${bad} content-type`);
+      assert.ok(r.json && typeof r.json.error === "string" && r.json.error.length > 0, `limit=${bad} has an error message`);
+      assertSecurityHeaders(r.headers, `limit=${bad}`);
+      assertNoCors(r.headers, `limit=${bad}`);
+    }
+
+    // Clamping: below 1 becomes 1, decimals are truncated toward zero.
+    for (const [limit, expected] of [["0", 1], ["-5", 1], ["1", 1], ["2.9", 2], ["3.99", 3], [" 4 ", 4]]) {
+      const r = await httpGet(base + "/api/logs?limit=" + encodeURIComponent(limit));
+      assert.equal(r.status, 200, `limit=${JSON.stringify(limit)} status`);
+      assert.match(r.headers.get("content-type"), /^application\/json/);
+      assert.equal(r.headers.get("cache-control"), "no-store");
+      assert.ok(r.json && Array.isArray(r.json.lines), `limit=${JSON.stringify(limit)} lines is an array`);
+      assert.equal(r.json.lines.length, expected, `limit=${JSON.stringify(limit)} returns ${expected} line(s)`);
+      assert.ok(r.json.total >= expected, "total counts every buffered line, not just the limited slice");
+      for (const line of r.json.lines) assertLineShape(line);
+      assertIncreasingIds(idsOf(r.json.lines), `limit=${JSON.stringify(limit)}`);
+      assert.equal(r.json.lines[r.json.lines.length - 1].id, r.json.lines.reduce((m, l) => Math.max(m, l.id), 0), "newest-last");
+    }
+
+    // A huge limit is capped at 2000 and never errors.
+    const huge = await httpGet(base + "/api/logs?limit=9999999999999999999999");
+    assert.equal(huge.status, 200);
+    assert.ok(huge.json.lines.length <= 2000, "limit is capped at 2000");
+    assert.ok(huge.json.lines.length >= 1, "the demo backlog is returned");
+
+    // An empty limit value behaves like the default limit (300).
+    const empty = await httpGet(base + "/api/logs?limit=");
+    assert.equal(empty.status, 200);
+    assert.equal(empty.json.lines.length, Math.min(300, empty.json.total), "limit= falls back to the default 300");
+    assert.equal(typeof empty.json.total, "number");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// methods
+// ---------------------------------------------------------------------------
+
+test("non-GET methods on known routes return 405 JSON with Allow: GET, HEAD; unknown paths stay 404 text/plain", BASE, async () => {
+  await withServer({}, async ({ base }) => {
+    const known = ["/", "/assets/app.css", "/assets/app.js", "/assets/icon.svg", "/api/healthz", "/api/snapshot", "/api/logs", "/api/insights", "/api/stream", "/api/nope"];
+    for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      for (const path of known) {
+        const r = await rawRequest(base + path, { method });
+        assert.equal(r.status, 405, `${method} ${path}: status 405`);
+        assert.match(r.headers["content-type"], /^application\/json/, `${method} ${path}: JSON content-type`);
+        assert.equal(r.headers.allow, "GET, HEAD", `${method} ${path}: Allow header`);
+        assert.equal(r.headers["cache-control"], "no-store", `${method} ${path}: cache-control`);
+        let body = null;
+        assert.doesNotThrow(() => {
+          body = JSON.parse(r.text);
+        }, `${method} ${path}: body is JSON`);
+        assert.ok(body && typeof body.error === "string" && body.error.length > 0, `${method} ${path}: { error }`);
+        for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+          assert.equal(r.headers[name], value, `${method} ${path}: ${name} header`);
+        }
+        assert.equal(r.headers["access-control-allow-origin"], undefined, `${method} ${path}: no CORS header`);
+      }
+    }
+
+    // Unknown non-API paths are still a plain 404 whatever the method.
+    for (const method of ["POST", "PUT", "DELETE"]) {
+      const r = await rawRequest(base + "/nope.txt", { method });
+      assert.equal(r.status, 404, `${method} /nope.txt: status 404`);
+      assert.match(r.headers["content-type"], /^text\/plain/, `${method} /nope.txt: text/plain`);
+      assert.ok(!r.text.trim().startsWith("{"), `${method} /nope.txt: not JSON`);
+    }
+
+    // Rejected methods never mutated or broke the runtime.
+    const snap = await httpGet(base + "/api/snapshot");
+    assert.equal(snap.status, 200);
+    assertSnapshotShape(snap.json, { demo: true, intervalMs: 200, history: 30 });
+  });
+});
+
+test("HEAD returns headers only for /, assets and API routes, including /api/stream", BASE, async () => {
+  await withServer({}, async ({ base }) => {
+    const cases = [
+      ["/", /^text\/html; charset=utf-8$/, "no-cache"],
+      ["/assets/app.css", /^text\/css; charset=utf-8$/, "no-cache"],
+      ["/assets/app.js", /^(text|application)\/javascript; charset=utf-8$/, "no-cache"],
+      ["/assets/icon.svg", /^image\/svg\+xml(; charset=utf-8)?$/, "no-cache"],
+      ["/api/healthz", /^application\/json; charset=utf-8$/, "no-store"],
+      ["/api/snapshot", /^application\/json; charset=utf-8$/, "no-store"],
+      ["/api/logs?limit=5", /^application\/json; charset=utf-8$/, "no-store"],
+      ["/api/insights", /^application\/json; charset=utf-8$/, "no-store"],
+      ["/api/stream", /^text\/event-stream/, null],
+    ];
+    for (const [path, contentType, cacheControl] of cases) {
+      const r = await rawRequest(base + path, { method: "HEAD" });
+      assert.equal(r.status, 200, `HEAD ${path}: status`);
+      assert.match(r.headers["content-type"], contentType, `HEAD ${path}: content-type`);
+      if (cacheControl) assert.equal(r.headers["cache-control"], cacheControl, `HEAD ${path}: cache-control`);
+      assert.equal(r.text, "", `HEAD ${path}: no body`);
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+        assert.equal(r.headers[name], value, `HEAD ${path}: ${name} header`);
+      }
+    }
+    // HEAD on a missing /api route is still a JSON 404 and on a missing asset a 404 without a body.
+    const api404 = await rawRequest(base + "/api/nope", { method: "HEAD" });
+    assert.equal(api404.status, 404);
+    assert.equal(api404.text, "");
+    const plain404 = await rawRequest(base + "/nope.txt", { method: "HEAD" });
+    assert.equal(plain404.status, 404);
+    assert.equal(plain404.text, "");
+
+    // A HEAD on /api/stream must not leave a dangling SSE client behind.
+    const health = await httpGet(base + "/api/healthz");
+    assert.equal(health.status, 200);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// token mode hardening
+// ---------------------------------------------------------------------------
+
+test("token mode: every /api route and asset needs the token; crafted ?token= redirects stay on the local origin", DEMO, async () => {
+  const TOKEN = "p@ss w/rd+1=2";
+  const enc = encodeURIComponent(TOKEN);
+  await withServer({ token: TOKEN }, async ({ base }) => {
+    const guarded = ["/api/healthz", "/api/snapshot", "/api/logs", "/api/insights", "/api/stream", "/api/nope", "/assets/app.css", "/assets/app.js", "/assets/icon.svg", "/favicon.ico", "/nope.txt", "/"];
+    for (const path of guarded) {
+      const r = await httpGet(base + path);
+      assert.equal(r.status, 401, `${path} without a token is 401`);
+      assert.ok(!r.text.includes(TOKEN), `${path}: 401 body never echoes the raw token`);
+      assert.ok(!r.text.includes(enc), `${path}: 401 body never echoes the encoded token`);
+      assert.equal(r.headers.get("set-cookie"), null, `${path}: no cookie without a token`);
+      assertSecurityHeaders(r.headers, path);
+      assertNoCors(r.headers, path);
+      if (path.startsWith("/api/")) {
+        assert.match(r.headers.get("content-type"), /^application\/json/, `${path}: API 401 is JSON`);
+        assert.deepEqual(r.json, { error: "A token is required." });
+      } else {
+        assert.match(r.headers.get("content-type"), /^text\/html/, `${path}: browser 401 is the token page`);
+        assert.match(r.text, /<form[\s>]/i, `${path}: token page has a form`);
+      }
+    }
+
+    // A token with reserved characters survives the ?token= → cookie exchange.
+    const redir = await httpGet(base + "/api/healthz?token=" + enc);
+    assert.equal(redir.status, 303);
+    assert.equal(redir.headers.get("location"), "/api/healthz");
+    const setCookie = redir.headers.get("set-cookie");
+    assert.ok(setCookie, "303 sets a cookie");
+    assert.match(setCookie, /^ml_token=[^;]+;/, "cookie is named ml_token");
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+    assert.ok(!setCookie.includes(TOKEN), "cookie header never carries the raw token");
+    const pair = setCookie.split(";")[0];
+    assert.ok(!pair.includes(TOKEN), "cookie value is percent-encoded, not raw");
+    assert.ok(!/\s/.test(pair), "cookie value has no whitespace");
+    const viaCookie = await httpGet(base + "/api/healthz", { headers: { Cookie: "first=1; " + pair + "; last=2" } });
+    assert.equal(viaCookie.status, 200, "the exchanged cookie authenticates among other cookies");
+    assert.equal(viaCookie.json.ok, true);
+
+    // Raw header / bearer with the same reserved characters still work.
+    const viaHeader = await httpGet(base + "/api/healthz", { headers: { "X-Mothlight-Token": TOKEN } });
+    assert.equal(viaHeader.status, 200, "X-Mothlight-Token accepts a token with reserved characters");
+    const viaBearer = await httpGet(base + "/api/healthz", { headers: { Authorization: "Bearer " + TOKEN } });
+    assert.equal(viaBearer.status, 200, "Authorization Bearer accepts a token with reserved characters");
+
+    // Crafted paths cannot turn the token-exchange redirect into an off-origin Location.
+    const crafted = [
+      "/..//evil.example?token=" + enc,
+      "/%2e%2e//evil.example?token=" + enc,
+      "//evil.example/x?token=" + enc,
+      "//evil.example/?token=" + enc,
+      "//" + enc + "@evil.example/?token=" + enc,
+      "/?token=" + enc + "&view=logs",
+      "/assets/app.css?token=" + enc + "&v=1",
+    ];
+    for (const p of crafted) {
+      const r = await rawRequest(base + p);
+      assert.equal(r.status, 303, `${p}: status 303`);
+      const loc = r.headers.location;
+      assert.ok(typeof loc === "string" && loc.startsWith("/") && !loc.startsWith("//"), `${p}: Location is a local absolute path (got ${JSON.stringify(loc)})`);
+      assert.ok(!/evil\.example/.test(loc), `${p}: Location does not point at the crafted host (got ${JSON.stringify(loc)})`);
+      assert.equal(new URL(loc, base).origin, base, `${p}: Location resolves to the local origin`);
+      assert.ok(!loc.includes(enc) && !loc.includes(TOKEN) && !/token=/.test(loc), `${p}: Location does not carry the token`);
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+        assert.equal(r.headers[name], value, `${p}: ${name} header`);
+      }
+      const setCookieHeader = [].concat(r.headers["set-cookie"] || []).join("\n");
+      assert.match(setCookieHeader, /^ml_token=[^;]+;.*HttpOnly.*SameSite=Strict/, `${p}: 303 sets the cookie`);
+    }
+    const rootRedirect = await rawRequest(base + "/?token=" + enc + "&view=logs");
+    assert.equal(rootRedirect.headers.location, "/?view=logs", "non-token query params survive the redirect");
+  });
+});
