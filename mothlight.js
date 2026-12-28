@@ -567,6 +567,9 @@ function createLogCollector(options = {}) {
     offset: 0,
     ino: null,
     initialized: false,
+    // Set while the path is missing or not a regular file, so a file that comes back
+    // (even with a recycled inode number) is read as a fresh file, not from a stale offset.
+    missed: false,
     pending: Buffer.alloc(0),
     droppedBytes: 0,
     lineCount: 0,
@@ -583,10 +586,12 @@ function createLogCollector(options = {}) {
     try {
       st = fs.statSync(src.path, { bigint: true });
     } catch (err) {
+      src.missed = true;
       src.lastError = errorText(err);
       return [];
     }
     if (!st.isFile()) {
+      src.missed = true;
       src.lastError = "not a regular file";
       return [];
     }
@@ -594,7 +599,7 @@ function createLogCollector(options = {}) {
     const size = Number(st.size);
     const ino = st.ino;
     const first = !src.initialized;
-    const rotated = !first && (size < src.offset || (src.ino !== null && ino !== src.ino));
+    const rotated = !first && (src.missed || size < src.offset || (src.ino !== null && ino !== src.ino));
 
     let start;
     let tailRead = first || rotated;
@@ -647,6 +652,7 @@ function createLogCollector(options = {}) {
         src.offset = start + chunk.length;
         src.ino = ino;
         src.initialized = true;
+        src.missed = false;
         src.lastError = null;
         return [];
       }
@@ -670,6 +676,7 @@ function createLogCollector(options = {}) {
     src.offset = start + chunk.length;
     src.ino = ino;
     src.initialized = true;
+    src.missed = false;
     src.lastError = null;
 
     if (first && lines.length > maxInitialLines) {
@@ -3428,7 +3435,8 @@ const CALENDAR_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/;
 const NGINX_ERROR_RE = /^(\d{4}[\/-]\d{2}[\/-]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s?(?:Z|[+-]\d{2}:?\d{2}))?)\s+\[([A-Za-z]+)\](?:\s|$)/;
 
 // 1.2.3.4 - - [28/Dec/2026:04:12:03 +0000] "GET /x HTTP/1.1" 502 157 "-" "curl/8.0"
-const ACCESS_RE = /^(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"([^"]*)"\s+(\d{3})(?:\s|$)/;
+// Also accepts a vhost prefix (Apache vhost_combined): shop.example:443 1.2.3.4 - - [...]
+const ACCESS_RE = /^(?:\S+\s+)?\S+\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"([^"]*)"\s+(\d{3})(?:\s|$)/;
 const ACCESS_TIME_RE = /^(\d{1,2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}:\d{2}:\d{2})(?:\s+([+-]\d{4}))?$/;
 
 // Dec 28 04:12:03 host unit[pid]: msg   (optional <PRI> prefix is stripped first)
@@ -3560,9 +3568,11 @@ function toIso(value) {
   if (typeof value === "number") return epochToIso(value);
   if (typeof value === "bigint") return epochToIso(Number(value));
   if (typeof value !== "string") return null;
-  const s = value.trim();
+  let s = value.trim();
   if (!s) return null;
   if (/^-?\d+(?:\.\d+)?$/.test(s)) return epochToIso(Number(s));
+  // Log4j / logback style fractions: 2026-12-28 04:12:03,123
+  s = s.replace(/^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}),(\d+)/, "$1.$2");
   if (!validCalendar(s)) return null;
 
   const local = ISO_LOCAL_RE.exec(s);
@@ -3723,10 +3733,14 @@ function parseJsonObject(raw, hint) {
     return { at, text, level };
   }
 
+  // Prefer the first time key that yields a usable timestamp (a corrupt `time` falls through to `ts`).
   for (const key of TIME_KEYS) {
     if (raw[key] !== undefined && raw[key] !== null) {
-      at = toIso(raw[key]);
-      break;
+      const parsed = toIso(raw[key]);
+      if (parsed) {
+        at = parsed;
+        break;
+      }
     }
   }
 
@@ -3851,8 +3865,8 @@ function parseLogLine(raw, options) {
       level = mapLevelToken(nginxError[2]) || detectLevel(t, hint);
       text = t;
     } else if (access) {
-      at = parseAccessTime(access[2]);
-      const status = Number(access[4]);
+      at = parseAccessTime(access[1]);
+      const status = Number(access[3]);
       level = status >= 500 ? "error" : status >= 400 ? "warn" : "info";
       text = t;
     } else {

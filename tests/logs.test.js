@@ -238,6 +238,20 @@ test("parseLogLine: JSON timestamps as epoch numbers and strings", () => {
   assert.equal(parseLogLine('{"ts":"2026-12-28T04:12:03.123456789Z","msg":"frac"}').at, "2026-12-28T04:12:03.123Z");
 });
 
+test("parseLogLine: JSON comma fractions (log4j style) and corrupt time falling through to ts", () => {
+  const zulu = parseLogLine('{"time":"2026-12-28T04:12:03,123Z","level":"warn","msg":"comma"}');
+  assert.equal(zulu.at, "2026-12-28T04:12:03.123Z");
+  const local = parseLogLine('{"timestamp":"2026-12-28 04:12:03,5","msg":"comma local"}');
+  assert.equal(local.at, "2026-12-28T04:12:03.500Z");
+  const offset = parseLogLine('{"@timestamp":"2026-12-28T06:12:03,250+02:00","msg":"comma offset"}');
+  assert.equal(offset.at, "2026-12-28T04:12:03.250Z");
+  // An unusable primary key falls through to the next time key that parses.
+  const fallback = parseLogLine('{"time":"not-a-date","ts":"2026-12-28T04:12:03Z","msg":"fallback"}');
+  assert.deepEqual(fallback, { at: "2026-12-28T04:12:03.000Z", level: "info", text: "fallback" });
+  const allBad = parseLogLine('{"time":"nope","ts":{},"@timestamp":"2026-02-30T04:12:03Z","msg":"x"}');
+  assert.equal(allBad.at, null);
+});
+
 test("parseLogLine: JSON invalid or missing time yields null", () => {
   assert.equal(parseLogLine('{"time":"not-a-date","msg":"x"}').at, null);
   assert.equal(parseLogLine('{"time":{},"msg":"x"}').at, null);
@@ -456,6 +470,20 @@ test("parseLogLine: access status wins over keywords in the URL", () => {
   const out = parseLogLine('10.0.0.5 - - [28/Dec/2026:04:12:03 +0000] "GET /search?q=fatal+error HTTP/1.1" 200 512 "-" "Mozilla/5.0"');
   assert.equal(out.level, "info");
   assert.equal(out.at, "2026-12-28T04:12:03.000Z");
+});
+
+test("parseLogLine: access log with a vhost prefix still reads time and status", () => {
+  const raw = 'shop.example:443 10.0.0.5 - - [28/Dec/2026:04:12:03 +0000] "GET /x HTTP/1.1" 502 157 "-" "curl/8.5.0"';
+  assert.deepEqual(parseLogLine(raw), { at: "2026-12-28T04:12:03.000Z", level: "error", text: raw });
+  const ok = parseLogLine('shop.example:443 10.0.0.5 - - [28/Dec/2026:06:12:03 +0200] "GET /y HTTP/1.1" 200 12');
+  assert.equal(ok.at, "2026-12-28T04:12:03.000Z");
+  assert.equal(ok.level, "info");
+  const warn = parseLogLine('shop.example 10.0.0.5 - - [28/Dec/2026:04:12:03 +0000] "GET /z HTTP/1.1" 404 9');
+  assert.equal(warn.level, "warn");
+  // A syslog line that merely contains bracketed fields and a quoted string is not an access line.
+  const sys = parseLogLine('Dec 28 04:12:03 kestrel-vps app[1]: [worker] "job" 502 12');
+  assert.equal(sys.level, "plain");
+  assert.ok(sys.text.startsWith("Dec 28 04:12:03 kestrel-vps"));
 });
 
 test("parseLogLine: access log with unicode in request text is preserved", () => {
@@ -909,6 +937,56 @@ test("collector: rotation by rename is detected and the new file is read from th
     // The renamed file is untouched by the collector.
     r = col.collect();
     assert.deepEqual(r.newLines, []);
+  });
+});
+
+test("collector: a file that vanishes and returns at the same path is read as a fresh file", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "app.log");
+    fs.writeFileSync(file, "first line\nsecond line\n");
+    const col = createLogCollector({ files: [file], tailBytes: 1024 });
+    let r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["first line", "second line"]);
+
+    // The path disappears for a poll, then the same inode comes back (rename away and back,
+    // or a filesystem that recycles inode numbers). The old offset must not be reused.
+    fs.renameSync(file, `${file}.away`);
+    r = col.collect();
+    assert.deepEqual(r.newLines, []);
+    assert.equal(r.sources.length, 1);
+    assert.equal(r.sources[0].lineCount, 2);
+    assert.deepEqual(r.sources[0].lastAt, null);
+
+    fs.appendFileSync(`${file}.away`, "third line appended while away\n");
+    fs.renameSync(`${file}.away`, file);
+    r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["first line", "second line", "third line appended while away"]);
+    assert.deepEqual(r.newLines.map((l) => l.id), [3, 4, 5]);
+    assert.equal(r.sources[0].lineCount, 5);
+
+    // Normal following resumes from the end of the re-read file.
+    fs.appendFileSync(file, "fourth line\n");
+    r = col.collect();
+    assert.equal(r.newLines.length, 1);
+    assert.equal(r.newLines[0].text, "fourth line");
+    assert.equal(r.newLines[0].id, 6);
+  });
+});
+
+test("collector: a missing file that is replaced by a larger same-inode file does not skip into its middle", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "app.log");
+    fs.writeFileSync(file, "a1\n");
+    const col = createLogCollector({ files: [file], tailBytes: 1024 });
+    assert.deepEqual(col.collect().newLines.map((l) => l.text), ["a1"]);
+
+    fs.renameSync(file, `${file}.bak`);
+    assert.deepEqual(col.collect().newLines, []);
+    fs.writeFileSync(`${file}.bak`, "new one\nnew two\nnew three\nnew four\n");
+    fs.renameSync(`${file}.bak`, file);
+    const r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["new one", "new two", "new three", "new four"]);
+    assert.deepEqual(r.newLines.map((l) => l.id), [2, 3, 4, 5]);
   });
 });
 

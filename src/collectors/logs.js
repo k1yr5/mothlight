@@ -120,6 +120,9 @@ function createLogCollector(options = {}) {
     offset: 0,
     ino: null,
     initialized: false,
+    // Set while the path is missing or not a regular file, so a file that comes back
+    // (even with a recycled inode number) is read as a fresh file, not from a stale offset.
+    missed: false,
     pending: Buffer.alloc(0),
     droppedBytes: 0,
     lineCount: 0,
@@ -136,10 +139,12 @@ function createLogCollector(options = {}) {
     try {
       st = fs.statSync(src.path, { bigint: true });
     } catch (err) {
+      src.missed = true;
       src.lastError = errorText(err);
       return [];
     }
     if (!st.isFile()) {
+      src.missed = true;
       src.lastError = "not a regular file";
       return [];
     }
@@ -147,7 +152,7 @@ function createLogCollector(options = {}) {
     const size = Number(st.size);
     const ino = st.ino;
     const first = !src.initialized;
-    const rotated = !first && (size < src.offset || (src.ino !== null && ino !== src.ino));
+    const rotated = !first && (src.missed || size < src.offset || (src.ino !== null && ino !== src.ino));
 
     let start;
     let tailRead = first || rotated;
@@ -200,6 +205,7 @@ function createLogCollector(options = {}) {
         src.offset = start + chunk.length;
         src.ino = ino;
         src.initialized = true;
+        src.missed = false;
         src.lastError = null;
         return [];
       }
@@ -223,6 +229,7 @@ function createLogCollector(options = {}) {
     src.offset = start + chunk.length;
     src.ino = ino;
     src.initialized = true;
+    src.missed = false;
     src.lastError = null;
 
     if (first && lines.length > maxInitialLines) {
