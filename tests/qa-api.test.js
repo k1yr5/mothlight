@@ -418,6 +418,33 @@ function readSse(port, p, ms, headers) {
   });
 }
 
+// Timed SSE reader: records the arrival time of every `event:` / comment line for ms milliseconds.
+function readSseTimed(port, p, ms, headers) {
+  return new Promise((resolve) => {
+    const stamps = [];
+    const started = Date.now();
+    const req = http.get({ host: '127.0.0.1', port, path: p, headers: headers || {} }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (d) => {
+        body += d;
+        for (const line of d.split('\n')) {
+          const t = line.trim();
+          if (t.startsWith('event:') || t.startsWith(':')) stamps.push({ t: Date.now() - started, line: t });
+        }
+      });
+      const finish = () => resolve({ status: res.statusCode, headers: res.headers, body, stamps });
+      const timer = setTimeout(() => {
+        req.destroy();
+        finish();
+      }, ms);
+      res.on('end', finish);
+      res.on('error', finish);
+    });
+    req.on('error', () => resolve({ status: 0, headers: {}, body: '', stamps }));
+  });
+}
+
 function parseSse(body) {
   const blocks = body.replace(/\r\n/g, '\n').split('\n\n');
   const events = [];
@@ -495,9 +522,12 @@ test('--json --demo prints pure JSON snapshot on stdout and exits 0', { skip: SK
   } catch (e) {
     assert.fail(`stdout is not pure JSON: ${e.message}\n---stdout---\n${r.stdout.slice(0, 600)}`);
   }
+  assert.ok(!snap.errors.some((e) => /missing bundled module|Cannot read/.test(e.message)), `no module/fallback errors: ${JSON.stringify(snap.errors)}`);
   assertSnapshot(snap, { mode: 'demo', strict: true });
   assert.equal(snap.meta.hostname, 'kestrel-vps');
   assert.equal(snap.meta.platform, 'linux');
+  assert.equal(snap.meta.intervalMs, 2000, 'default interval');
+  assert.equal(snap.meta.historySize, 150, 'default history');
   assert.equal(snap.logs.sources.length, 3, 'demo has three log sources');
   assert.equal(snap.dbs.length, 2, 'demo has two databases');
   assert.ok(snap.network.ports.some((p) => p.port === 5432 && p.process === 'postgres' && p.public === true), 'demo public port 5432 postgres');
@@ -696,6 +726,31 @@ test('demo server: HTTP contract, security headers, logs filters, SSE and 404s',
       assert.ok([404, 405].includes(post.status), `POST /api/snapshot is 404 or 405 (got ${post.status})`);
       assertSecurityHeaders(post, 'POST /api/snapshot');
     });
+  } finally {
+    await srv.stop();
+  }
+});
+
+// Regression: SPEC §5/§8 say the sampling loop runs every intervalMs and broadcasts `snapshot` per tick.
+// Observed live at 71d297d: with --demo missing from the bundle the tick ran the host PowerShell process
+// collector synchronously, so snapshots arrived every ~2.0–2.7 s instead of ~500 ms and `: ping` was late.
+test('SSE cadence: --demo --interval 500 emits a snapshot per tick (~500ms), independent of the host machine', { skip: SKIP_BUNDLE }, async () => {
+  const srv = await startServer(['--demo', '--no-open', '--port', '0', '--interval', '500']);
+  try {
+    await sleep(900);
+    const windowMs = 4200;
+    const r = await readSseTimed(srv.port, '/api/stream', windowMs);
+    assert.equal(r.status, 200, 'SSE status');
+    const snaps = r.stamps.filter((s) => s.line === 'event: snapshot').map((s) => s.t);
+    const gaps = snaps.slice(1).map((t, i) => t - snaps[i]);
+    const detail = `snapshot events at ${JSON.stringify(snaps)}ms (gaps ${JSON.stringify(gaps)}ms) in a ${windowMs}ms window`;
+    // 1 immediate snapshot + one per 500ms tick => ~9 expected; require >= 6 (allows CI jitter, catches a blocked loop).
+    assert.ok(snaps.length >= 6, `expected a snapshot roughly every 500ms: ${detail}`);
+    const maxGap = Math.max(...gaps);
+    assert.ok(maxGap <= 1200, `no snapshot gap above 1200ms at interval 500: ${detail}`);
+    const snap = await (await get(srv.base, '/api/snapshot')).json();
+    assertSnapshot(snap, { mode: 'demo', strict: true });
+    assert.ok(!snap.errors.some((e) => /missing bundled module|Cannot read/.test(e.message)), `demo tick must not fall back to host collectors: ${JSON.stringify(snap.errors)}`);
   } finally {
     await srv.stop();
   }
