@@ -1002,3 +1002,84 @@ test('collector: real defaults return a well-formed snapshot', () => {
     assert.equal(pct, round1(pct));
   }
 });
+
+// ---------------------------------------------------------------------------
+// collector: prev cpu times snapshot
+// ---------------------------------------------------------------------------
+
+const PREV_S1 = [
+  coreTimes({ user: 100, sys: 100, idle: 800 }),
+  coreTimes({ user: 300, sys: 100, idle: 600 }),
+];
+const PREV_S2 = [
+  coreTimes({ user: 150, sys: 120, idle: 930 }),
+  coreTimes({ user: 310, sys: 110, idle: 880 }),
+];
+// Deltas S1 -> S2: core0 busy +70 / total +200 = 35 %, core1 busy +20 / total +300 = 6.7 %,
+// aggregate 90 / 500 = 18 %.
+const PREV_DELTA = { model: 'Fake Xeon', cores: 2, usagePct: 18, perCore: [35, 6.7] };
+// S2 since boot: core0 270/1200 = 22.5 %, core1 420/1300 = 32.3 %, aggregate 690/2500 = 27.6 %.
+const PREV_S2_BOOT = { model: 'Fake Xeon', cores: 2, usagePct: 27.6, perCore: [22.5, 32.3] };
+
+test('collector cpu: deltas from a prev cpu times snapshot ({ model, speed, times })', () => {
+  // Own snapshot shape: { cpu: { times: [{ model, speed, times }, ...] } }.
+  const viaCpuTimes = createSystemCollector(baseOpts({ cpus: () => PREV_S2 })).collect({
+    cpu: { model: 'Fake Xeon', speed: 2400, times: PREV_S1 },
+  });
+  assert.deepEqual(viaCpuTimes.cpu, PREV_DELTA);
+
+  // Raw os.cpus()-shaped array as prev.
+  const viaArray = createSystemCollector(baseOpts({ cpus: () => PREV_S2 })).collect(PREV_S1);
+  assert.deepEqual(viaArray.cpu, PREV_DELTA);
+
+  // Bare per-core times objects under prev.times.
+  const viaBare = createSystemCollector(baseOpts({ cpus: () => PREV_S2 })).collect({
+    times: [PREV_S1[0].times, PREV_S1[1].times],
+  });
+  assert.deepEqual(viaBare.cpu, PREV_DELTA);
+
+  // Single core cpu entry: prev { model, speed, times: { user, nice, sys, idle, irq } }.
+  const singlePrev = { model: 'Fake Xeon', speed: 2400, times: { user: 10, nice: 0, sys: 0, idle: 90, irq: 0 } };
+  const singleCur = [coreTimes({ user: 20, sys: 10, idle: 120 })]; // +50 total, +30 idle -> 20/50 busy
+  const single = createSystemCollector(baseOpts({ cpus: () => singleCur })).collect(singlePrev);
+  assert.deepEqual(single.cpu, { model: 'Fake Xeon', cores: 1, usagePct: 40, perCore: [40] });
+
+  // The returned cpu carries the raw counters for the next prev as a non-enumerable times array.
+  assert.ok(Array.isArray(viaCpuTimes.cpu.times));
+  assert.deepEqual(Object.keys(viaCpuTimes.cpu), ['model', 'cores', 'usagePct', 'perCore']);
+  assert.deepEqual(Object.keys(viaCpuTimes.cpu.times[0]), ['model', 'speed', 'times']);
+  assert.deepEqual(
+    viaCpuTimes.cpu.times,
+    PREV_S2.map((c) => ({ model: c.model, speed: c.speed, times: { ...c.times } }))
+  );
+  assert.equal('times' in JSON.parse(JSON.stringify(viaCpuTimes.cpu)), false);
+});
+
+test('collector cpu: prev snapshot handoff, explicit prev wins over internal baseline', () => {
+  // First snapshot from one collector drives the delta of a fresh collector.
+  const first = createSystemCollector(baseOpts({ cpus: seqCpus([PREV_S1, PREV_S2]) })).collect();
+  assert.deepEqual(first.cpu, { model: 'Fake Xeon', cores: 2, usagePct: 30, perCore: [20, 40] });
+  const handedOff = createSystemCollector(baseOpts({ cpus: () => PREV_S2 })).collect(first);
+  assert.deepEqual(handedOff.cpu, PREV_DELTA);
+
+  // Explicit prev equal to the current counters overrides the internal baseline:
+  // zero delta falls back to since-boot for S2, not the S1 -> S2 delta.
+  const collector = createSystemCollector(baseOpts({ cpus: seqCpus([PREV_S1, PREV_S2]) }));
+  collector.collect();
+  const zeroDelta = collector.collect({ cpu: { model: 'Fake Xeon', speed: 2400, times: PREV_S2 } });
+  assert.deepEqual(zeroDelta.cpu, PREV_S2_BOOT);
+
+  // A prev whose core count does not match the current cpus() is ignored in
+  // favour of the collector's own matching baseline.
+  const mismatch = createSystemCollector(baseOpts({ cpus: seqCpus([PREV_S1, PREV_S2]) }));
+  mismatch.collect();
+  const afterMismatch = mismatch.collect({ cpu: { times: [PREV_S1[0]] } });
+  assert.deepEqual(afterMismatch.cpu, PREV_DELTA);
+
+  // A core whose model differs from the prev entry restarts from since-boot,
+  // the other core still uses its delta: (70 + 420) / (200 + 1300) = 32.7 %.
+  const modelMismatch = createSystemCollector(baseOpts({ cpus: () => PREV_S2 })).collect({
+    cpu: { times: [PREV_S1[0], { ...PREV_S1[1], model: 'Other CPU' }] },
+  });
+  assert.deepEqual(modelMismatch.cpu, { model: 'Fake Xeon', cores: 2, usagePct: 32.7, perCore: [35, 32.3] });
+});
