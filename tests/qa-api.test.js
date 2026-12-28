@@ -1209,6 +1209,39 @@ test('negative --interval/--history values in space-separated form are clamped, 
   assert.match(bad.stderr, /needs a value|whole number/i, 'rejected negative non-number explains the usage error');
 });
 
+// Probed on the real bundle: `?token=` on an API path redirects 303 to the same path with the
+// other query parameters intact and the token removed, sets the strict ml_token cookie, and a
+// wrong `?token=` on an API path is a plain 401 JSON with no cookie and no token echoed.
+test('token query on API paths: 303 keeps other query params, strips token; wrong token sets no cookie', { skip: SKIP_BUNDLE }, async () => {
+  const token = 'qa-token-query-42';
+  const srv = await startServer(['--demo', '--no-open', '--port', '0'], { env: { MOTHLIGHT_TOKEN: token } });
+  try {
+    const res = await get(srv.base, `/api/healthz?token=${encodeURIComponent(token)}&x=1&view=pulse`);
+    assert.equal(res.status, 303, '303 redirect');
+    const loc = res.headers.get('location') || '';
+    assert.equal(loc, '/api/healthz?x=1&view=pulse', 'Location drops only the token parameter');
+    assert.ok(!loc.includes(token), 'redirect Location never carries the token');
+    assertSecurityHeaders(res, '303 ?token= on API');
+    const sc = res.headers.get('set-cookie') || '';
+    assert.match(sc, /(^|,\s*)ml_token=qa-token-query-42;/, 'cookie carries the token');
+    assert.match(sc, /HttpOnly/i, 'cookie HttpOnly');
+    assert.match(sc, /SameSite=Strict/i, 'cookie SameSite=Strict');
+    assert.match(sc, /Max-Age=2592000/i, 'cookie 30 days');
+    assert.match(sc, /Path=\//i, 'cookie Path=/');
+
+    const wrong = await get(srv.base, '/api/healthz?token=not-the-token');
+    assert.equal(wrong.status, 401, 'wrong ?token= on API path is 401');
+    assertSecurityHeaders(wrong, '401 wrong ?token= on API');
+    assert.equal(wrong.headers.get('set-cookie'), null, 'wrong token never sets a cookie');
+    const body = await wrong.json();
+    assert.equal(body.error, 'A token is required.', '401 JSON error text');
+    assert.ok(!JSON.stringify(body).includes(token), '401 body does not echo the configured token');
+    assert.match(wrong.headers.get('content-type') || '', /application\/json/, 'API 401 is JSON');
+  } finally {
+    await srv.stop();
+  }
+});
+
 // Regression: SPEC §8 says unknown /api/* routes return 404 { error }. Observed at 1a65b75:
 // `POST /api/nope` (and any non-GET method on an unknown /api/* path) returns 405 Method Not
 // Allowed because the router marks every /api/* path as "known". tests/server.test.js currently
