@@ -1,8 +1,8 @@
 # mothlight threat model (v0.1)
 
-Status: living document, reviewed against `main` at commit `c290717` (core server, CLI, processes
-collector; UI, log/network/system/SQLite collectors and packaging files were not on `main` yet —
-see [Review status](#review-status)). Line numbers refer to that commit.
+Status: living document, reviewed against `main` at commit `f127ace` (core server, CLI, processes, logs, SQLite and system collectors; `src/ui/index.html` landed — `src/ui/app.js`, `src/ui/app.css`, the network
+collector, insights, demo and packaging files were not on `main` yet — see [Review status](#review-status)).
+Line numbers refer to the files as of that commit.
 
 mothlight is a read-only window into a single machine: live logs, listening ports and connections,
 CPU / memory / disks / network, processes, SQLite databases and plain-language observations. It is
@@ -91,17 +91,34 @@ opening at startup.
 
 ### 3.3 Read-only guarantees
 
-- SQLite files are opened read-only (`{ readOnly: true }`, with `PRAGMA query_only = ON` as the
-  fallback) and closed immediately. Logs are opened for reading from their current end. No
-  endpoint accepts a file path, SQL statement, shell command, log level change or setting.
-- Collector failures never crash the server: each component runs inside `try/catch` and a failing
-  component keeps its previous data (`src/server.js:171-198`, `284-291`, `319-333`).
-- The process collector calls `ps` / `powershell` with fixed argument arrays through
-  `execFileSync` — no shell, no user-controlled arguments, with a timeout and a 4 MB output cap
-  (`src/collectors/processes.js:26-33`, `40-83`). Network and system collectors must follow the same
-  rule when they land.
+- **SQLite** (`src/collectors/sqlite.js`): every file is opened read-only (`new DatabaseSync(file, { readOnly: true })`),
+  and a missing or non-regular file is reported as `ok:false` without ever being created. On a runtime whose
+  `DatabaseSync` rejects the `readOnly` option, the collector falls back to a normal open immediately followed by
+  `PRAGMA query_only = ON`; that fallback needs write permission on the file and is selected only when the option
+  probe fails. Only metadata is read — page size/count, freelist count, table names from `sqlite_master`, column
+  counts and `COUNT(*)` per table (at most 60 tables). Table names are always quoted as identifiers (embedded `"` is
+  doubled), no row contents are fetched, and the handle is closed in `finally`. Error text is capped at 200 chars
+  and has the full path replaced with the base name. (The synchronous `COUNT(*)` calls run on the event loop; see
+  finding F-16 in the working notes.)
+- **Logs** (`src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js`): files are opened `"r"` only, from their
+  current end (last 64 KB, at most 200 lines, partial first line dropped), and followed across rotation/truncation.
+  Anything that is not a regular file at the moment of `stat` is refused (`not a regular file`), so device nodes,
+  directories and FIFOs configured by mistake are skipped instead of blocking. Each line's text goes through
+  `truncateText` (4000 characters, no split surrogate pair) on every parse path, including the JSON and fallback
+  branches; the ring holds at most 2000 lines. Growth between polls is read in one unbounded allocation and an
+  unterminated line is buffered without limit — see findings F-14 / F-15 in the working notes.
+- **Processes and system** (`src/collectors/processes.js`, `src/collectors/system.js`): external commands are called
+  through `execFileSync` with fixed argument arrays and no shell — `ps -eo …`, `tasklist /NH`, a constant
+  PowerShell `-Command`, and `df -kP` — each with a timeout (1.5–2.5 s) and a bounded `maxBuffer` (4 MB / 1 MB),
+  `stdio` stderr ignored, wrapped so any failure yields empty data. `/proc/meminfo` and
+  `/sys/class/thermal/thermal_zone*/temp` are read from fixed paths derived from constants (injectable for tests);
+  thermal zone names come from `readdir` and must start with `thermal_zone`.
+- **Nothing else is writable through the page.** No endpoint accepts a file path, SQL statement, shell command,
+  log level change or setting. Collector failures never crash the server: each component runs inside `try/catch`
+  and a failing component keeps its previous data (`src/server.js:171-198`, `284-291`, `319-333`).
 - **No outbound requests.** The server makes no HTTP/DNS calls. `--open` launches the local browser
   with a loopback URL; nothing else leaves the machine.
+- **Demo mode** never calls any collector, shell command or file reader; the same server and token rules apply.
 
 ### 3.4 Paths and local arguments
 
@@ -124,9 +141,18 @@ opening at startup.
   are deduped and capped at 10 (`src/server.js:13-16`, `153-176`).
 - Slow SSE clients are skipped once more than 4 MB is queued for them (`src/server.js:493`);
   disconnected clients are removed on request close/error.
+- **Log text is bounded per line but not per read.** The ring, per-tick broadcast (400 lines) and
+  4000-character line limit bound what is stored and sent. They do not bound how much the log
+  collector reads from a file that grew between polls (one allocation per delta) or how long a line
+  without a newline may grow before it is parsed (findings F-14 / F-15). A burst in a watched log
+  therefore costs memory and event-loop time proportional to the burst. Keep watched logs rotated
+  and size-capped.
 - **No cap on the number of SSE clients** and no connection limit on the HTTP server (finding
   F-04). Every connected client holds a socket open indefinitely and receives a snapshot each tick;
   the heartbeat (`: ping` every 15 s) keeps idle connections alive.
+- **Collector calls are synchronous.** `ps`, `df`, SQLite `COUNT(*)` and file reads run on the
+  event loop; a locked, slow or very large database delays HTTP responses and SSE ticks for every
+  viewer (finding F-16). The collectors' timeouts bound the worst case per tick only for `ps`/`df`.
 
 ## 4. Explicit non-goals
 
@@ -172,22 +198,27 @@ mothlight 0.1.x is **not**:
 ## 6. Security review: what was checked
 
 Reviewed `src/cli.js`, `src/server.js`, `src/collectors/processes.js`, `src/parse/processes.js`,
-`scripts/build.mjs`, `package.json`, `docs/SPEC.md` and the live probe report. Checked: XSS in
-server-rendered HTML, open redirect on `?token=`, header injection via `Host` or the redirect target,
-token comparison timing, cookie flags, CSRF, method handling, path traversal, command injection in
-the process collector, ReDoS in the process parsers, SSE and memory limits, CSP and related headers,
-cache headers, and clickjacking. Concrete findings are recorded in
-`research/mothlight/security-findings.md` (working notes, outside the public repository; summaries
-land in `docs/SECURITY.md` and here when fixed).
+`src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js`, `src/collectors/sqlite.js`,
+`src/collectors/system.js`, `src/parse/system.js`, `src/ui/index.html` (static), `scripts/build.mjs`,
+`package.json`, `docs/SPEC.md` and the live probe report. Checked: XSS in server-rendered HTML,
+open redirect on `?token=`, header injection via `Host` or the redirect target, token comparison
+timing, cookie flags, CSRF, method handling, path traversal, command injection in the process,
+system and log collectors, ReDoS in the process, system and log-line parsers (timed on
+adversarial 200–300 KB inputs), SQL identifier quoting and read-only enforcement, SSE and memory
+limits, CSP and related headers, cache headers, and clickjacking. Concrete findings are recorded
+in the working notes (`security-findings.md`, kept outside the public repository); items are
+listed there until the fix lands on `main`.
 
 ### Review status
 
 | Area | Files | Status |
 | --- | --- | --- |
-| Core | `src/server.js`, `src/cli.js`, `scripts/build.mjs` | reviewed at `c290717` |
-| Processes | `src/collectors/processes.js`, `src/parse/processes.js` | reviewed at `c290717` |
-| Logs | `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js` | awaiting merge |
-| Network / system | `src/collectors/network.js`, `src/parse/sockets.js`, `src/collectors/system.js`, `src/parse/system.js` | awaiting merge |
-| SQLite / insights / demo | `src/collectors/sqlite.js`, `src/insights.js`, `src/demo.js` | awaiting merge |
-| UI | `src/ui/index.html`, `src/ui/app.js`, `src/ui/app.css`, `src/ui/icon.svg` | awaiting merge; must verify no `innerHTML` with server data, no `javascript:` or remote URLs, no inline scripts/styles/handlers under CSP, and that all dynamic strings use `textContent` |
-| Packaging | `Dockerfile`, `docker-compose.yml`, `packaging/mothlight.service`, `scripts/install.sh`, workflow | awaiting merge; verify token is not baked into images, env files are 0600, journal banner exposure is documented, container binds explicitly |
+| Core | `src/server.js`, `src/cli.js`, `scripts/build.mjs` | reviewed at `f127ace` (unchanged since `c290717`; findings F-01…F-11 open) |
+| Processes | `src/collectors/processes.js`, `src/parse/processes.js` | reviewed at `f127ace` (`tasklist /NH` fallback uses a fixed arg array, 1.5 s timeout, 4 MB cap, stderr ignored) |
+| Logs | `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js` | reviewed at `f127ace`; F-14 / F-15 open (unbounded per-poll read, unbounded unterminated line) |
+| SQLite | `src/collectors/sqlite.js` | reviewed at `f127ace`; F-16 / F-17 open (synchronous `COUNT(*)` blocks the loop; write-capable fallback open on runtimes without `readOnly`) |
+| System | `src/collectors/system.js`, `src/parse/system.js` | reviewed at `f127ace`; `df -kP` via `execFileSync` with fixed args, 1.5 s timeout, 1 MB cap; no findings beyond info note on `df` resolved via `PATH` |
+| UI | `src/ui/index.html`, `src/ui/icon.svg` | `index.html` / `icon.svg` reviewed statically at `f127ace`: one local deferred script, one local stylesheet, inline SVG only, no `style=` attributes, no `on*` handlers, no `javascript:`/`data:` URLs; only external URL is a navigational GitHub link with `rel="noopener noreferrer"` |
+| UI (dynamic) | `src/ui/app.js`, `src/ui/app.css` | awaiting merge; must verify no `innerHTML`/`outerHTML`/`insertAdjacentHTML` with server data, no `javascript:`/`data:text/html` hrefs, no inline handlers or `style=` URLs to remote origins, no `eval`/`new Function`, token never read or written by script, `EventSource` URL carries no token, all server strings through `textContent`/`createElement` |
+| Network / insights / demo | `src/collectors/network.js`, `src/parse/sockets.js`, `src/insights.js`, `src/demo.js` | awaiting merge; verify `ss`/`netstat` via fixed arg arrays with timeouts and caps, parser ReDoS, no shell, evidence strings plain text |
+| Packaging | `Dockerfile`, `docker-compose.yml`, `packaging/mothlight.service`, `scripts/install.sh`, workflow | awaiting merge; verify token is not baked into images, env files are 0600, journal banner exposure is documented, container binds explicitly, no `curl | sh` self-pipe |

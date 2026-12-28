@@ -96,6 +96,10 @@ read-only data access. If you change the defaults, keep these in mind:
   browsers you do not fully trust.
 - **What not to expose:** mothlight shows log lines and process arguments as-is. Do not point it
   at logs or processes whose contents you would not show to every viewer of the page.
+- **Keep watched logs and databases modest:** a log burst is read in full before each line is
+  trimmed to 4000 characters, and an unterminated line is buffered until its newline arrives, so
+  rotate and size-limit the files you follow. Row counts for SQLite are exact `COUNT(*)` queries
+  run every sample; on very large or slow disks they delay every tick.
 - **Container images / packages:** never bake a token into an image or unit file; pass it at run
   time through the environment.
 
