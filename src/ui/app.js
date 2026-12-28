@@ -37,6 +37,7 @@
   var pendingNew = 0;
   var paused = false;
   var pauseCutoffKey = null; // newest log key visible when rendering was paused
+  var frozenBuf = null; // copy of logBuf taken when paused, so ring trimming never empties the frozen view
   var procNoteText = null;
   var aboutSig = "";
   var aboutUptime = null;
@@ -392,9 +393,11 @@
   function setPaused(next) {
     paused = Boolean(next);
     if (paused) {
+      frozenBuf = logBuf.slice();
       pauseCutoffKey = logBuf.length ? logBuf[logBuf.length - 1].key : null;
     } else {
       pauseCutoffKey = null;
+      frozenBuf = null;
       pendingNew = 0;
     }
     updatePauseButton();
@@ -703,6 +706,10 @@
   // While rendering is paused the list and counts stay at the lines that existed when it paused.
   function visibleBase() {
     if (!paused) return logBuf;
+    // While paused the reader sees exactly the lines that existed at pause time, even after
+    // the live ring has trimmed past them. frozenBuf is detached from logBuf, so trimming
+    // cannot shorten what is on screen.
+    if (frozenBuf) return frozenBuf;
     if (pauseCutoffKey === null) return [];
     for (var i = logBuf.length - 1; i >= 0; i--) {
       if (logBuf[i].key === pauseCutoffKey) return logBuf.slice(0, i + 1);
@@ -862,7 +869,7 @@
       seenIds.delete(old.key);
     }
     if (paused) {
-      pendingNew += added;
+      pendingNew = Math.min(MAX_LOGS, pendingNew + added);
       updatePauseButton();
       return;
     }
@@ -874,6 +881,7 @@
     // reader explicitly cleared must not come back. Ids only grow, so new lines still pass.
     logBuf = [];
     pauseCutoffKey = null;
+    frozenBuf = paused ? [] : null;
     pendingNew = 0;
     updatePauseButton();
     updateCounts();
