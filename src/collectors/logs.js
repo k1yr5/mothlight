@@ -266,7 +266,8 @@ function createLogCollector(options = {}) {
       src.lineCount += 1;
       if (line.level === "error") src.errorCount += 1;
       else if (line.level === "warn") src.warnCount += 1;
-      if (line.at) src.lastAt = line.at;
+      // lastAt is the newest timestamp seen so far; late or out-of-order lines never move it back.
+      if (line.at && (!src.lastAt || line.at >= src.lastAt)) src.lastAt = line.at;
       newLines.push(line);
     }
 

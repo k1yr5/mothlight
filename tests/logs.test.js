@@ -330,6 +330,58 @@ test("parseLogLine: app JSON with log plus extra fields is not treated as docker
   assert.deepEqual(out, { at: "2026-12-28T04:12:03.000Z", level: "info", text: "hello app=worker" });
 });
 
+test("parseLogLine: docker wrapper flattens an inner JSON app line", () => {
+  const inner = JSON.stringify({ level: "warn", msg: "slow query", ms: 812, sql: "select 1", nested: { a: 1 } });
+  const raw = JSON.stringify({ log: `${inner}\r\n`, stream: "stdout", time: "2026-12-28T04:12:03.500000000Z" });
+  assert.deepEqual(parseLogLine(raw), {
+    at: "2026-12-28T04:12:03.500Z",
+    level: "warn",
+    text: 'slow query ms=812 sql="select 1"',
+  });
+
+  // Wrapper time wins when both carry one; the inner timestamp is used when the wrapper time is unusable.
+  const both = JSON.stringify({
+    log: JSON.stringify({ time: "2026-12-28T04:00:00Z", level: "info", msg: "inner" }) + "\n",
+    stream: "stdout",
+    time: "2026-12-28T04:12:04Z",
+  });
+  assert.equal(parseLogLine(both).at, "2026-12-28T04:12:04.000Z");
+  const noWrapperTime = JSON.stringify({
+    log: JSON.stringify({ ts: "2026-12-28T04:00:00Z", msg: "inner" }) + "\n",
+    time: "not-a-date",
+  });
+  assert.deepEqual(parseLogLine(noWrapperTime), {
+    at: "2026-12-28T04:00:00.000Z",
+    level: "info",
+    text: "inner",
+  });
+
+  // Inner JSON without a level falls back to keywords, then info.
+  const kw = JSON.stringify({
+    log: JSON.stringify({ msg: "connection refused" }) + "\n",
+    stream: "stderr",
+    time: "2026-12-28T04:12:05Z",
+  });
+  assert.equal(parseLogLine(kw).level, "error");
+  const plain = JSON.stringify({
+    log: JSON.stringify({ msg: "all good" }) + "\n",
+    stream: "stdout",
+    time: "2026-12-28T04:12:06Z",
+  });
+  assert.equal(parseLogLine(plain).level, "info");
+
+  // Malformed or non-object inner JSON stays a raw docker log line.
+  const broken = JSON.stringify({ log: '{"level":"error", "msg":\n', stream: "stdout", time: "2026-12-28T04:12:07Z" });
+  const out = parseLogLine(broken);
+  assert.equal(out.text, '{"level":"error", "msg":');
+  assert.equal(out.at, "2026-12-28T04:12:07.000Z");
+  const arr = JSON.stringify({ log: "[1,2]\n", stream: "stdout", time: "2026-12-28T04:12:08Z" });
+  assert.equal(parseLogLine(arr).text, "[1,2]");
+  // A wrapper nested inside a wrapper is not unwrapped again.
+  const logOnly = JSON.stringify({ log: JSON.stringify({ log: "x\n" }) + "\n", time: "2026-12-28T04:12:09Z" });
+  assert.equal(parseLogLine(logOnly).text, '{"log":"x\\n"}');
+});
+
 /* ------------------------------------------------------ parseLogLine: nginx */
 
 test("parseLogLine: nginx error line with slashed date is UTC", () => {
@@ -461,6 +513,20 @@ test("parseLogLine: RFC5424 syslog with timestamp and priority", () => {
   const info = parseLogLine("<14>1 2026-12-28T04:12:03Z host app 123 - - tick complete");
   assert.equal(info.level, "info");
   assert.equal(info.at, "2026-12-28T04:12:03.000Z");
+});
+
+test("parseLogLine: Apache error log date and module level", () => {
+  const raw = "[Mon Dec 28 04:12:03.123456 2026] [core:error] [pid 1234:tid 140] [client 10.0.0.5:5555] AH00124: Request exceeded the limit";
+  assert.deepEqual(parseLogLine(raw), { at: "2026-12-28T04:12:03.123Z", level: "error", text: raw });
+  assert.equal(parseLogLine("[Mon Dec 28 04:12:03 2026] [ssl:warn] [pid 1] certificate expires soon").level, "warn");
+  assert.equal(parseLogLine("[Mon Dec 28 04:12:03 2026] [mpm_event:notice] [pid 1] AH00489: ready").level, "info");
+  assert.equal(parseLogLine("[Mon Dec 28 04:12:03.5 2026] [core:debug] [pid 1] tick").at, "2026-12-28T04:12:03.500Z");
+  assert.equal(parseLogLine("[Mon Dec 28 04:12:03 2026] [error] [client 10.0.0.9] file does not exist").level, "error");
+  assert.equal(parseLogLine("[Mon Dec 28 04:12:04 2026] [pid 1234] connection refused").at, "2026-12-28T04:12:04.000Z");
+  assert.equal(parseLogLine("[Mon Dec 28 04:12:04 2026] [pid 1234] connection refused").level, "error");
+  const bad = parseLogLine("[Mon Feb 31 04:12:03 2026] [core:error] [pid 1] impossible date");
+  assert.equal(bad.at, null);
+  assert.equal(bad.level, "error");
 });
 
 /* ---------------------------------------------------- parseLogLine: generic */
@@ -1021,6 +1087,29 @@ test("collector: integration of every line format through one file", () => {
     assert.equal(src.errorCount, 4);
     assert.equal(src.warnCount, 2);
     assert.equal(src.lastAt, "2026-12-28T04:12:07.000Z");
+  });
+});
+
+test("collector: lastAt keeps the newest timestamp when lines arrive out of order", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "order.log");
+    fs.writeFileSync(file, "");
+    const col = createLogCollector({ files: [file] });
+    col.collect();
+
+    fs.appendFileSync(file, "2026-12-28T04:12:05Z newer line\n");
+    let r = col.collect();
+    assert.equal(r.sources[0].lastAt, "2026-12-28T04:12:05.000Z");
+
+    fs.appendFileSync(file, "2026-12-28T04:12:01Z older line\nplain line without a time\n");
+    r = col.collect();
+    assert.equal(r.newLines.length, 2);
+    assert.equal(r.newLines[0].at, "2026-12-28T04:12:01.000Z");
+    assert.equal(r.sources[0].lastAt, "2026-12-28T04:12:05.000Z");
+
+    fs.appendFileSync(file, "2026-12-28T04:12:09Z newest line\n");
+    r = col.collect();
+    assert.equal(r.sources[0].lastAt, "2026-12-28T04:12:09.000Z");
   });
 });
 

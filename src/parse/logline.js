@@ -44,6 +44,8 @@ const ACCESS_TIME_RE = /^(\d{1,2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}:\d{2}:\d{2})(?
 const BSD_SYSLOG_RE = /^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\S+)\s+(.*)$/;
 // 1 2026-12-28T04:12:03.123456+00:00 host app 1234 ID47 - msg
 const RFC5424_RE = /^\d{1,2}\s+(\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+\S+\s+\S+\s+\S+\s+(.*)$/;
+// [Mon Dec 28 04:12:03.123456 2026] [core:error] [pid 1234] msg   (Apache error log, UTC assumed)
+const APACHE_ERROR_RE = /^\[(?:[A-Z][a-z]{2}) ([A-Z][a-z]{2}) +(\d{1,2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3})\d*)? (\d{4})\]/;
 
 const LEADING_ISO_RE = /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/;
 
@@ -208,6 +210,22 @@ function parseAccessTime(token) {
   return safeIso(ms);
 }
 
+function parseApacheTime(m) {
+  const mon = MONTHS[m[1].toLowerCase()];
+  if (mon === undefined) return null;
+  const day = Number(m[2]);
+  const hh = Number(m[3]);
+  const mm = Number(m[4]);
+  const ss = Number(m[5]);
+  const ms = m[6] ? Number(m[6].padEnd(3, "0")) : 0;
+  const year = Number(m[7]);
+  if (day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60) return null;
+  const t = Date.UTC(year, mon, day, hh, mm, Math.min(ss, 59), ms);
+  const d = new Date(t);
+  if (d.getUTCMonth() !== mon || d.getUTCDate() !== day) return null;
+  return safeIso(t);
+}
+
 function bsdSyslogTime(monthName, dayStr, hhStr, mmStr, ssStr, nowMs) {
   const mon = MONTHS[monthName.toLowerCase()];
   if (mon === undefined) return null;
@@ -275,6 +293,20 @@ function isPlainObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
+/** A JSON object written by an app that was captured inside a docker json-file wrapper. */
+function parseInnerJson(text) {
+  const t = text.trim();
+  if (t.length < 2 || t.charCodeAt(0) !== 123 || t.charCodeAt(t.length - 1) !== 125) return null;
+  let obj;
+  try {
+    obj = JSON.parse(t);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(obj) || isDockerWrapper(obj)) return null;
+  return obj;
+}
+
 function parseJsonObject(raw, hint) {
   let at = null;
   let text = "";
@@ -286,7 +318,17 @@ function parseJsonObject(raw, hint) {
       : raw.timestamp !== undefined && raw.timestamp !== null ? raw.timestamp : raw.ts;
     at = toIso(timeVal);
     text = stripTrailingNewlines(stringifyValue(raw.log));
-    level = detectLevel(text, hint);
+    // Containers that log JSON to stdout arrive wrapped: flatten the inner app line too.
+    const inner = parseInnerJson(text);
+    if (inner) {
+      const parsed = parseJsonObject(inner, hint);
+      text = parsed.text;
+      level = parsed.level;
+      // The wrapper time is when docker read the line; keep it unless it is unusable.
+      if (!at && parsed.at) at = parsed.at;
+    } else {
+      level = detectLevel(text, hint);
+    }
     return { at, text, level };
   }
 
@@ -423,16 +465,25 @@ function parseLogLine(raw, options) {
       level = status >= 500 ? "error" : status >= 400 ? "warn" : "info";
       text = t;
     } else {
-      const syslog = parseSyslog(t, hint);
-      if (syslog) {
-        at = syslog.at;
-        level = syslog.level;
-        text = syslog.text;
-      } else {
-        const lead = LEADING_ISO_RE.exec(t);
-        if (lead) at = toIso(lead[1].replace(",", "."));
-        level = detectLevel(t, hint);
+      const apacheError = APACHE_ERROR_RE.exec(t);
+      if (apacheError) {
+        at = parseApacheTime(apacheError);
+        const rest = t.slice(apacheError[0].length);
+        const tag = /^\s+\[[^\]]*?:([A-Za-z]+)\]/.exec(rest) || /^\s+\[([A-Za-z]+)\]/.exec(rest);
+        level = (tag && mapLevelToken(tag[1])) || detectLevel(t, hint);
         text = t;
+      } else {
+        const syslog = parseSyslog(t, hint);
+        if (syslog) {
+          at = syslog.at;
+          level = syslog.level;
+          text = syslog.text;
+        } else {
+          const lead = LEADING_ISO_RE.exec(t);
+          if (lead) at = toIso(lead[1].replace(",", "."));
+          level = detectLevel(t, hint);
+          text = t;
+        }
       }
     }
   }
