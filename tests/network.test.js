@@ -8,6 +8,9 @@ const {
   parseSsConnections,
   parseNetstat,
   parseProcNetDev,
+  parseProcNetFile,
+  parseProcNetSockets,
+  decodeProcAddr,
   isPublicAddr,
   splitAddrPort,
   finalizePorts,
@@ -1208,4 +1211,222 @@ test('summarizeConnections: TIME_WAIT rows never inflate an established peer cou
     { remoteAddr: '203.0.113.5', remotePort: 53, state: null, count: 2 },
     { remoteAddr: '203.0.113.5', remotePort: 53, state: 'ESTABLISHED', count: 1 },
   ]);
+});
+
+// ---------------------------------------------------------------------------
+// /proc/net/{tcp,tcp6,udp,udp6} fallback (no ss / netstat on the host)
+// ---------------------------------------------------------------------------
+
+// 10.0.0.5 is 0500000A, 10.0.0.9 is 0900000A, 93.184.216.34 is 22D8B85D,
+// 5.3.0.11 is 0B000305, ports are big-endian hex (0016 = 22, C822 = 51234).
+const PROC_NET_TCP = [
+  '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
+  // 127.0.0.1:5432 LISTEN, 0.0.0.0:80 LISTEN, 0.0.0.0:22 LISTEN
+  '   0: 0100007F:1538 00000000:0000 0A 00000000:00000000 00:00000000 00000000   102        0 12345 1 0000000000000000 100 0 0 10 0',
+  '   1: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12346 1 0000000000000000 100 0 0 10 0',
+  '   2: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12347 1 0000000000000000 100 0 0 10 0',
+  // 10.0.0.5:22 -> 10.0.0.9:51234 and :51235 ESTABLISHED
+  '   3: 0500000A:0016 0900000A:C822 01 00000000:00000000 00:00000000 00000000     0        0 12348 1 0000000000000000 20 4 30 10 -1',
+  '   4: 0500000A:0016 0900000A:C823 01 00000000:00000000 00:00000000 00000000     0        0 12349 1 0000000000000000 20 4 30 10 -1',
+  // 10.0.0.5:443 -> 93.184.216.34:443 ESTABLISHED (x2) and one TIME_WAIT
+  '   5: 0500000A:01BB 22D8B85D:01BB 01 00000000:00000000 00:00000000 00000000     0        0 12350 1 0000000000000000 20 4 30 10 -1',
+  '   6: 0500000A:01BB 22D8B85D:01BB 01 00000000:00000000 00:00000000 00000000     0        0 12351 1 0000000000000000 20 4 30 10 -1',
+  '   7: 0500000A:01BB 22D8B85D:01BB 06 00000000:00000000 00:00000000 00000000     0        0 12352 1 0000000000000000 20 4 30 10 -1',
+  '',
+].join('\n');
+
+const PROC_NET_TCP6 = [
+  '  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
+  // [::]:443 LISTEN, [::1]:8080 LISTEN, [::ffff:10.0.0.5]:22 LISTEN
+  '   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 22345 1 0000000000000000 100 0 0 10 0',
+  '   1: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 22346 1 0000000000000000 100 0 0 10 0',
+  '   2: 0000000000000000FFFF00000500000A:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 22347 1 0000000000000000 100 0 0 10 0',
+  '',
+].join('\n');
+
+const PROC_NET_UDP = [
+  '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops',
+  // 0.0.0.0:68 UNCONN, 10.0.0.5:51820 -> 5.3.0.11:123 connected, 127.0.0.1:53 UNCONN
+  '   0: 00000000:0044 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 32345 2 0000000000000000 0',
+  '   1: 0500000A:CA6C 0B000305:007B 01 00000000:00000000 00:00000000 00000000     0        0 32346 2 0000000000000000 0',
+  '   2: 0100007F:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000   102        0 32347 2 0000000000000000 0',
+  '',
+].join('\n');
+
+const PROC_NET_UDP6 = [
+  '  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops',
+  // [::]:5353, [::1]:500, [::ffff:127.0.0.1]:5353 all UNCONN
+  '   0: 00000000000000000000000000000000:14E9 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 42345 2 0000000000000000 0',
+  '   1: 00000000000000000000000001000000:01F4 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 42346 2 0000000000000000 0',
+  '   2: 0000000000000000FFFF00000100007F:14E9 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 42347 2 0000000000000000 0',
+  '',
+].join('\n');
+
+test('decodeProcAddr + parseProcNetFile: kernel hex address decoding and row validation', () => {
+  assert.equal(decodeProcAddr('0100007F', 'ipv4'), '127.0.0.1');
+  assert.equal(decodeProcAddr('00000000', 'ipv4'), '0.0.0.0');
+  assert.equal(decodeProcAddr('0500000A', 'ipv4'), '10.0.0.5');
+  assert.equal(decodeProcAddr('00000000000000000000000000000000', 'ipv6'), '::');
+  assert.equal(decodeProcAddr('00000000000000000000000001000000', 'ipv6'), '::1');
+  assert.equal(decodeProcAddr('0000000000000000FFFF00000500000A', 'ipv6'), '::ffff:a00:5');
+  assert.equal(decodeProcAddr('0000000000000000FFFF00000100007F', 'ipv6'), '::ffff:7f00:1');
+  assert.equal(decodeProcAddr('B80D0120000000000000000001000000', 'ipv6'), '2001:db8::1');
+  assert.equal(decodeProcAddr('nothex', 'ipv4'), '');
+  assert.equal(decodeProcAddr('0100007F', 'ipv6'), '');
+
+  const tcp = parseProcNetFile(PROC_NET_TCP, { proto: 'tcp', family: 'ipv4' });
+  assert.equal(tcp.length, 8);
+  assert.deepEqual(tcp[0], {
+    proto: 'tcp', family: 'ipv4', state: 'LISTEN', localAddr: '127.0.0.1', localPort: 5432,
+    remoteAddr: '0.0.0.0', remotePort: 0, process: null, pid: null,
+  });
+  assert.equal(tcp[3].state, 'ESTABLISHED');
+  assert.equal(tcp[3].remoteAddr, '10.0.0.9');
+  assert.equal(tcp[3].remotePort, 51234);
+  assert.equal(tcp[7].state, 'TIME_WAIT');
+
+  const udp = parseProcNetFile(PROC_NET_UDP, { proto: 'udp', family: 'ipv4' });
+  assert.deepEqual(udp.map((r) => r.state), ['UNCONN', 'ESTABLISHED', 'UNCONN']);
+  assert.equal(udp[1].localPort, 51820);
+  assert.equal(udp[1].remoteAddr, '5.3.0.11');
+  assert.equal(udp[1].remotePort, 123);
+
+  // Garbage, headers, short rows, bad hex and bare IPv4 rows without a port are skipped.
+  assert.deepEqual(parseProcNetFile('', { proto: 'tcp', family: 'ipv4' }), []);
+  assert.deepEqual(parseProcNetFile(null, { proto: 'tcp', family: 'ipv4' }), []);
+  const junk = [
+    '  sl  local_address rem_address   st',
+    '   0: 0100007F 00000000:0000 0A 00000000:00000000',
+    '   1: ZZZZZZZZ:0050 00000000:0000 0A 00000000:00000000',
+    '   2: 0100007F:0050 00000000',
+    '   x: 0100007F:0050 00000000:0000 0A',
+    '   3: 0100007F:0050 00000000:0000 0A 00000000:00000000',
+  ].join('\n');
+  const rows = parseProcNetFile(junk, { proto: 'tcp', family: 'ipv4' });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].localAddr, '127.0.0.1');
+  assert.equal(rows[0].localPort, 80);
+});
+
+test('parseProcNetSockets: listeners, connected UDP and TCP connection summary', () => {
+  const { ports, connections } = parseProcNetSockets({
+    tcp: PROC_NET_TCP, tcp6: PROC_NET_TCP6, udp: PROC_NET_UDP, udp6: PROC_NET_UDP6,
+  });
+  assert.deepEqual(
+    ports.map((p) => `${p.proto}/${p.addr}:${p.port}/${p.family}/${p.public}/${p.process}/${p.pid}`),
+    [
+      'tcp/0.0.0.0:22/ipv4/true/null/null',
+      'tcp/[::ffff:a00:5]:22/ipv6/true/null/null',
+      'udp/127.0.0.1:53/ipv4/false/null/null',
+      'udp/0.0.0.0:68/ipv4/true/null/null',
+      'tcp/0.0.0.0:80/ipv4/true/null/null',
+      'tcp/[::]:443/ipv6/true/null/null',
+      'udp/[::1]:500/ipv6/false/null/null',
+      'udp/[::]:5353/ipv6/true/null/null',
+      'udp/[::ffff:7f00:1]:5353/ipv6/false/null/null',
+      'tcp/127.0.0.1:5432/ipv4/false/null/null',
+      'tcp/[::1]:8080/ipv6/false/null/null',
+    ]
+  );
+  // tcp = 8 (tcp) + 3 (tcp6) rows, udp = 6 rows; total = tcp + udp.
+  assert.equal(connections.tcp, 11);
+  assert.equal(connections.udp, 6);
+  assert.equal(connections.established, 5); // 4 TCP + 1 connected UDP
+  assert.equal(connections.total, 17);
+  assert.deepEqual(connections.top, [
+    { remoteAddr: '93.184.216.34', remotePort: 443, state: 'ESTABLISHED', count: 2 },
+    { remoteAddr: '10.0.0.9', remotePort: 51234, state: 'ESTABLISHED', count: 1 },
+    { remoteAddr: '10.0.0.9', remotePort: 51235, state: 'ESTABLISHED', count: 1 },
+    { remoteAddr: '5.3.0.11', remotePort: 123, state: 'ESTABLISHED', count: 1 },
+    { remoteAddr: '93.184.216.34', remotePort: 443, state: 'TIME_WAIT', count: 1 },
+  ]);
+
+  // Missing tables are simply skipped; no tables at all is all zeroes, not null.
+  const partial = parseProcNetSockets({ tcp: PROC_NET_TCP });
+  assert.equal(partial.ports.length, 3);
+  assert.equal(partial.connections.tcp, 8);
+  assert.equal(partial.connections.udp, 0);
+  assert.equal(partial.connections.total, 8);
+  const none = parseProcNetSockets({});
+  assert.deepEqual(none.ports, []);
+  assert.deepEqual(none.connections, { tcp: 0, udp: 0, established: 0, total: 0, top: [] });
+  assert.deepEqual(parseProcNetSockets(null).ports, []);
+});
+
+test('collector (linux): ss and netstat both missing falls back to /proc/net socket tables', () => {
+  const calls = [];
+  const reads = [];
+  const tables = {
+    '/proc/net/tcp': PROC_NET_TCP,
+    '/proc/net/tcp6': PROC_NET_TCP6,
+    '/proc/net/udp': PROC_NET_UDP,
+    '/proc/net/udp6': PROC_NET_UDP6,
+  };
+  const readFile = (file) => {
+    reads.push(file);
+    if (file === '/proc/net/dev') return PROC_NET_DEV_T0;
+    if (Object.prototype.hasOwnProperty.call(tables, file)) return tables[file];
+    throw new Error(`unexpected read ${file}`);
+  };
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile,
+    exec: fakeLinuxExec(calls, { ssThrows: true, netstatThrows: true }),
+    now: () => 5000,
+  });
+  const res = collector.collect();
+  assert.deepEqual(calls.map((c) => `${c.file} ${c.args.join(' ')}`), ['ss -H -tulpn', 'netstat -an']);
+  assert.deepEqual(reads, ['/proc/net/dev', '/proc/net/tcp', '/proc/net/tcp6', '/proc/net/udp', '/proc/net/udp6']);
+  assert.equal(res.ports.length, 11);
+  assert.equal(res.ports.find((p) => p.port === 443).addr, '[::]');
+  assert.equal(res.ports.find((p) => p.port === 443).public, true);
+  assert.equal(res.connections.tcp, 11);
+  assert.equal(res.connections.udp, 6);
+  assert.equal(res.connections.established, 5);
+  assert.equal(res.connections.total, 17);
+  assert.equal(res.connections.top[0].remoteAddr, '93.184.216.34');
+  assert.equal(res.connections.top[0].count, 2);
+  // Interface accounting is unaffected by the socket fallback.
+  assert.equal(res.interfaces[1].rxBytes, 1000000);
+});
+
+test('collector (linux): /proc/net fallback tolerates partially readable tables and total failure', () => {
+  const readFile = (file) => {
+    if (file === '/proc/net/tcp') return PROC_NET_TCP;
+    throw new Error(`unreadable ${file}`);
+  };
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile,
+    exec: () => {
+      throw new Error('command not found');
+    },
+    now: () => 5000,
+  });
+  const res = collector.collect();
+  assert.deepEqual(res.ports.map((p) => p.port), [22, 80, 5432]);
+  assert.equal(res.connections.tcp, 8);
+  assert.equal(res.connections.udp, 0);
+  assert.equal(res.connections.established, 4);
+  for (const iface of res.interfaces) {
+    assert.equal(iface.rxBytes, null);
+    assert.equal(iface.rxBps, null);
+  }
+
+  // Nothing readable and no tools: safe empty result.
+  const none = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile: () => {
+      throw new Error('no procfs');
+    },
+    exec: () => {
+      throw new Error('no tools');
+    },
+    now: () => 5000,
+  }).collect();
+  assert.deepEqual(none.ports, []);
+  assert.deepEqual(none.connections, emptyConnections());
 });

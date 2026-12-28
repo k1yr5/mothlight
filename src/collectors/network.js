@@ -24,9 +24,10 @@
  * caller supplies them, otherwise from the collector's own last sample); the
  * first sample reports null rates.
  *
- * Sockets: Linux runs `ss -H -tulpn` (falling back to `netstat -an` when ss is
- * unavailable) plus `ss -H -tn state established` for connections; other unix
- * platforms use `netstat -an`; Windows uses `netstat -ano`.
+ * Sockets: Linux runs `ss -H -tulpn` (falling back to `netstat -an` and then
+ * to the /proc/net/{tcp,tcp6,udp,udp6} tables when neither tool exists) plus
+ * `ss -H -tn state established` for connections; other unix platforms use
+ * `netstat -an`; Windows uses `netstat -ano`.
  *
  * Nothing here throws: a failing command or unreadable file yields empty
  * arrays, null byte counts and null connection counts.
@@ -40,6 +41,7 @@ const {
   parseSsConnections,
   parseNetstat,
   parseProcNetDev,
+  parseProcNetSockets,
   finalizePorts,
   summarizeConnections,
   emptyConnections,
@@ -53,6 +55,8 @@ const SS_TIMEOUT_MS = 1500;
 const NETSTAT_TIMEOUT_MS = 2000;
 const MAX_BUFFER = 4 * 1024 * 1024;
 const PROC_NET_DEV = '/proc/net/dev';
+const PROC_NET_DIR = '/proc/net/';
+const PROC_NET_FILES = ['tcp', 'tcp6', 'udp', 'udp6'];
 
 function defaultExec(file, args, options) {
   return execFileSync(file, args, options);
@@ -260,6 +264,28 @@ function createNetworkCollector(opts = {}) {
       const parsed = parseNetstat(execText('netstat', NETSTAT_UNIX_ARGS.slice(), NETSTAT_TIMEOUT_MS), {
         platform: 'linux',
       });
+      return { ports: parsed.ports, connections: sanitizeConnections(parsed.connections) };
+    } catch {
+      // Last resort on minimal hosts where neither ss nor netstat is
+      // installed: read the kernel socket tables in /proc/net directly.
+      return collectProcNetSockets();
+    }
+  }
+
+  function collectProcNetSockets() {
+    try {
+      const files = {};
+      let any = false;
+      for (const key of PROC_NET_FILES) {
+        try {
+          files[key] = toText(readFile(`${PROC_NET_DIR}${key}`, 'utf8'));
+          any = true;
+        } catch {
+          files[key] = '';
+        }
+      }
+      if (!any) return { ports: [], connections: emptyConnections() };
+      const parsed = parseProcNetSockets(files);
       return { ports: parsed.ports, connections: sanitizeConnections(parsed.connections) };
     } catch {
       return { ports: [], connections: emptyConnections() };

@@ -10,6 +10,11 @@
  *   parseNetstat(text, { platform }) -> { ports, connections } from
  *                                       `netstat -ano` (win32) or unix `netstat -an`
  *   parseProcNetDev(text)            -> { [iface]: { rxBytes, txBytes } }
+ *   parseProcNetFile(text, { proto, family })
+ *                                    -> rows from /proc/net/{tcp,tcp6,udp,udp6}
+ *   parseProcNetSockets({ tcp, tcp6, udp, udp6 })
+ *                                    -> { ports, connections } when ss/netstat
+ *                                       are unavailable on Linux
  *   isPublicAddr(addr)               -> boolean
  *   splitAddrPort(str)               -> { addr, port }
  *   finalizePorts(ports)             -> deduped, sorted copy (port asc, addr asc)
@@ -626,6 +631,164 @@ function parseNetstat(text, opts = {}) {
   return { ports, connections: summary };
 }
 
+// TCP states as the kernel stores them in /proc/net/tcp (`st` column).
+const PROC_TCP_STATES = {
+  '01': 'ESTABLISHED', '02': 'SYN_SENT', '03': 'SYN_RECV', '04': 'FIN_WAIT1',
+  '05': 'FIN_WAIT2', '06': 'TIME_WAIT', '07': 'CLOSE', '08': 'CLOSE_WAIT',
+  '09': 'LAST_ACK', '0A': 'LISTEN', '0B': 'CLOSING', '0C': 'NEW_SYN_RECV',
+};
+
+function hexToIpv4(h) {
+  // /proc prints the address as a host-order 32-bit word, so the four bytes
+  // appear reversed: "0100007F" is 127.0.0.1.
+  const b = [];
+  for (let i = 6; i >= 0; i -= 2) b.push(parseInt(h.slice(i, i + 2), 16));
+  return b.join('.');
+}
+
+function hexToIpv6(h) {
+  // Four host-order 32-bit words: reverse the bytes inside each word, then
+  // compress the longest zero run per RFC 5952 (no dotted-quad tail).
+  const groups = [];
+  for (let w = 0; w < 4; w += 1) {
+    const word = h.slice(w * 8, w * 8 + 8);
+    const b = [];
+    for (let i = 6; i >= 0; i -= 2) b.push(parseInt(word.slice(i, i + 2), 16));
+    groups.push(((b[0] << 8) | b[1]).toString(16), ((b[2] << 8) | b[3]).toString(16));
+  }
+  let bestStart = -1;
+  let bestLen = 0;
+  for (let i = 0; i < 8; ) {
+    if (groups[i] !== '0') {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < 8 && groups[j] === '0') j += 1;
+    if (j - i > bestLen) {
+      bestLen = j - i;
+      bestStart = i;
+    }
+    i = j;
+  }
+  if (bestLen < 2) return groups.join(':');
+  const head = groups.slice(0, bestStart).join(':');
+  const tail = groups.slice(bestStart + bestLen).join(':');
+  return `${head}::${tail}`;
+}
+
+function decodeProcAddr(hex, family) {
+  const s = String(hex == null ? '' : hex).toUpperCase();
+  if (family === 'ipv6') return /^[0-9A-F]{32}$/.test(s) ? hexToIpv6(s) : '';
+  return /^[0-9A-F]{8}$/.test(s) ? hexToIpv4(s) : '';
+}
+
+/**
+ * Parse one kernel socket table (/proc/net/tcp, tcp6, udp, udp6).
+ *   sl  local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ...
+ * Returns rows shaped like parseSsRows: { proto, family, state, localAddr,
+ * localPort, remoteAddr, remotePort, process: null, pid: null }. The tables
+ * carry no process information, so process/pid stay null.
+ */
+function parseProcNetFile(text, opts = {}) {
+  const proto = opts && opts.proto === 'udp' ? 'udp' : 'tcp';
+  const family = opts && opts.family === 'ipv6' ? 'ipv6' : 'ipv4';
+  const rows = [];
+  if (typeof text !== 'string' || text === '') return rows;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tok = line.split(/\s+/);
+    // Data rows start with "0:", "1:", ...; the header starts with "sl".
+    if (tok.length < 4 || !/^\d+:$/.test(tok[0])) continue;
+    const lm = /^([0-9A-Fa-f]+):([0-9A-Fa-f]{1,4})$/.exec(tok[1]);
+    const rm = /^([0-9A-Fa-f]+):([0-9A-Fa-f]{1,4})$/.exec(tok[2]);
+    if (!lm || !rm) continue;
+    const localAddr = decodeProcAddr(lm[1], family);
+    const remoteAddr = decodeProcAddr(rm[1], family);
+    if (localAddr === '' || remoteAddr === '') continue;
+    const localPort = parseInt(lm[2], 16);
+    const remotePort = parseInt(rm[2], 16);
+    if (!Number.isInteger(localPort) || !Number.isInteger(remotePort)) continue;
+    const code = tok[3].toUpperCase();
+    let state;
+    if (proto === 'udp') {
+      if (code === '01') state = 'ESTABLISHED';
+      else if (code === '07') state = 'UNCONN';
+      else state = PROC_TCP_STATES[code] || null;
+    } else {
+      state = PROC_TCP_STATES[code] || null;
+    }
+    rows.push({
+      proto,
+      family,
+      state,
+      localAddr,
+      localPort,
+      remoteAddr,
+      remotePort,
+      process: null,
+      pid: null,
+    });
+  }
+  return rows;
+}
+
+const PROC_NET_TABLES = [
+  ['tcp', 'tcp', 'ipv4'],
+  ['tcp6', 'tcp', 'ipv6'],
+  ['udp', 'udp', 'ipv4'],
+  ['udp6', 'udp', 'ipv6'],
+];
+
+/**
+ * Listening ports and connection counts from the four kernel socket tables.
+ * `files` = { tcp, tcp6, udp, udp6 } (missing tables may be undefined or '').
+ * Same shape as parseNetstat: { ports, connections }. TCP LISTEN rows are
+ * listeners, every other TCP row is a connection; a UDP row with a wildcard
+ * peer is a bound listener and a connected UDP socket counts as a connection.
+ * Counts mirror the netstat path: tcp/udp/total count every socket row.
+ */
+function parseProcNetSockets(files = {}) {
+  const src = files && typeof files === 'object' ? files : {};
+  const ports = [];
+  const connRows = [];
+  let tcpAll = 0;
+  let udpAll = 0;
+  for (const [key, proto, family] of PROC_NET_TABLES) {
+    const rows = parseProcNetFile(src[key], { proto, family });
+    for (const r of rows) {
+      if (r.proto === 'tcp') tcpAll += 1;
+      else udpAll += 1;
+      const remoteIsWild = isWildcardEndpoint(r.remoteAddr, r.remotePort);
+      const localPortOk = r.localPort > 0;
+      let listening = false;
+      if (r.proto === 'tcp') listening = r.state === 'LISTEN';
+      else listening = remoteIsWild && r.state !== 'ESTABLISHED' && r.state !== 'ESTAB';
+      if (listening) {
+        if (localPortOk) {
+          ports.push({
+            proto: r.proto,
+            family: r.family,
+            addr: r.localAddr,
+            port: r.localPort,
+            public: isPublicAddr(r.localAddr),
+            process: null,
+            pid: null,
+          });
+        }
+      } else if (r.remoteAddr !== '' || r.remotePort !== null) {
+        connRows.push(r);
+      }
+    }
+  }
+  const summary = summarizeConnections(connRows);
+  summary.tcp = tcpAll;
+  summary.udp = udpAll;
+  summary.total = tcpAll + udpAll;
+  return { ports: finalizePorts(ports), connections: summary };
+}
+
 /**
  * Parse /proc/net/dev. Returns { [iface]: { rxBytes, txBytes } }.
  */
@@ -652,6 +815,9 @@ module.exports = {
   parseSsConnections,
   parseNetstat,
   parseProcNetDev,
+  parseProcNetFile,
+  parseProcNetSockets,
+  decodeProcAddr,
   isPublicAddr,
   isWildcardAddr,
   splitAddrPort,
