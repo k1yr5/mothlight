@@ -3315,13 +3315,16 @@ function evaluate(input) {
   const load = Array.isArray(system.load) ? system.load : null;
   if (load && cores > 0 && num(load[0]) > cores) {
     const l1 = num(load[0]);
+    const l5 = finiteNum(load[1]);
+    const l15 = finiteNum(load[2]);
+    const avg = (v) => (v === null ? "not reported" : v.toFixed(2));
     const severity = l1 > cores * T.loadWarnFactor ? "warn" : "notice";
     out.push({
       id: "load-high",
       severity,
       title: `Load average is high for ${cores} core${cores === 1 ? "" : "s"}`,
       detail: `The 1-minute load average is ${l1.toFixed(2)} with ${cores} core${cores === 1 ? "" : "s"} available. More work is waiting to run than the CPU can finish at once.`,
-      evidence: [`load 1m ${num(load[0]).toFixed(2)} · 5m ${num(load[1]).toFixed(2)} · 15m ${num(load[2]).toFixed(2)} · cores ${cores}`],
+      evidence: [`load 1m ${l1.toFixed(2)} · 5m ${avg(l5)} · 15m ${avg(l15)} · cores ${cores}`],
     });
   }
 
@@ -3350,7 +3353,8 @@ function evaluate(input) {
     const groups = new Map();
     for (const p of publicPorts) {
       const port = num(p.port);
-      if (port <= 0) continue;
+      // Real listeners only: whole port numbers in the TCP/UDP range.
+      if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
       if (!groups.has(port)) groups.set(port, []);
       groups.get(port).push(p);
     }
@@ -3373,11 +3377,16 @@ function evaluate(input) {
           ? `an unknown process (pid ${pid})`
           : "an unknown process";
       const web = isWeb(port);
-      const evidence = listeners.map((l) => {
+      const seen = new Set();
+      const evidence = [];
+      for (const l of listeners) {
         const pname = cleanText(l.process) || "an unknown process";
         const lpid = pidOf(l);
-        return `${addrPort(l, port)} — ${pname}${lpid !== null ? ` (pid ${lpid})` : ""}`;
-      });
+        const line = `${addrPort(l, port)} — ${pname}${lpid !== null ? ` (pid ${lpid})` : ""}`;
+        if (seen.has(line)) continue;
+        seen.add(line);
+        evidence.push(line);
+      }
       out.push({
         id: `port-open-${port}`,
         severity: web ? "note" : "notice",

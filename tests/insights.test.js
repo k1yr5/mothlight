@@ -346,6 +346,25 @@ test('load-high: null load, missing load, and zero or missing cores are ignored'
   assert.equal(find(evaluateChecked(noLoad), 'load-high'), undefined);
 });
 
+test('load-high: missing or non-numeric 5m and 15m averages read "not reported" instead of 0.00', () => {
+  const one = find(evaluateChecked(makeInput({ system: { load: [9] } })), 'load-high');
+  assert.ok(one);
+  assert.equal(one.severity, 'warn');
+  assert.deepEqual(one.evidence, ['load 1m 9.00 \u00b7 5m not reported \u00b7 15m not reported \u00b7 cores 4']);
+
+  const partial = find(evaluateChecked(makeInput({ system: { load: [9, 6, null] } })), 'load-high');
+  assert.ok(partial);
+  assert.deepEqual(partial.evidence, ['load 1m 9.00 \u00b7 5m 6.00 \u00b7 15m not reported \u00b7 cores 4']);
+
+  const bad = find(evaluateChecked(makeInput({ system: { load: [9, 'soon', {}] } })), 'load-high');
+  assert.ok(bad);
+  assert.deepEqual(bad.evidence, ['load 1m 9.00 \u00b7 5m not reported \u00b7 15m not reported \u00b7 cores 4']);
+  assert.ok(!bad.evidence[0].includes('NaN'));
+  for (const ins of [one, partial, bad]) {
+    assert.ok(ins.detail.startsWith('The 1-minute load average is 9.00 with 4 cores available.'));
+  }
+});
+
 // ------------------------------------------------------------------ cpu-high
 
 test('cpu-high: overall usage at 90% is a notice, below stays quiet', () => {
@@ -567,6 +586,57 @@ test('port-open: a later listener with an owner still names the process in the d
   assert.equal(ins.evidence[0], '0.0.0.0:5432 \u2014 an unknown process');
   assert.equal(ins.evidence[1], '[::]:5432 \u2014 postgres (pid 1533)');
   assert.ok(ins.detail.startsWith('postgres (pid 1533) is listening on 0.0.0.0:5432, [::]:5432'));
+});
+
+test('port-open: repeated identical listeners are listed once in evidence', () => {
+  const ports = [
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 53, public: true, process: 'dnsmasq', pid: 300 },
+    { proto: 'udp', family: 'ipv4', addr: '0.0.0.0', port: 53, public: true, process: 'dnsmasq', pid: 300 },
+    { proto: 'tcp', family: 'ipv6', addr: '[::]', port: 53, public: true, process: 'dnsmasq', pid: 300 },
+    { proto: 'udp', family: 'ipv6', addr: '[::]', port: 53, public: true, process: 'dnsmasq', pid: 300 },
+  ];
+  const out = evaluateChecked(makeInput({ network: { ports } }));
+  assert.deepEqual(out.map((i) => i.id), ['port-open-53']);
+  const ins = find(out, 'port-open-53');
+  assert.deepEqual(ins.evidence, [
+    '0.0.0.0:53 \u2014 dnsmasq (pid 300)',
+    '[::]:53 \u2014 dnsmasq (pid 300)',
+  ]);
+  assert.ok(ins.detail.startsWith('dnsmasq (pid 300) is listening on 0.0.0.0:53, [::]:53 and accepts connections from other machines.'));
+
+  const sameProto = evaluateChecked(makeInput({
+    network: {
+      ports: [
+        { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 5432, public: true, process: 'postgres', pid: 1533 },
+        { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 5432, public: true, process: 'postgres', pid: 1533 },
+      ],
+    },
+  }));
+  assert.deepEqual(find(sameProto, 'port-open-5432').evidence, ['0.0.0.0:5432 \u2014 postgres (pid 1533)']);
+});
+
+test('port-open: non-integer and out-of-range port numbers are ignored; 1 and 65535 are kept', () => {
+  const ports = [
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 80.5, public: true, process: 'odd', pid: 1 },
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 65536, public: true, process: 'high', pid: 2 },
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 70000, public: true, process: 'higher', pid: 3 },
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 1e21, public: true, process: 'huge', pid: 4 },
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: -1, public: true, process: 'neg', pid: 5 },
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 0, public: true, process: 'zero', pid: 6 },
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 'NaN', public: true, process: 'nan', pid: 7 },
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 65535, public: true, process: 'top', pid: 8 },
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 1, public: true, process: 'low', pid: 9 },
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: '80', public: true, process: 'nginx', pid: 10 },
+  ];
+  const out = evaluateChecked(makeInput({ network: { ports } }));
+  assert.deepEqual(out.map((i) => `${i.id}:${i.severity}`), [
+    'port-open-1:notice',
+    'port-open-65535:notice',
+    'port-open-80:note',
+  ]);
+  assert.deepEqual(find(out, 'port-open-1').evidence, ['0.0.0.0:1 \u2014 low (pid 9)']);
+  assert.deepEqual(find(out, 'port-open-65535').evidence, ['0.0.0.0:65535 \u2014 top (pid 8)']);
+  assert.deepEqual(find(out, 'port-open-80').evidence, ['0.0.0.0:80 \u2014 nginx (pid 10)']);
 });
 
 test('port-open: at most 8 ports per tick, non-web ports first in port order', () => {
