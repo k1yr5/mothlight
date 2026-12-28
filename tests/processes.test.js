@@ -790,3 +790,92 @@ test('collector (linux): exec options pin utf8 output, no stdin and hidden windo
   assert.deepEqual(call.options.stdio, ['ignore', 'pipe', 'ignore']);
   assert.ok(call.options.maxBuffer >= 1024 * 1024);
 });
+
+test('parsePs: wrapped continuation lines that begin with numbers are not misread as rows', () => {
+  const text = [
+    PS_HEADER,
+    '  500     1 app       1.5  0.5  10240       00:42 /usr/bin/node /srv/app/server.js --endpoint',
+    ' 8080 2 4 1 0.5 2048 00:10 --retry 3',
+    '  501     1 app       0.1  0.2   4096       00:01 /bin/sh -c sleep 10',
+    ' 7000 9 2 3 1 1 1',
+  ].join('\n');
+  const list = parsePs(text);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].pid, 500);
+  assert.equal(
+    list[0].command,
+    '/usr/bin/node /srv/app/server.js --endpoint 8080 2 4 1 0.5 2048 00:10 --retry 3'
+  );
+  assert.equal(list[0].name, 'node');
+  assert.equal(list[1].pid, 501);
+  assert.equal(list[1].command, '/bin/sh -c sleep 10 7000 9 2 3 1 1 1');
+  assert.equal(list[1].name, 'sh');
+});
+
+test('parsePs: ps table with a widened PID column keeps every aligned row', () => {
+  const text = [
+    '  PID  PPID USER     %CPU %MEM    RSS     ELAPSED COMMAND',
+    '     1     0 root      0.0  0.1  16804       12-03:44:10 /sbin/init',
+    '123456  2201 k1yr5    99.5  3.3 135168          10:07 node /srv/app/server.js',
+    ' 3000 2 4 1 0.5 2048 00:10 --retry 3',
+    '  2201  1900 k1yr5    42.7  3.3 135168          10:07 node /srv/app/server.js --flag',
+    '    99  2201 k1yr5     1.0  0.1   1024          00:05 sleep 1',
+  ].join('\n');
+  const list = parsePs(text);
+  assert.deepEqual(list.map((p) => p.pid), [1, 123456, 2201, 99]);
+  assert.equal(
+    list[1].command,
+    'node /srv/app/server.js 3000 2 4 1 0.5 2048 00:10 --retry 3'
+  );
+  assert.equal(list[1].name, 'node');
+  assert.equal(list[2].command, 'node /srv/app/server.js --flag');
+  assert.equal(list[3].command, 'sleep 1');
+  assert.equal(list[3].name, 'sleep');
+});
+
+test('parsePs: rows with equal PID/PPID column edges are all kept regardless of value widths', () => {
+  const rows = [
+    psRow({ pid: 7, ppid: 1, user: 'root', cpu: 0, mem: 0.1, rss: 1024, etime: '00:01', command: '/sbin/init' }),
+    psRow({ pid: 123456, ppid: 999, user: 'systemd-network', cpu: 12.5, mem: 1.5, rss: 2048, etime: '12-03:44:10', command: '/usr/lib/systemd/systemd-networkd' }),
+    psRow({ pid: 65535, ppid: 0, user: 'a', cpu: 3, mem: 0, rss: 0, etime: '00:00', command: '[ksoftirqd/0]' }),
+  ];
+  const list = parsePs([PS_HEADER, ...rows].join('\n'));
+  assert.deepEqual(list.map((p) => p.pid), [7, 123456, 65535]);
+  assert.equal(list[1].name, 'systemd-networkd');
+  assert.equal(list[2].name, 'ksoftirqd/0');
+});
+
+test('parseWindowsProcesses: stray text around a JSON document is tolerated', () => {
+  const rows = [
+    { Id: 2201, ProcessName: 'node', CPU: 412.53, WorkingSet64: 268435456 },
+    { Id: 4, ProcessName: 'System', CPU: null, WorkingSet64: 123456 },
+  ];
+  const noisy = `WARNING: something harmless\r\n${JSON.stringify(rows)}\r\n#< CLIXML trailer`;
+  const list = parseWindowsProcesses(noisy);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].pid, 2201);
+  assert.equal(list[0].name, 'node');
+  assert.equal(list[0].cpuPct, null);
+  assert.equal(list[0].rssBytes, 268435456);
+  assert.equal(list[1].pid, 4);
+
+  const single = parseWindowsProcesses(`banner text\n${JSON.stringify(rows[0])}\n`);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].pid, 2201);
+
+  // Truncated or structurally broken documents still yield [].
+  assert.deepEqual(parseWindowsProcesses(`noise ${JSON.stringify(rows).slice(0, -3)}`), []);
+  assert.deepEqual(parseWindowsProcesses('noise [{bad json}] tail'), []);
+  assert.deepEqual(parseWindowsProcesses('noise ] } [ {'), []);
+});
+
+test('collector (win32): noisy PowerShell output still yields rows without tasklist', () => {
+  const payload = `\uFEFFWARNING: harmless\r\n${JSON.stringify([{ Id: 77, ProcessName: 'app', CPU: 3, WorkingSet64: 2048 }])}\r\n`;
+  const exec = makeExec(payload);
+  const list = createProcessCollector({ platform: 'win32', exec, totalmem: () => 0 }).collect();
+  assert.equal(exec.calls.length, 1);
+  assert.equal(exec.calls[0].file, 'powershell');
+  assert.equal(list.length, 1);
+  assert.equal(list[0].pid, 77);
+  assert.equal(list[0].name, 'app');
+});

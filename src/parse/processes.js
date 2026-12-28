@@ -49,11 +49,22 @@ function processNameFromCommand(command) {
 // pid, ppid, user, pcpu, pmem, rss, etime, args (args may be empty; pid/ppid/user/... are numeric)
 const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+([+-]?[\d.,]+)\s+([+-]?[\d.,]+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/;
 
+// Width signature of the first two numeric columns. `ps` right-aligns PID and
+// PPID to a fixed column across every row of one listing, so the column edges
+// are identical for real rows even when values differ in length.
+function columnEdges(line) {
+  const m = /^(\s*\d+)(\s+)(\d+)(?=\s)/.exec(line);
+  if (!m) return null;
+  return `${m[1].length}:${m[1].length + m[2].length + m[3].length}`;
+}
+
 /**
  * Parse output of `ps -eo pid,ppid,user,pcpu,pmem,rss,etime,args` (with or
  * without `-r`). The header row and any separator lines are skipped. Lines
- * that do not start a new row are treated as wrapped continuations of the
- * previous command when a process has already been seen.
+ * that do not start a new row — or that look like a row but do not line up
+ * with the PID/PPID columns of the rows around them (a wrapped command whose
+ * continuation happens to begin with numbers) — are treated as wrapped
+ * continuations of the previous command.
  *
  * @param {string|Buffer} text
  * @returns {Array<object>}
@@ -63,11 +74,14 @@ function parsePs(text) {
   if (!raw.trim()) return [];
 
   const out = [];
+  let edges = null;
   const lines = raw.split(/\r?\n/);
   for (const line of lines) {
     if (!line.trim()) continue;
     const m = PS_ROW.exec(line);
-    if (m) {
+    const candEdges = m ? columnEdges(line) : null;
+    if (m && (edges === null || candEdges === edges)) {
+      edges = candEdges;
       const pid = Number(m[1]);
       const ppid = Number(m[2]);
       const command = (m[8] || '').trim();
@@ -142,13 +156,29 @@ function mapWindowsProcess(obj) {
   };
 }
 
+// Recover the JSON document from output that carries stray text around it
+// (banner lines, warnings, CLIXML notices). Only tried after a strict parse
+// of the whole payload has failed.
+function extractEmbeddedJson(text) {
+  const start = text.search(/[[{]/);
+  if (start < 0) return undefined;
+  const close = text[start] === '[' ? ']' : '}';
+  const end = text.lastIndexOf(close);
+  if (end <= start) return undefined;
+  try {
+    return JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Parse PowerShell output from
  * `Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 Id,ProcessName,CPU,WorkingSet64 | ConvertTo-Json -Compress`.
  *
  * Tolerates a leading BOM, a JSON array or a single object, an empty string
- * (no processes), an already-parsed value, and null CPU values. Unparseable
- * input yields [].
+ * (no processes), an already-parsed value, null CPU values, and stray text
+ * surrounding an otherwise valid JSON document. Unparseable input yields [].
  *
  * @param {string|Buffer|object|Array} textOrJson
  * @returns {Array<object>}
@@ -163,7 +193,9 @@ function parseWindowsProcesses(textOrJson) {
     try {
       data = JSON.parse(text);
     } catch {
-      return [];
+      const recovered = extractEmbeddedJson(text);
+      if (recovered === undefined) return [];
+      data = recovered;
     }
   }
   if (data == null) return [];
