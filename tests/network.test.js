@@ -390,7 +390,7 @@ test('parseSsConnections: State column without Netid (`ss -H -tn`) is accepted',
   assert.equal(summary.top[0].state, 'ESTABLISHED');
 });
 
-test('summarizeConnections: groups by remote endpoint and keeps the top 6', () => {
+test('summarizeConnections: groups by remote endpoint + state and keeps the top 6', () => {
   const grouped = summarizeConnections(parseSsConnections(SS_ESTABLISHED_GROUPED));
   assert.equal(grouped.total, 4);
   assert.equal(grouped.established, 4);
@@ -464,8 +464,9 @@ test('parseNetstat: Windows netstat -ano listeners, UDP rows, established counts
   assert.equal(connections.established, 3);
   assert.equal(connections.total, 12);
   assert.deepEqual(connections.top, [
-    { remoteAddr: '93.184.216.34', remotePort: 443, state: 'ESTABLISHED', count: 3 },
+    { remoteAddr: '93.184.216.34', remotePort: 443, state: 'ESTABLISHED', count: 2 },
     { remoteAddr: '198.51.100.9', remotePort: 80, state: 'ESTABLISHED', count: 1 },
+    { remoteAddr: '93.184.216.34', remotePort: 443, state: 'TIME_WAIT', count: 1 },
   ]);
 });
 
@@ -529,8 +530,8 @@ test('parseNetstat: Linux unix netstat -an listeners, pid/process, connections',
   assert.deepEqual(connections.top, [
     { remoteAddr: '10.0.0.8', remotePort: 40000, state: 'ESTABLISHED', count: 1 },
     { remoteAddr: '10.0.0.9', remotePort: 51234, state: 'ESTABLISHED', count: 1 },
-    { remoteAddr: '198.51.100.4', remotePort: 5555, state: 'TIME_WAIT', count: 1 },
     { remoteAddr: '203.0.113.5', remotePort: 123, state: 'ESTABLISHED', count: 1 },
+    { remoteAddr: '198.51.100.4', remotePort: 5555, state: 'TIME_WAIT', count: 1 },
   ]);
 });
 
@@ -1011,7 +1012,7 @@ test('parseNetstat: Windows IPv6 zone ids, port 0 rows and UDP-only listeners', 
   assert.equal(connections.established, 1);
   assert.equal(connections.total, 5);
   assert.deepEqual(connections.top.map((t) => `${t.remoteAddr}:${t.remotePort}/${t.state}`), [
-    '10.0.0.9:53/null', '10.0.0.9:443/ESTABLISHED',
+    '10.0.0.9:443/ESTABLISHED', '10.0.0.9:53/null',
   ]);
 });
 
@@ -1162,4 +1163,49 @@ test('isPublicAddr: expanded IPv4-mapped IPv6 spellings of loopback', () => {
   for (const a of ['0:0:0:0:0:ffff:10.0.0.5', '0:0:0:0:0:ffff:808:808']) {
     assert.equal(isPublicAddr(a), true, a);
   }
+});
+
+test('summarizeConnections: TIME_WAIT rows never inflate an established peer count', () => {
+  const row = (remoteAddr, remotePort, state) => ({
+    proto: 'tcp', family: 'ipv4', state, localAddr: '10.0.0.5', localPort: 50000,
+    remoteAddr, remotePort,
+  });
+  const rows = [
+    row('93.184.216.34', 443, 'ESTABLISHED'),
+    row('93.184.216.34', 443, 'ESTABLISHED'),
+    row('93.184.216.34', 443, 'TIME_WAIT'),
+    row('93.184.216.34', 443, 'TIME_WAIT'),
+    row('93.184.216.34', 443, 'TIME_WAIT'),
+    row('198.51.100.7', 80, 'TIME_WAIT'),
+    row('198.51.100.8', 80, 'ESTAB'),
+    row('203.0.113.9', 8443, 'CLOSE_WAIT'),
+  ];
+  const summary = summarizeConnections(rows);
+  assert.equal(summary.tcp, 8);
+  assert.equal(summary.established, 3); // 2 ESTABLISHED + 1 ESTAB abbreviation
+  assert.equal(summary.total, 8);
+  // Each (remote, state) pair is its own group: the peer with 2 established
+  // and 3 TIME_WAIT sockets reports 2 ESTABLISHED (not 5) plus a TIME_WAIT
+  // row of 3; equal counts rank ESTABLISHED ahead of other states.
+  assert.deepEqual(summary.top, [
+    { remoteAddr: '93.184.216.34', remotePort: 443, state: 'TIME_WAIT', count: 3 },
+    { remoteAddr: '93.184.216.34', remotePort: 443, state: 'ESTABLISHED', count: 2 },
+    { remoteAddr: '198.51.100.8', remotePort: 80, state: 'ESTABLISHED', count: 1 },
+    { remoteAddr: '198.51.100.7', remotePort: 80, state: 'TIME_WAIT', count: 1 },
+    { remoteAddr: '203.0.113.9', remotePort: 8443, state: 'CLOSE_WAIT', count: 1 },
+  ]);
+
+  // UDP rows have no state: connected sockets to one peer still group, and
+  // a larger unstated group outranks a smaller ESTABLISHED one.
+  const udp = summarizeConnections([
+    { proto: 'udp', state: null, remoteAddr: '203.0.113.5', remotePort: 53 },
+    { proto: 'udp', state: null, remoteAddr: '203.0.113.5', remotePort: 53 },
+    { proto: 'udp', state: 'ESTABLISHED', remoteAddr: '203.0.113.5', remotePort: 53 },
+  ]);
+  assert.equal(udp.udp, 3);
+  assert.equal(udp.established, 1);
+  assert.deepEqual(udp.top, [
+    { remoteAddr: '203.0.113.5', remotePort: 53, state: null, count: 2 },
+    { remoteAddr: '203.0.113.5', remotePort: 53, state: 'ESTABLISHED', count: 1 },
+  ]);
 });

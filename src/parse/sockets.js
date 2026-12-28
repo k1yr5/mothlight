@@ -380,7 +380,10 @@ function isWildcardEndpoint(addr, port) {
 }
 
 /**
- * Group connection rows by remote endpoint, keep the top 6 by count.
+ * Group connection rows by remote endpoint AND state, keep the top 6 by
+ * count. Keeping the state in the key means a lingering TIME_WAIT socket to a
+ * peer never inflates that peer's established count, so the state chip shown
+ * next to each peer always matches its number. Ties prefer ESTABLISHED peers.
  * Row: { proto, family, state, remoteAddr, remotePort, localAddr, localPort }
  */
 function summarizeConnections(rows) {
@@ -399,33 +402,27 @@ function summarizeConnections(rows) {
     if (state === 'ESTABLISHED') established += 1;
     const remoteAddr = normalizeAddr(r.remoteAddr);
     const remotePort = Number.isInteger(r.remotePort) ? r.remotePort : null;
-    const key = `${remoteAddr}|${remotePort === null ? '' : remotePort}`;
+    const key = `${remoteAddr}|${remotePort === null ? '' : remotePort}|${state || ''}`;
     let g = groups.get(key);
     if (!g) {
-      g = { remoteAddr, remotePort, states: new Map(), count: 0 };
+      g = { remoteAddr, remotePort, state, count: 0 };
       groups.set(key, g);
     }
     g.count += 1;
-    if (state) g.states.set(state, (g.states.get(state) || 0) + 1);
   }
   const top = [...groups.values()]
-    .map((g) => {
-      let best = null;
-      let bestN = -1;
-      for (const [state, n] of g.states) {
-        if (n > bestN) {
-          best = state;
-          bestN = n;
-        }
-      }
-      return { remoteAddr: g.remoteAddr, remotePort: g.remotePort, state: best, count: g.count };
-    })
     .sort((a, b) => {
       if (b.count !== a.count) return b.count - a.count;
+      const ae = a.state === 'ESTABLISHED' ? 0 : 1;
+      const be = b.state === 'ESTABLISHED' ? 0 : 1;
+      if (ae !== be) return ae - be;
       if (a.remoteAddr !== b.remoteAddr) return a.remoteAddr < b.remoteAddr ? -1 : 1;
       const ap = a.remotePort === null ? -1 : a.remotePort;
       const bp = b.remotePort === null ? -1 : b.remotePort;
-      return ap - bp;
+      if (ap !== bp) return ap - bp;
+      const as = a.state || '';
+      const bs = b.state || '';
+      return as < bs ? -1 : as > bs ? 1 : 0;
     })
     .slice(0, TOP_REMOTES);
   return { tcp, udp, established, total: tcp + udp, top };
