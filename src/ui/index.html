@@ -32,7 +32,7 @@
           <span class="live-dot" id="live-dot" aria-hidden="true"></span>
           <span class="live-label" id="live-label">Connecting</span>
         </span>
-        <span class="updated"><span class="updated-key">updated</span> <span class="updated-at" id="updated-at">—</span></span>
+        <span class="updated"><span class="updated-key" aria-hidden="true">updated</span><span class="sr-only">Last updated:</span> <span class="updated-at" id="updated-at">—</span></span>
       </div>
 
       <div class="topbar-actions">
@@ -139,7 +139,7 @@
               <h3 id="insights-title" class="card-title">Observations</h3>
               <span class="count-badge" id="insight-count">0</span>
             </header>
-            <ul id="insight-list" class="insight-list">
+            <ul id="insight-list" class="insight-list" aria-labelledby="insights-title">
               <li class="placeholder">Reading the first snapshot…</li>
             </ul>
           </article>
@@ -180,7 +180,7 @@
         <div class="log-toolbar" role="search" aria-label="Filter log lines">
           <div class="field">
             <label class="field-label" for="log-filter-level">Level</label>
-            <select id="log-filter-level" class="select">
+            <select id="log-filter-level" class="select" aria-controls="log-list">
               <option value="" selected>All levels</option>
               <option value="error">Error</option>
               <option value="warn">Warn</option>
@@ -191,13 +191,13 @@
           </div>
           <div class="field">
             <label class="field-label" for="log-filter-source">Source</label>
-            <select id="log-filter-source" class="select">
+            <select id="log-filter-source" class="select" aria-controls="log-list">
               <option value="" selected>All sources</option>
             </select>
           </div>
           <div class="field field-search">
             <label class="field-label" for="log-search">Search</label>
-            <input id="log-search" class="input" type="search" placeholder="Filter by text" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <input id="log-search" class="input" type="search" placeholder="Filter by text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-controls="log-list">
           </div>
           <button type="button" id="log-clear" class="btn btn-quiet log-clear">Clear view</button>
         </div>
@@ -231,7 +231,7 @@
               <h3 id="net-ports-title" class="card-title">Listening ports</h3>
               <p class="card-note">Sockets waiting for connections</p>
             </header>
-            <div id="net-ports" class="data-slot"><p class="placeholder">Waiting for data…</p></div>
+            <div id="net-ports" class="data-slot" role="region" aria-labelledby="net-ports-title" tabindex="0"><p class="placeholder">Waiting for data…</p></div>
           </article>
 
           <article class="card" aria-labelledby="net-conn-title">
@@ -269,7 +269,7 @@
 
         <div class="card table-card">
           <div class="table-wrap" role="region" aria-label="Process table" tabindex="0">
-            <table id="proc-table" class="table proc-table">
+            <table id="proc-table" class="table proc-table" aria-describedby="proc-note">
               <caption class="sr-only">Top processes by CPU, up to 15 rows</caption>
               <thead>
                 <tr>
