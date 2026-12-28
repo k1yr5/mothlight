@@ -256,6 +256,7 @@ factory returning `{ collect(prevData) }`. Parsers live in `src/parse/*.js` as p
 - `GET /api/stream` → SSE (`text/event-stream`, `Cache-Control: no-store, no-transform`, `Connection: keep-alive`, `X-Accel-Buffering: no`; `no-transform` asks reverse proxies not to buffer or recompress the stream). On connect: `event: logs` (last ≤400 buffered lines) then `event: snapshot`; then per tick `event: logs` (only when there are new lines) and `event: snapshot`. Comment `: ping` every 15 s. Event payloads are single-line JSON in `data:`.
 - JSON responses (`/api/healthz`, `/api/snapshot`, `/api/insights`, `/api/logs`) and error responses carry `Cache-Control: no-store`.
 - Unknown `/api/*` → 404 `{ error }`. Unknown other path → 404 `text/plain`.
+- Any other method (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, …) on a known route (the four assets, `/`, `/index.html`, `/favicon.ico`, and the five `/api/*` routes) → 405 JSON `{ error }` with `Allow: GET, HEAD` and `Cache-Control: no-store`, API and non-API paths alike; unknown paths keep the 404 above whatever the method. `HEAD` is accepted wherever `GET` is and returns the same headers with an empty body. In token mode the token is checked first, so an unauthenticated request gets 401 even on a non-GET method.
 - Every response: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `X-Frame-Options: DENY`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`,
   `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin`,
