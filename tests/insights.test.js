@@ -943,6 +943,25 @@ test('sqlite-big: one note names the largest table, evidence lists up to five, o
   assert.ok(find(brokenOnly, 'sqlite-error-broken.sqlite'));
 });
 
+test('sqlite-big: a table with no usable name is still counted and listed as "?"', () => {
+  const dbs = [
+    {
+      name: 42,
+      ok: true,
+      tables: [
+        { name: null, rows: 1500000 },
+        { name: {}, rows: 1000000 },
+      ],
+    },
+  ];
+  const out = evaluateChecked(makeInput({ dbs }));
+  const ins = find(out, 'sqlite-big');
+  assert.ok(ins);
+  assert.equal(ins.severity, 'note');
+  assert.equal(ins.detail, '42.? holds 1,500,000 rows. Large tables are fine \u2014 just remember that counts and backups take longer as they grow.');
+  assert.deepEqual(ins.evidence, ['42.? \u2014 1,500,000 rows', '42.? \u2014 1,000,000 rows']);
+});
+
 // ------------------------------------------------------------------ sqlite-error
 
 test('sqlite-error: each ok:false database gets its own notice with path and error; ok databases do not', () => {
@@ -1496,6 +1515,31 @@ test('numeric strings in snapshot fields are read as numbers at the thresholds',
   assert.equal(find(out, 'all-clear'), undefined);
   assert.ok(find(out, 'log-errors').detail.includes('(the 5 minutes before had 4)'));
   assert.deepEqual(find(out, 'sqlite-big').evidence, ['shop.sqlite.orders \u2014 1,000,000 rows']);
+});
+
+test('mem-high: processes with no measurable memory are left out of the evidence list', () => {
+  const processes = [
+    { pid: 1, name: 'ghost', memPct: 0, rssBytes: 0, cpuPct: 0 },
+    { pid: 2, name: 'blank' },
+    { pid: 3, name: 'resident', memPct: 12, rssBytes: 900 * MIB, cpuPct: 0 },
+  ];
+  const out = evaluateChecked(makeInput({ system: { mem: { usedPct: 88 } }, processes }));
+  const ins = find(out, 'mem-high');
+  assert.ok(ins);
+  assert.equal(ins.severity, 'notice');
+  assert.deepEqual(ins.evidence, [
+    'used 2.0 GiB \u00b7 available 6.0 GiB \u00b7 total 8.0 GiB',
+    'resident (pid 3) \u2014 12% memory, 900 MiB RSS',
+  ]);
+});
+
+test('_format.fmtDuration: two-digit hours and multi-day durations read naturally', () => {
+  const { fmtDuration } = _format;
+  assert.equal(fmtDuration(2 * 3600 + 2 * 60), '2 hours 2 minutes');
+  assert.equal(fmtDuration(86399.6), '1 day');
+  assert.equal(fmtDuration(2 * 86400), '2 days');
+  assert.equal(fmtDuration(3 * 86400 + 2 * 3600), '3 days 2 hours');
+  assert.equal(fmtDuration(40 * 86400 + 3600), '40 days 1 hour');
 });
 
 // ------------------------------------------------------------------ _format
