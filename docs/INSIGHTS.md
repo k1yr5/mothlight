@@ -93,7 +93,7 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `log-errors` — errors are piling up in a log
 
-**Fires when:** mothlight has seen 5 or more error-level log lines in the last five minutes (`notice`) or 25 or more (`warn`). The evidence names the source with the most errors and how they split across sources. The rule also has the previous five-minute window available, so it can put the current count in context.
+**Fires when:** mothlight has seen 5 or more error-level log lines in the last five minutes (`notice`) or 25 or more (`warn`). The evidence names the source with the most errors. The rule also receives the error count from the five minutes before that, so it can tell a steady trickle from a sudden burst.
 
 **What it means:** something is failing repeatedly, and one of the files you asked mothlight to follow is where it is saying so. A steady trickle can be background noise; a jump usually is not. Because mothlight follows files from their current end, only lines it has seen since starting count.
 
@@ -117,7 +117,7 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `sqlite-error` — a database could not be read
 
-**Fires when:** a file passed with `--db` comes back `ok: false` (`notice`). The evidence includes the path and the error message reported by the database layer.
+**Fires when:** a file passed with `--db` comes back `ok: false` (`notice`). The evidence names the database file (its base name only; directory paths are stripped) and the error message reported by the database layer.
 
 **What it means:** mothlight could not inspect that file. Common reasons: the path is wrong, the user running mothlight lacks read permission, the file is not a SQLite database, or it is locked in a way that blocks even a read-only open. mothlight never creates a missing file and never opens one writable as a fallback.
 
@@ -133,11 +133,11 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `no-logs` — no log files are being followed
 
-**Fires when:** zero log sources are active in live mode (`note`). It never fires in `--demo`, which always has simulated logs.
+**Fires when:** zero log sources are on the list in live mode (`note`). It never fires in `--demo`, which always has simulated logs.
 
 **What it means:** mothlight has nothing to read for the Logs view or for `log-errors`. This is normal on Windows, where there are no default log files, or on a minimal Linux host with none of the usual ones in `/var/log`.
 
-**What to do:** pass the files you care about: `node mothlight.js --logs /var/log/nginx/error.log,/srv/app/app.log`. Paths are comma-separated, the flag can be repeated, and files that do not exist yet will be picked up when they appear. A file you cannot read is reported as an error in the snapshot.
+**What to do:** pass the files you care about: `node mothlight.js --logs /var/log/nginx/error.log,/srv/app/app.log`. Paths are comma-separated and the flag can be repeated. A path that is not there yet still counts as a source: it is checked on every tick and read from its tail once the file appears. A path that stays unreadable simply shows no lines, and the other sources keep working.
 
 ### `all-clear` — nothing above fired
 
@@ -159,4 +159,4 @@ curl -s http://127.0.0.1:4280/api/insights | jq -r '.insights[] | "\(.severity)\
 node mothlight.js --json --db /srv/app/data/shop.sqlite | jq '.insights'
 ```
 
-The API reference is in [USAGE.md](USAGE.md#http-endpoints), and the source of every threshold is in [`src/insights.js`](../src/insights.js).
+The API reference is in [USAGE.md](USAGE.md#http-endpoints), and the source of every threshold and message is `src/insights.js` in the repository.

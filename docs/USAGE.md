@@ -55,7 +55,7 @@ Value flags accept both `--flag value` and `--flag=value`. Options on the comman
 | `--db <paths>` | none | Comma-separated SQLite files to inspect read-only. Repeatable (`--db a.sqlite --db b.sqlite`). |
 | `--interval <ms>` | `2000` | Sampling interval in milliseconds, clamped to `500`–`60000`. |
 | `--history <n>` | `150` | Number of samples kept in memory for the sparklines, clamped to `10`–`2000`. |
-| `--open` / `--no-open` | auto | Open the browser on start. Auto opens only in an interactive terminal, and never when `CI` or `MOTHLIGHT_NO_OPEN` is set. |
+| `--open` / `--no-open` | auto | Open the browser on start. Auto opens only in an interactive terminal, and never when `CI` or `MOTHLIGHT_NO_OPEN` is set. An explicit `--open` opens the browser regardless. |
 | `--json` | off | Collect one snapshot, print it as JSON to stdout and exit. No server, no browser. |
 | `--version`, `-v` | | Print `mothlight <version>` and exit. |
 | `--help`, `-h` | | Print the help text (all flags, examples, security note) and exit. |
@@ -211,7 +211,7 @@ Whichever route you choose, put the proxy in front of mothlight rather than besi
 mothlight needs no special privileges and never needs root to run.
 
 - **Logs:** read access to each file you pass with `--logs` (or to the default ones it picks up). On Debian and Ubuntu, `/var/log/nginx` is often readable only by `www-data` and group `adm`; either run mothlight as a user in the right group, add a small group-readable ACL, or run `--logs` against files you can read.
-- **Databases:** read access to the SQLite file and to its directory, so the sibling `-wal` and `-shm` files can be read when the database is in WAL mode. No write permission is needed or used; the file is opened read-only. If it cannot be opened that way, the database is listed as unavailable with the reason rather than opened writable.
+- **Databases:** read access to the SQLite file and to its directory, so the sibling `-wal` and `-shm` files can be read when the database is in WAL mode. No write permission is needed; the file is always opened read-only, and if it cannot be opened that way the database is listed as unavailable with the reason rather than opened writable. One honest detail: for a WAL-mode database, SQLite itself can create or rebuild the `-wal` and `-shm` sidecars when the directory is writable. The database file is never changed. On a read-only mount, the database opens from existing, readable sidecars when it can; otherwise it is reported as unavailable.
 - **Listening sockets:** on Linux, `ss -tulpn` shows which process owns a socket only when your user can see that process's file descriptors. As an unprivileged user you will see every port, but the process name may be missing for sockets owned by other users; running as root fills those in. Addresses and ports are always shown.
 - **Processes:** `ps` shows the command lines of other users' processes on most systems; on hardened setups with `hidepid` you will only see your own. That is the system's rule, and mothlight reports what it is given.
 - **Nothing else:** no writing to disk, no outbound connections, no systemd or Docker socket access, no kernel modules, no extra capabilities.
@@ -242,6 +242,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now mothlight
 journalctl -u mothlight -n 20          # prints the local URL: http://127.0.0.1:4280
 ```
+
+`scripts/install.sh` is a plain POSIX shell script; run it from a checkout rather than piping it from `curl`. With no variables it installs `/usr/local/bin/mothlight` when that directory is writable, and otherwise leaves `./mothlight.js` in the current directory. `DEST=/opt/mothlight` puts it where the unit expects it, and `VERSION=v0.1.0` (or a branch name) chooses what is downloaded; the default is `main`.
 
 The shipped `ExecStart=` is:
 
@@ -302,7 +304,7 @@ docker run --rm -p 127.0.0.1:4280:4280 \
 # open http://127.0.0.1:4280/?token=<the token you passed>
 ```
 
-If you leave out `-e MOTHLIGHT_TOKEN`, the CLI generates a token at startup and prints the full URL in the container logs: `docker logs <container>`.
+If you leave out `-e MOTHLIGHT_TOKEN`, the CLI creates a token at startup and prints the full URL in the container logs: `docker logs <container>`.
 
 ### Watching host logs and databases from the container
 
