@@ -3463,7 +3463,8 @@ function createMothlight(config = {}) {
     if (auth.viaQuery) {
       const clean = new URL(url.toString());
       clean.searchParams.delete("token");
-      const location = clean.pathname + (clean.search ? clean.search : "");
+      const safePath = "/" + clean.pathname.replace(/^\/+/, "");
+      const location = safePath + (clean.search ? clean.search : "");
       return send(res, 303, "", {
         Location: location,
         "Set-Cookie": `${COOKIE_NAME}=${encodeURIComponent(cfg.token)}; Path=/; Max-Age=${COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict`,
