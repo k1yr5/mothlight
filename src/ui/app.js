@@ -30,11 +30,16 @@
 
   // ---------- state ----------
   var snapshot = null;
+  var snapReceivedAt = 0; // local clock when the snapshot arrived (immune to server/client clock skew)
   var logBuf = []; // { key, line }
   var seenIds = new Set();
   var localSeq = 0;
   var pendingNew = 0;
   var paused = false;
+  var pauseCutoffKey = null; // newest log key visible when rendering was paused
+  var procNoteText = null;
+  var aboutSig = "";
+  var aboutUptime = null;
   var conn = "connecting"; // connecting | live | down
   var currentRoute = "pulse";
   var query = "";
@@ -47,6 +52,8 @@
   var sparkData = new Map();
   var sparkObserver = null;
   var observedSparks = new Set();
+  var diskHist = [];
+  var diskSnap = null;
 
   var intFmt = new Intl.NumberFormat("en-US");
 
@@ -111,9 +118,9 @@
       " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds())
     );
   }
-  function fmtAgo(tMs, nowMs) {
-    var diff = Math.max(0, Math.round((nowMs - tMs) / 1000));
-    if (diff < 5) return "just now";
+  function fmtAge(seconds) {
+    var diff = isNum(seconds) ? Math.max(0, Math.round(seconds)) : 0;
+    if (diff < 4) return "just now";
     if (diff < 60) return diff + "s ago";
     var m = Math.floor(diff / 60);
     if (m < 60) return m + "m ago";
@@ -192,8 +199,10 @@
       else table = container.querySelector("table");
       if (!table) {
         table = el("table", "data-table");
+        var wrap = el("div", "table-wrap");
         container.textContent = "";
-        container.appendChild(table);
+        wrap.appendChild(table);
+        container.appendChild(wrap);
       }
       var thead = table.querySelector("thead");
       if (!thead) {
@@ -382,7 +391,12 @@
   }
   function setPaused(next) {
     paused = Boolean(next);
-    if (!paused) pendingNew = 0;
+    if (paused) {
+      pauseCutoffKey = logBuf.length ? logBuf[logBuf.length - 1].key : null;
+    } else {
+      pauseCutoffKey = null;
+      pendingNew = 0;
+    }
     updatePauseButton();
     if (!paused) safe(renderAll);
   }
@@ -403,14 +417,9 @@
       return;
     }
     var meta = snapshot.meta || {};
-    var t = Date.parse(meta.now || "");
-    if (!isFinite(t)) {
-      node.textContent = DASH;
-      node.title = "";
-      return;
-    }
-    node.textContent = fmtAgo(t, Date.now());
-    node.title = fmtDateTime(meta.now) + " (" + String(meta.now) + ")";
+    var ageSec = snapReceivedAt ? (Date.now() - snapReceivedAt) / 1000 : 0;
+    node.textContent = fmtAge(ageSec);
+    node.title = meta.now ? fmtDateTime(meta.now) + " (" + String(meta.now) + ")" : "";
   }
   function tickAges() {
     if (snapshot && !paused) updateUpdatedAt();
@@ -470,12 +479,13 @@
     for (var i = 0; i < list.length; i++) {
       var ins = list[i] || {};
       var sev = severityOf(ins);
-      var item = el("li", "insight insight-" + sev);
+      var item = el("li", "insight-item");
       item.dataset.severity = sev;
       if (ins.id !== undefined && ins.id !== null) item.dataset.id = String(ins.id);
-      var card = el("article", "card insight-card insight-card-" + sev);
+      var card = el("article", "insight-card insight-card-" + sev + " is-" + sev);
+      card.dataset.severity = sev;
       var head = el("div", "insight-head");
-      head.appendChild(el("span", "chip chip-" + sev, sev));
+      head.appendChild(el("span", "badge badge-" + sev, sev));
       head.appendChild(el("h3", "insight-title", txt(ins.title)));
       card.appendChild(head);
       if (ins.detail !== undefined && ins.detail !== null && ins.detail !== "") {
@@ -544,8 +554,17 @@
       if (counts.note) parts.push(counts.note + " " + plural(counts.note, "note", "notes"));
       sub = parts.join(" \u00b7 ");
     }
+    var errs = Array.isArray(snapshot.errors) ? snapshot.errors.filter(Boolean) : [];
+    if (errs.length) {
+      var comps = [];
+      for (var e2 = 0; e2 < errs.length; e2++) {
+        var comp = errs[e2].component === undefined || errs[e2].component === null ? "unknown" : String(errs[e2].component);
+        if (comps.indexOf(comp) < 0) comps.push(comp);
+      }
+      sub += (sub ? " " : "") + "Some data could not be read (" + comps.join(", ") + ").";
+    }
     setText("headline-sub", sub);
-    setText("insight-count", String(n));
+    setText("insight-count", String(rawInsights.length));
     safe(function () {
       renderInsightList(rawInsights);
     });
@@ -583,13 +602,20 @@
         else if (disks.length) tDisk.sub.textContent = txt(disks[0].mount) + " \u00b7 usage not available";
         else tDisk.sub.textContent = "No disks reported";
       }
-      var diskSeries = [];
-      if (Array.isArray(hist.disk) && hist.disk.length) diskSeries = hist.disk;
-      else if (topDisk) {
-        var len = Array.isArray(hist.cpu) && hist.cpu.length ? Math.max(2, hist.cpu.length) : 2;
-        for (var di = 0; di < len; di++) diskSeries.push(topDisk.usedPct);
+      // The snapshot has no disk history array; keep a small client-side series of the
+      // highest-use mount so the tile shows a real trend across snapshots.
+      if (snapshot !== diskSnap) {
+        diskSnap = snapshot;
+        if (topDisk && isNum(topDisk.usedPct)) {
+          diskHist.push(topDisk.usedPct);
+          var hs = snapshot.meta ? snapshot.meta.historySize : null;
+          var cap = isNum(hs) && hs > 1 ? hs : 60;
+          while (diskHist.length > cap) diskHist.shift();
+        }
       }
-      setSpark(tDisk.canvas, diskSeries, COLORS.coral);
+      var diskSeries = Array.isArray(hist.disk) && hist.disk.length ? hist.disk : diskHist.slice();
+      if (!diskSeries.length && topDisk && isNum(topDisk.usedPct)) diskSeries = [topDisk.usedPct, topDisk.usedPct];
+      setSpark(tDisk.canvas, diskSeries, COLORS.sky);
     }
     var ifaces = Array.isArray(net.interfaces) ? net.interfaces.filter(Boolean) : [];
     var tNet = tileParts("stat-net");
@@ -604,7 +630,7 @@
       if (tNet.sub) {
         tNet.sub.textContent = fmtRate(tx) + " tx \u00b7 " + ifaces.length + " " + plural(ifaces.length, "interface", "interfaces");
       }
-      setSpark(tNet.canvas, histRx, COLORS.sky);
+      setSpark(tNet.canvas, histRx, COLORS.coral);
     }
 
     // top listeners
@@ -624,7 +650,7 @@
         miniRow(
           [
             el("span", "mono mini-main", fmtAddr(port.addr, port.port)),
-            el("span", isPub ? "badge badge-public" : "badge badge-loopback", isPub ? "public" : "loopback"),
+            el("span", isPub ? "badge is-public" : "badge badge-loopback", isPub ? "public" : "loopback"),
           ],
           txt(port.proto) + " \u00b7 " + txt(port.process) + " \u00b7 pid " + txt(port.pid)
         )
@@ -661,7 +687,7 @@
         miniRow(
           [
             el("span", "mini-main", txt(db.name)),
-            el("span", "chip " + (ok ? "chip-ok" : "chip-error"), ok ? "ok" : "error"),
+            el("span", ok ? "badge badge-note" : "badge badge-error", ok ? "ok" : "error"),
           ],
           fmtBytes(db.sizeBytes) + " \u00b7 WAL " + fmtBytes(db.walBytes) + " \u00b7 " + fmtInt(tcount) + " " + plural(tcount, "table", "tables")
         )
@@ -674,12 +700,29 @@
   function levelLabel(lvl) {
     return lvl === "plain" ? "log" : lvl;
   }
+  // While rendering is paused the list and counts stay at the lines that existed when it paused.
+  function visibleBase() {
+    if (!paused) return logBuf;
+    if (pauseCutoffKey === null) return [];
+    for (var i = logBuf.length - 1; i >= 0; i--) {
+      if (logBuf[i].key === pauseCutoffKey) return logBuf.slice(0, i + 1);
+    }
+    return [];
+  }
+  function levelBadgeClass(lvl) {
+    if (lvl === "error") return "badge badge-error";
+    if (lvl === "warn") return "badge badge-warn-level";
+    if (lvl === "info") return "badge badge-info";
+    if (lvl === "debug") return "badge badge-debug";
+    return "badge badge-plain";
+  }
   function updateCounts() {
+    var base = visibleBase();
     var err = 0;
     var warn = 0;
     var info = 0;
-    for (var i = 0; i < logBuf.length; i++) {
-      var lvl = logBuf[i].line ? logBuf[i].line.level : "";
+    for (var i = 0; i < base.length; i++) {
+      var lvl = base[i].line ? base[i].line.level : "";
       if (lvl === "error") err += 1;
       else if (lvl === "warn") warn += 1;
       else if (lvl === "info") info += 1;
@@ -687,7 +730,7 @@
     setText("count-error", fmtInt(err));
     setText("count-warn", fmtInt(warn));
     setText("count-info", fmtInt(info));
-    setText("count-total", fmtInt(logBuf.length));
+    setText("count-total", fmtInt(base.length));
   }
   function findLogScroller(list) {
     var node = list;
@@ -747,7 +790,7 @@
     var time = el("span", "log-time mono", fmtTime(line.at));
     if (line.at) time.title = String(line.at);
     li.appendChild(time);
-    li.appendChild(el("span", "chip chip-" + lvl + " log-level", levelLabel(lvl)));
+    li.appendChild(el("span", levelBadgeClass(lvl) + " log-level", levelLabel(lvl)));
     li.appendChild(el("span", "log-source", txt(line.sourceName || line.source)));
     li.appendChild(el("span", "log-text", line.text === null || line.text === undefined ? DASH : String(line.text)));
     return li;
@@ -759,9 +802,10 @@
     updateCounts();
     var level = readSelect("log-filter-level");
     var source = readSelect("log-filter-source");
+    var base = visibleBase();
     var visible = [];
-    for (var i = 0; i < logBuf.length; i++) {
-      if (lineMatches(logBuf[i].line, level, source, query)) visible.push(logBuf[i].line);
+    for (var i = 0; i < base.length; i++) {
+      if (lineMatches(base[i].line, level, source, query)) visible.push(base[i].line);
     }
     if (!logScroller || !document.documentElement.contains(logScroller)) logScroller = findLogScroller(list);
     var prevTop = 0;
@@ -779,7 +823,11 @@
     if (empty) {
       var none = visible.length === 0;
       empty.hidden = !none;
-      if (none) empty.textContent = logBuf.length === 0 ? "No log lines yet." : "No lines match these filters.";
+      if (none) {
+        if (base.length === 0 && logBuf.length > 0 && paused) empty.textContent = "Paused. New lines will appear when you resume.";
+        else if (base.length === 0) empty.textContent = "No log lines yet. New lines will appear here as the files grow.";
+        else empty.textContent = "No lines match these filters.";
+      }
     }
     if (logScroller) {
       if (force || nearBottom) logScroller.scrollTop = logScroller.scrollHeight;
@@ -822,8 +870,10 @@
     scheduleLogsRender();
   }
   function clearLogs() {
+    // Keep seenIds: the stream replays its recent tail after a reconnect, and lines the
+    // reader explicitly cleared must not come back. Ids only grow, so new lines still pass.
     logBuf = [];
-    seenIds.clear();
+    pauseCutoffKey = null;
     pendingNew = 0;
     updatePauseButton();
     updateCounts();
@@ -942,7 +992,7 @@
         tr.appendChild(td(fmtAddr(port.addr, port.port), "mono"));
         tr.appendChild(td(txt(port.proto)));
         var expCell = document.createElement("td");
-        expCell.appendChild(el("span", isPub ? "badge badge-public" : "badge badge-loopback", isPub ? "public" : "loopback"));
+        expCell.appendChild(el("span", isPub ? "badge is-public" : "badge badge-loopback", isPub ? "public" : "loopback"));
         tr.appendChild(expCell);
         tr.appendChild(td(txt(port.process)));
         tr.appendChild(td(txt(port.pid), "mono num"));
@@ -980,7 +1030,7 @@
           miniRow(
             [
               el("span", "mono mini-main", fmtAddr(item.remoteAddr, item.remotePort)),
-              el("span", "chip chip-state", txt(item.state)),
+              el("span", "badge badge-plain", txt(item.state)),
             ],
             fmtInt(count) + " " + plural(count, "connection", "connections")
           )
@@ -1002,7 +1052,7 @@
     var tbody = byId("proc-rows");
     if (tbody) {
       tbody.textContent = "";
-      if (!procs.length) {
+      if (!procs.length && !procEmpty) {
         tbody.appendChild(emptyRow(PROC_COLS.length, "No processes reported."));
       }
       for (var i = 0; i < procs.length; i++) {
@@ -1022,12 +1072,13 @@
         tbody.appendChild(tr);
       }
     }
-    setText(
-      "proc-note",
-      procs.length
-        ? "Showing " + procs.length + " " + plural(procs.length, "process", "processes") + ", highest CPU first."
-        : "No processes reported."
-    );
+    var note = byId("proc-note");
+    if (note) {
+      if (procNoteText === null) procNoteText = note.textContent || "";
+      note.textContent = procs.length
+        ? "Showing " + procs.length + " " + plural(procs.length, "process", "processes") + ", highest CPU first. A dash means the value is not available on this platform; CPU can pass 100% on multi-core hosts."
+        : "No processes reported.";
+    }
   }
 
   // ---------- databases ----------
@@ -1039,12 +1090,12 @@
   }
   function dbCard(db) {
     var ok = Boolean(db.ok);
-    var card = el("article", "card db-card " + (ok ? "db-ok" : "db-bad"));
+    var card = el("article", "db-card " + (ok ? "db-ok" : "db-bad"));
     card.dataset.ok = ok ? "true" : "false";
     if (db.id !== undefined && db.id !== null) card.dataset.id = String(db.id);
     var head = el("div", "db-head");
     head.appendChild(el("h3", "db-name", txt(db.name)));
-    head.appendChild(el("span", "chip " + (ok ? "chip-ok" : "chip-error"), ok ? "ok" : "error"));
+    head.appendChild(el("span", ok ? "badge badge-note" : "badge badge-error", ok ? "ok" : "error"));
     card.appendChild(head);
     card.appendChild(el("p", "db-path mono", txt(db.path)));
     var tables = Array.isArray(db.tables) ? db.tables.filter(Boolean) : [];
@@ -1132,7 +1183,7 @@
   // ---------- about ----------
   function aboutSection(heading, nodes) {
     var section = el("section", "about-section");
-    section.appendChild(el("h2", "about-heading", heading));
+    section.appendChild(el("h3", "about-heading", heading));
     for (var i = 0; i < nodes.length; i++) section.appendChild(nodes[i]);
     return section;
   }
@@ -1142,6 +1193,18 @@
     setText("version-text", meta.version ? String(meta.version) : DASH);
     var box = byId("about-content");
     if (!box) return;
+    var errs = Array.isArray(snapshot.errors) ? snapshot.errors.filter(Boolean) : [];
+    var sigParts = [
+      meta.version, meta.hostname, meta.mode, meta.platform, meta.release, meta.arch, meta.node,
+      meta.intervalMs, meta.historySize, meta.startedAt, meta.remote, meta.readOnly,
+    ];
+    for (var e = 0; e < errs.length; e++) sigParts.push(txt(errs[e].component) + ": " + txt(errs[e].message));
+    var sig = sigParts.join("\u0001");
+    if (sig === aboutSig && box.firstChild) {
+      if (aboutUptime) aboutUptime.textContent = fmtDuration((snapshot.system || {}).uptimeSec);
+      return;
+    }
+    aboutSig = sig;
     box.textContent = "";
     box.appendChild(
       aboutSection("Hold a light up to your server", [
@@ -1189,16 +1252,13 @@
       ["Access", meta.remote ? "token required" : "localhost"],
       ["Read-only", meta.readOnly === false ? "no" : "yes"],
     ];
-    var errs = Array.isArray(snapshot.errors) ? snapshot.errors.filter(Boolean) : [];
-    if (errs.length) {
-      var notes = [];
-      for (var e = 0; e < errs.length; e++) notes.push(txt(errs[e].component) + ": " + txt(errs[e].message));
-      facts.push(["Collector notes", notes.join("; ")]);
-    }
     for (var i = 0; i < facts.length; i++) {
       var row = el("div", "about-fact");
       row.appendChild(el("dt", null, facts[i][0]));
-      row.appendChild(el("dd", null, facts[i][1]));
+      var val = el("dd", null, facts[i][1]);
+      val.style.margin = "0";
+      if (facts[i][0] === "Uptime") aboutUptime = val;
+      row.appendChild(val);
       dl.appendChild(row);
     }
     box.appendChild(aboutSection("This instance", [dl]));
@@ -1211,13 +1271,12 @@
     safe(function () {
       updateLogSources(snapshot);
     });
-    safe(renderPulse);
-    safe(renderNetwork);
-    safe(renderProcesses);
-    safe(renderDatabases);
-    safe(renderAbout);
     safe(updateCounts);
-    if (currentRoute === "logs") safe(function () { renderLogs({ force: false }); });
+    // Only the visible view is rendered: applyRoute renders a view when it is opened, and
+    // every snapshot refreshes whichever view is on screen.
+    safe(function () {
+      renderRoute(currentRoute);
+    });
   }
   function renderRoute(route) {
     if (!snapshot) return;
@@ -1233,9 +1292,15 @@
   }
 
   // ---------- routing ----------
-  function parseRoute() {
-    var hash = String(window.location.hash || "");
-    var m = /^#\/([a-z]+)/i.exec(hash);
+  // Routing hashes are "#/<view>" (what this router writes) and, for older anchors, "#<view>".
+  // Anything else — the skip link's "#main", a stray fragment — is not a route.
+  function isRouteHash(hash) {
+    var m = /^#\/?([a-z]+)\/?$/i.exec(String(hash || ""));
+    return Boolean(m) && VIEWS.indexOf(m[1].toLowerCase()) >= 0;
+  }
+  function parseRoute(hash) {
+    var h = hash === undefined ? window.location.hash : hash;
+    var m = /^#\/?([a-z]+)\/?$/i.exec(String(h || ""));
     var r = m ? m[1].toLowerCase() : "pulse";
     return VIEWS.indexOf(r) >= 0 ? r : "pulse";
   }
@@ -1292,6 +1357,7 @@
     }
     if (!data || typeof data !== "object") return;
     snapshot = data;
+    snapReceivedAt = Date.now();
     if (paused) return;
     safe(renderAll);
   }
@@ -1345,6 +1411,8 @@
   // ---------- boot ----------
   function init() {
     document.title = "mothlight";
+    var note = byId("proc-note");
+    if (note) procNoteText = note.textContent || "";
     initPause();
     initLogsControls();
     initSparkObserver();
@@ -1354,8 +1422,9 @@
     applyRoute(parseRoute());
     window.addEventListener("hashchange", function () {
       // In-page anchors such as the skip link (#main) are not routes.
-      if (!/^#\//.test(String(window.location.hash || ""))) return;
-      applyRoute(parseRoute());
+      var hash = String(window.location.hash || "");
+      if (!isRouteHash(hash)) return;
+      applyRoute(parseRoute(hash));
     });
     window.addEventListener("resize", function () {
       safe(drawAllSparks);
