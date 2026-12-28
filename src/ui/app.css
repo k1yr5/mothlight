@@ -2209,7 +2209,9 @@ pre {
   list-style: none;
   margin: 0;
   padding: 0;
-  height: min(62vh, 680px);
+  /* sized against the viewport so the newest row lands above the fold on a laptop,
+     not sliced by the bottom edge of the first screen */
+  height: clamp(340px, calc(100vh - 482px), 680px);
   min-height: 340px;
   overflow-x: hidden;
   overflow-y: auto;
@@ -2707,6 +2709,14 @@ pre {
     grid-template-areas:
       "level source clear"
       "search search search";
+  }
+}
+
+/* on tablets the top bar wraps to two rows, pushing everything down by ~100px;
+   give the log stream back that height so its tail still fits the first screen */
+@media (min-width: 720px) and (max-width: 1023.98px) {
+  .log-list {
+    height: clamp(340px, calc(100vh - 580px), 680px);
   }
 }
 
@@ -3242,8 +3252,10 @@ pre {
 
 /* phones on Logs: turn the page into a fixed-height column so the log stream fills exactly
    the space between the header and the bottom tab bar. The live tail is then on screen at
-   first paint instead of waiting below the fold, and only the list scrolls. */
-@media (max-width: 719.98px) {
+   first paint instead of waiting below the fold, and only the list scrolls.
+   Only on viewports tall enough to hold the header, toolbar and a usable stream: short
+   landscape phones fall back to the ordinary scrolling page with a fixed-height list. */
+@media (max-width: 719.98px) and (min-height: 600px) {
   body:has(#view-logs:not([hidden])) {
     overflow: hidden;
   }
