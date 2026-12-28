@@ -5,6 +5,10 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     name: Build check and tests
@@ -29,6 +33,14 @@ jobs:
         env:
           MOTHLIGHT_TOKEN: ci-placeholder-not-a-secret
         run: docker compose -f docker-compose.yml config --quiet
+
+      - name: Compose refuses to start without a token
+        run: |
+          if env -u MOTHLIGHT_TOKEN docker compose -f docker-compose.yml config --quiet >/dev/null 2>&1; then
+            echo "::error::docker-compose.yml must not resolve without MOTHLIGHT_TOKEN"
+            exit 1
+          fi
+          echo "compose: fails closed when MOTHLIGHT_TOKEN is unset"
 
       - name: Run tests
         run: npm test

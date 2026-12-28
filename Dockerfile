@@ -34,18 +34,11 @@ USER node
 
 EXPOSE 4280
 
-# Binding 0.0.0.0 always enforces a token, so /api/healthz answers 401 until the right token
-# is sent:
-#  - MOTHLIGHT_TOKEN set:    expect 200 and {"ok":true,...}.
-#  - MOTHLIGHT_TOKEN unset:  the CLI created a token that only appears in the logs, so an
-#                            {"ok":true,...} answer or an HTTP 401 from /api/healthz each prove
-#                            the server is up (connection refused fails both probes).
+# Binding 0.0.0.0 always enforces a token, so an unauthenticated request to /api/healthz is
+# answered with 401. Either {"ok":true,...} or that 401 from /api/healthz proves the HTTP server
+# is up (a stopped server fails both probes); the token is never put on wget's command line.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-  CMD if [ -n "${MOTHLIGHT_TOKEN:-}" ]; then \
-        wget -qO- --header="X-Mothlight-Token: ${MOTHLIGHT_TOKEN}" http://127.0.0.1:4280/api/healthz 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; \
-      else \
-        wget -qO- http://127.0.0.1:4280/api/healthz 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true' \
-        || wget -S -O /dev/null http://127.0.0.1:4280/api/healthz 2>&1 | grep -q 'HTTP/1\.[01] 401'; \
-      fi
+  CMD wget -qO- http://127.0.0.1:4280/api/healthz 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true' \
+      || wget -S -O /dev/null http://127.0.0.1:4280/api/healthz 2>&1 | grep -q 'HTTP/1\.[01] 401'
 
 CMD ["node", "mothlight.js", "--host", "0.0.0.0", "--port", "4280", "--no-open"]

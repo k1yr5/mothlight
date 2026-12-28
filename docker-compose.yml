@@ -1,6 +1,7 @@
 # mothlight — local container setup.
 #
-#   1. Put the shared secret in a .env file next to this file (never commit it):
+#   1. Put the shared secret in a .env file next to this file (never commit it) and lock the
+#      file down with `chmod 600 .env`:
 #        MOTHLIGHT_TOKEN=<long random string, e.g. `openssl rand -hex 24`>
 #      or export MOTHLIGHT_TOKEN in your shell. Compose reads .env for interpolation.
 #      There is deliberately no default token in this file. If MOTHLIGHT_TOKEN is missing,
@@ -20,7 +21,7 @@ services:
     ports:
       - "127.0.0.1:4280:4280"
     environment:
-      MOTHLIGHT_TOKEN: ${MOTHLIGHT_TOKEN:?set MOTHLIGHT_TOKEN in .env or the environment}
+      MOTHLIGHT_TOKEN: "${MOTHLIGHT_TOKEN:?set MOTHLIGHT_TOKEN in .env or the environment}"
     read_only: true
     tmpfs:
       - /tmp
