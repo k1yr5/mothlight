@@ -427,6 +427,342 @@ if (require.main === module) {
 
 };
 
+__modules["collectors/processes.js"] = function (module, exports, require) {
+'use strict';
+
+/**
+ * Process collector (docs/SPEC.md §7, processes bullet).
+ *
+ *   const collector = createProcessCollector({ platform, exec, totalmem });
+ *   collector.collect() -> snapshot.processes (array of process objects)
+ *
+ * Every dependency is injectable so tests never touch the host OS:
+ *   platform  'win32' | 'linux' | 'darwin' | ...   (default process.platform)
+ *   exec      (file, args, options) -> stdout      (default child_process.execFileSync)
+ *   totalmem  () => bytes | number                 (default os.totalmem)
+ *
+ * Never throws: any failure (missing ps, timeout, unreadable output) yields [].
+ */
+
+const os = require('node:os');
+const { execFileSync } = require('node:child_process');
+const { parsePs, parseWindowsProcesses } = require('../parse/processes.js');
+
+const TOP_N = 15;
+const WINDOWS_TIMEOUT_MS = 2500;
+const UNIX_TIMEOUT_MS = 2000;
+const MAX_BUFFER = 4 * 1024 * 1024;
+
+const WINDOWS_COMMAND =
+  'Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 Id,ProcessName,CPU,WorkingSet64 | ConvertTo-Json -Compress';
+const WINDOWS_ARGS = ['-NoProfile', '-Command', WINDOWS_COMMAND];
+const UNIX_ARGS = ['-eo', 'pid,ppid,user,pcpu,pmem,rss,etime,args', '-r'];
+
+function defaultExec(file, args, options) {
+  return execFileSync(file, args, options);
+}
+
+function createProcessCollector(opts = {}) {
+  const platform = opts.platform || process.platform;
+  const exec = typeof opts.exec === 'function' ? opts.exec : defaultExec;
+  const totalmem = opts.totalmem !== undefined ? opts.totalmem : os.totalmem;
+
+  function collectUnix() {
+    const stdout = exec('ps', UNIX_ARGS.slice(), {
+      timeout: UNIX_TIMEOUT_MS,
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: MAX_BUFFER,
+    });
+    // Already roughly sorted by ps -r; sort explicitly so the contract holds
+    // regardless of ps flavour or ps output changes.
+    return parsePs(stdout)
+      .sort((a, b) => (Number(b.cpuPct) || 0) - (Number(a.cpuPct) || 0))
+      .slice(0, TOP_N);
+  }
+
+  function resolveTotalBytes() {
+    try {
+      const value = typeof totalmem === 'function' ? totalmem() : totalmem;
+      const bytes = Number(value);
+      return Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function collectWindows() {
+    const stdout = exec('powershell', WINDOWS_ARGS.slice(), {
+      timeout: WINDOWS_TIMEOUT_MS,
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: MAX_BUFFER,
+    });
+    const list = parseWindowsProcesses(stdout);
+    const totalBytes = resolveTotalBytes();
+    if (!(totalBytes > 0)) return list.slice(0, TOP_N);
+    // Get-Process has no percentage columns; memory share of physical RAM is
+    // derived here when the total is known. PowerShell already ordered the
+    // rows by CPU time and capped them, so keep that order.
+    return list.slice(0, TOP_N).map((p) => {
+      const pct = (p.rssBytes / totalBytes) * 100;
+      return { ...p, memPct: Math.round(pct * 100) / 100 };
+    });
+  }
+
+  function collect() {
+    try {
+      if (platform === 'win32') return collectWindows();
+      return collectUnix();
+    } catch {
+      return [];
+    }
+  }
+
+  return { collect };
+}
+
+module.exports = {
+  createProcessCollector,
+  TOP_N,
+  WINDOWS_COMMAND,
+  WINDOWS_ARGS,
+  WINDOWS_TIMEOUT_MS,
+  UNIX_ARGS,
+  UNIX_TIMEOUT_MS,
+};
+
+};
+
+__modules["parse/processes.js"] = function (module, exports, require) {
+'use strict';
+
+/**
+ * Process list parsers.
+ *
+ * Pure functions: fixture text (or already-decoded JSON) in, snapshot-shaped
+ * process objects out. Nothing here touches the host OS.
+ *
+ * Process shape (docs/SPEC.md §6):
+ *   { pid, ppid, user, name, command, cpuPct, memPct, rssBytes, elapsed }
+ */
+
+function stripBom(text) {
+  let out = String(text);
+  while (out.length > 0 && out.charCodeAt(0) === 0xfeff) out = out.slice(1);
+  return out;
+}
+
+function toText(input) {
+  if (input == null) return '';
+  if (Buffer.isBuffer(input)) return stripBom(input.toString('utf8'));
+  return stripBom(String(input));
+}
+
+function toFiniteNumber(raw, fallback) {
+  if (raw == null || raw === '') return fallback;
+  const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Derive a short display name from a full command line: the basename of the
+ * first token. Kernel threads shown as "[kthreadd]" or "[kworker/0:1]" lose
+ * their brackets; trailing colons from titles like "nginx:" are trimmed.
+ */
+function processNameFromCommand(command) {
+  const text = String(command == null ? '' : command).trim();
+  if (!text) return '';
+  const token = text.split(/\s+/)[0];
+  if (token.length >= 2 && token[0] === '[' && token[token.length - 1] === ']') {
+    return token.slice(1, -1);
+  }
+  const cleaned = token.replace(/\/+$/, '');
+  const slash = cleaned.lastIndexOf('/');
+  const base = (slash >= 0 ? cleaned.slice(slash + 1) : cleaned).replace(/:+$/, '');
+  return base || token.replace(/:+$/, '') || token;
+}
+
+// pid, ppid, user, pcpu, pmem, rss, etime, args (args may be empty; pid/ppid/user/... are numeric)
+const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+([+-]?[\d.,]+)\s+([+-]?[\d.,]+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/;
+
+/**
+ * Parse output of `ps -eo pid,ppid,user,pcpu,pmem,rss,etime,args` (with or
+ * without `-r`). The header row and any separator lines are skipped. Lines
+ * that do not start a new row are treated as wrapped continuations of the
+ * previous command when a process has already been seen.
+ *
+ * @param {string|Buffer} text
+ * @returns {Array<object>}
+ */
+function parsePs(text) {
+  const raw = toText(text);
+  if (!raw.trim()) return [];
+
+  const out = [];
+  const lines = raw.split(/\r?\n/);
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const m = PS_ROW.exec(line);
+    if (m) {
+      const pid = Number(m[1]);
+      const ppid = Number(m[2]);
+      const command = (m[8] || '').trim();
+      const rssKiB = Number(m[6]);
+      const cpuRaw = m[4].replace(/,/g, '.');
+      const memRaw = m[5].replace(/,/g, '.');
+      const cpuPct = toFiniteNumber(cpuRaw, 0);
+      const memPct = toFiniteNumber(memRaw, 0);
+      out.push({
+        pid: Number.isFinite(pid) ? pid : 0,
+        ppid: Number.isFinite(ppid) ? ppid : 0,
+        user: m[3],
+        name: processNameFromCommand(command),
+        command,
+        cpuPct: cpuPct < 0 ? 0 : cpuPct,
+        memPct: memPct < 0 ? 0 : memPct,
+        rssBytes: (Number.isFinite(rssKiB) && rssKiB > 0 ? rssKiB : 0) * 1024,
+        elapsed: m[7],
+      });
+      continue;
+    }
+    // Wrapped command line: append to the previous row's command.
+    if (out.length > 0) {
+      const prev = out[out.length - 1];
+      const extra = line.trim();
+      if (!extra) continue;
+      prev.command = prev.command ? `${prev.command} ${extra}` : extra;
+      if (!prev.name) prev.name = processNameFromCommand(prev.command);
+    }
+  }
+  return out;
+}
+
+function pickField(obj, names) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  for (const name of names) {
+    if (Object.prototype.hasOwnProperty.call(obj, name) && obj[name] !== undefined) {
+      return obj[name];
+    }
+  }
+  let lowered = null;
+  for (const name of names) {
+    if (!lowered) {
+      lowered = {};
+      for (const key of Object.keys(obj)) lowered[key.toLowerCase()] = obj[key];
+    }
+    const value = lowered[name.toLowerCase()];
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+function mapWindowsProcess(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const rawId = pickField(obj, ['Id', 'PID', 'ProcessId']);
+  const pid = toFiniteNumber(rawId, NaN);
+  if (!Number.isFinite(pid)) return null;
+  const rawName = pickField(obj, ['ProcessName', 'Name']);
+  const name = rawName == null ? '' : String(rawName);
+  const workingSet = toFiniteNumber(pickField(obj, ['WorkingSet64', 'WorkingSet']), 0);
+  return {
+    pid: Math.trunc(pid),
+    ppid: null,
+    user: null,
+    name,
+    command: name,
+    // Get-Process CPU is accumulated CPU seconds, not a percentage: leave null.
+    cpuPct: null,
+    memPct: null,
+    rssBytes: workingSet > 0 ? Math.round(workingSet) : 0,
+    elapsed: null,
+  };
+}
+
+/**
+ * Parse PowerShell output from
+ * `Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 Id,ProcessName,CPU,WorkingSet64 | ConvertTo-Json -Compress`.
+ *
+ * Tolerates a leading BOM, a JSON array or a single object, an empty string
+ * (no processes), an already-parsed value, and null CPU values. Unparseable
+ * input yields [].
+ *
+ * @param {string|Buffer|object|Array} textOrJson
+ * @returns {Array<object>}
+ */
+function parseWindowsProcesses(textOrJson) {
+  if (textOrJson == null) return [];
+  let data = textOrJson;
+  if (Buffer.isBuffer(data)) data = data.toString('utf8');
+  if (typeof data === 'string') {
+    const text = stripBom(data).trim();
+    if (!text) return [];
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return [];
+    }
+  }
+  if (data == null) return [];
+  const list = Array.isArray(data) ? data : [data];
+  const out = [];
+  for (const item of list) {
+    const mapped = mapWindowsProcess(item);
+    if (mapped) out.push(mapped);
+  }
+  return out;
+}
+
+// Image Name, PID, Session Name, Session#, Mem Usage ("12,345 K")
+const TASKLIST_ROW = /^\s*(.+?)\s+(\d+)\s+(.+?)\s+(\d+)\s+([\d.,]+)\s*K\s*$/;
+
+/**
+ * Parse the default table output of Windows `tasklist` as a fallback source
+ * of process names, pids and resident memory. CPU and memory percentages are
+ * not available from tasklist and stay null.
+ *
+ * @param {string|Buffer} text
+ * @returns {Array<object>}
+ */
+function parseTasklist(text) {
+  const raw = toText(text);
+  if (!raw.trim()) return [];
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const m = TASKLIST_ROW.exec(line);
+    if (!m) continue;
+    const pid = toFiniteNumber(m[2], NaN);
+    if (!Number.isFinite(pid)) continue;
+    const image = m[1].trim();
+    const memDigits = m[5].replace(/[^\d]/g, '');
+    const memKiB = toFiniteNumber(memDigits, 0);
+    out.push({
+      pid: Math.trunc(pid),
+      ppid: null,
+      user: null,
+      name: image,
+      command: image,
+      cpuPct: null,
+      memPct: null,
+      rssBytes: memKiB > 0 ? memKiB * 1024 : 0,
+      elapsed: null,
+    });
+  }
+  return out;
+}
+
+module.exports = {
+  parsePs,
+  parseWindowsProcesses,
+  parseTasklist,
+  processNameFromCommand,
+};
+
+};
+
 __modules["server.js"] = function (module, exports, require) {
 // mothlight runtime: sampling loop + HTTP/SSE server + token gate. See docs/SPEC.md §5, §6, §8.
 
