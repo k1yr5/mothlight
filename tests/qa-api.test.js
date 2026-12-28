@@ -389,6 +389,35 @@ async function get(base, p, opts) {
   return fetch(base + p, Object.assign({ redirect: 'manual' }, opts || {}));
 }
 
+// Raw HTTP GET with full control over headers (fetch forbids overriding Host).
+function rawGet(port, p, headers) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: p, headers: headers || {} }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (d) => (body += d));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// Opens an SSE request and resolves on response headers, keeping the socket open for cap tests.
+function openSseHold(port, p) {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port, path: p, agent: false }, (res) => {
+      res.on('data', () => {});
+      res.on('error', () => {});
+      resolve({ status: res.statusCode, headers: res.headers, res, req });
+    });
+    req.on('error', (err) => {
+      if (err && err.code === 'ECONNRESET') resolve({ status: 0, headers: {}, res: null, req });
+      else reject(err);
+    });
+  });
+}
+
 // Raw SSE reader: collects bytes for ms milliseconds then destroys the socket.
 function readSse(port, p, ms, headers) {
   return new Promise((resolve, reject) => {
@@ -985,6 +1014,154 @@ test('port in use: exits nonzero with a clear message instead of hanging', { ski
   }
 });
 
+test('Host guard (loopback, no token) rejects foreign Host headers; token mode skips the guard', { skip: SKIP_BUNDLE }, async () => {
+  const srv = await startServer(['--demo', '--no-open', '--port', '0']);
+  try {
+    await sleep(150);
+    const badHosts = [
+      'evil.example',
+      `evil.example:${srv.port}`,
+      '192.168.1.20',
+      'localhost.evil.example',
+      '127.0.0.1.evil.example',
+      'notlocalhost',
+    ];
+    for (const host of badHosts) {
+      const api = await rawGet(srv.port, '/api/snapshot', { Host: host });
+      assert.equal(api.status, 403, `Host ${host}: /api/snapshot is 403`);
+      assert.match(api.headers['content-type'] || '', /^application\/json/, `Host ${host}: 403 API body is JSON`);
+      const body = JSON.parse(api.body);
+      assert.ok(isStr(body.error) && body.error.length > 0, `Host ${host}: 403 JSON carries { error }`);
+      assert.ok(!/kestrel|readOnly|hostname|insights/.test(api.body), `Host ${host}: 403 does not leak snapshot data`);
+      assert.equal(api.headers['x-content-type-options'], 'nosniff', `Host ${host}: nosniff on 403 JSON`);
+      assert.equal(api.headers['content-security-policy'], CSP, `Host ${host}: CSP on 403 JSON`);
+      assert.equal(api.headers['access-control-allow-origin'], undefined, `Host ${host}: no CORS header on 403`);
+
+      const page = await rawGet(srv.port, '/', { Host: host });
+      assert.equal(page.status, 403, `Host ${host}: / is 403`);
+      assert.match(page.headers['content-type'] || '', /^text\/plain/, `Host ${host}: 403 page is text/plain`);
+      assert.ok(!/<html/i.test(page.body), `Host ${host}: 403 page is not the app shell`);
+
+      const asset = await rawGet(srv.port, '/assets/app.js', { Host: host });
+      assert.equal(asset.status, 403, `Host ${host}: bundled assets are not served under a foreign Host`);
+    }
+    const goodHosts = [
+      'localhost:' + srv.port,
+      'LOCALHOST:' + srv.port,
+      'app.localhost:' + srv.port,
+      'a.b.localhost',
+      '127.0.0.1:' + srv.port,
+      '127.0.0.2:' + srv.port,
+      '[::1]:' + srv.port,
+      os.hostname(),
+    ];
+    for (const host of goodHosts) {
+      const r = await rawGet(srv.port, '/api/healthz', { Host: host });
+      assert.equal(r.status, 200, `Host ${host}: allowed on /api/healthz`);
+      assert.equal(JSON.parse(r.body).ok, true, `Host ${host}: healthz body`);
+    }
+  } finally {
+    await srv.stop();
+  }
+
+  const tok = await startServer(['--demo', '--no-open', '--port', '0', '--token', 'host-guard-secret']);
+  try {
+    await sleep(150);
+    const no = await rawGet(tok.port, '/api/snapshot', { Host: 'evil.example' });
+    assert.equal(no.status, 401, 'token mode: foreign Host without a token is 401, not 403');
+    assert.deepEqual(JSON.parse(no.body), { error: 'A token is required.' });
+    const yes = await rawGet(tok.port, '/api/healthz', {
+      Host: 'evil.example',
+      'X-Mothlight-Token': 'host-guard-secret',
+    });
+    assert.equal(yes.status, 200, 'token mode: foreign Host with a valid token is served');
+  } finally {
+    await tok.stop();
+  }
+});
+
+test('SSE client cap: 24 live streams accepted, 25th gets 503 + Retry-After: 5, closing one frees a slot', { skip: SKIP_BUNDLE }, async () => {
+  const srv = await startServer(['--demo', '--no-open', '--port', '0', '--interval', '500']);
+  const streams = [];
+  try {
+    await sleep(150);
+    for (let i = 0; i < 24; i++) {
+      const s = await openSseHold(srv.port, '/api/stream');
+      streams.push(s);
+      assert.equal(s.status, 200, `stream ${i + 1}/24 accepted with 200`);
+      assert.match(String(s.headers['content-type'] || ''), /^text\/event-stream/);
+      assert.equal(s.headers['x-accel-buffering'], 'no');
+    }
+    const over = await get(srv.base, '/api/stream');
+    try {
+      assert.equal(over.status, 503, '25th concurrent stream is refused with 503');
+      assert.match(over.headers.get('content-type') || '', /^application\/json/);
+      assert.equal(over.headers.get('retry-after'), '5', '503 carries Retry-After: 5');
+      assertSecurityHeaders(over, '503 /api/stream');
+      const body = await over.json();
+      assert.ok(isStr(body.error) && body.error.length > 0, '503 JSON carries { error }');
+    } finally {
+      if (over.body && !over.bodyUsed) await over.body.cancel().catch(() => {});
+    }
+
+    const health = await get(srv.base, '/api/healthz');
+    assert.equal(health.status, 200, '/api/healthz still answers while SSE slots are full');
+
+    // Closing one stream frees exactly one slot.
+    streams[0].req.destroy();
+    streams[0].res.destroy();
+    streams.shift();
+    let reconnected = null;
+    for (let i = 0; i < 25 && !reconnected; i++) {
+      await sleep(80);
+      const s = await openSseHold(srv.port, '/api/stream');
+      if (s.status === 200) {
+        reconnected = s;
+        streams.push(s);
+      } else {
+        s.req.destroy();
+        s.res.destroy();
+      }
+    }
+    assert.ok(reconnected, 'closing one stream frees a slot for a new stream');
+
+    const again = await get(srv.base, '/api/stream');
+    try {
+      assert.equal(again.status, 503, 'the cap holds at 24 again after the freed slot is reused');
+    } finally {
+      if (again.body && !again.bodyUsed) await again.body.cancel().catch(() => {});
+    }
+  } finally {
+    for (const s of streams) {
+      try {
+        s.req.destroy();
+        s.res.destroy();
+      } catch (_) {
+        /* already closed */
+      }
+    }
+    let fresh = null;
+    for (let i = 0; i < 25 && !fresh; i++) {
+      await sleep(80);
+      const s = await openSseHold(srv.port, '/api/stream');
+      if (s.status === 200) fresh = s;
+      else {
+        s.req.destroy();
+        s.res.destroy();
+      }
+    }
+    try {
+      assert.ok(fresh, 'after every stream closes a fresh stream is accepted');
+    } finally {
+      if (fresh) {
+        fresh.req.destroy();
+        fresh.res.destroy();
+      }
+      await srv.stop();
+    }
+  }
+});
+
 test('SIGINT/SIGTERM shuts down cleanly with exit code 0 (TODO: verify heartbeat `: ping` every 15s in a long probe)', { skip: true }, async () => {
   // Heartbeat requires holding an SSE connection for >15s which is too slow for the default suite;
   // the qa-api shift probe script checks it manually and records the result in research/mothlight/qa-api.md.
@@ -1050,6 +1227,74 @@ test('non-GET requests to an unknown /api/* path return 404 JSON, not 405', { sk
     }
   } finally {
     await srv.stop();
+  }
+});
+
+// Regression (f3f1756): structured JSON access lines (status >= 500) and docker json-file wrapped
+// lines must be classified through the real bundle and surface in GET /api/logs?level=error.
+test('live log tail: JSON access statuses and docker-wrapped lines are classified and filterable over HTTP', { skip: SKIP_BUNDLE }, async () => {
+  const dir = tmpDir();
+  const appLog = path.join(dir, 'app-json.log');
+  const dockerLog = path.join(dir, 'web-json.log');
+  const accessLog = path.join(dir, 'access.log');
+  fs.writeFileSync(appLog, [
+    JSON.stringify({ time: '2026-12-28T10:00:00Z', level: 'info', msg: 'booting' }),
+    JSON.stringify({ time: '2026-12-28T10:00:01Z', level: 'error', msg: 'boom 502 upstream' }),
+    JSON.stringify({ time: '2026-12-28T10:00:02Z', method: 'GET', path: '/orders', status: 503, duration_ms: 42 }),
+    JSON.stringify({ time: '2026-12-28T10:00:03Z', method: 'GET', path: '/health', status: 200 }),
+    JSON.stringify({ time: '2026-12-28T10:00:04Z', level: 'warn', message: 'slow query', severity: 'warn' }),
+  ].join('\n') + '\n');
+  fs.writeFileSync(dockerLog, [
+    JSON.stringify({ log: JSON.stringify({ level: 'error', msg: 'docker wrapped failure', status: 500 }) + '\n', stream: 'stderr', time: '2026-12-28T10:00:05Z' }),
+    JSON.stringify({ log: 'plain docker line with error keyword\n', stream: 'stdout', time: '2026-12-28T10:00:06Z' }),
+  ].join('\n') + '\n');
+  fs.writeFileSync(accessLog, [
+    '10.0.0.1 - - [28/Dec/2026:10:00:07 +0000] "POST /api/pay HTTP/1.1" 502 157 "-" "curl/8"',
+    '10.0.0.1 - - [28/Dec/2026:10:00:08 +0000] "GET /health HTTP/1.1" 200 12 "-" "curl/8"',
+  ].join('\n') + '\n');
+  const srv = await startServer(['--no-open', '--port', '0', '--interval', '500', '--logs', `${appLog},${dockerLog},${accessLog}`]);
+  try {
+    let all = null;
+    for (let i = 0; i < 20; i++) {
+      await sleep(300);
+      all = await (await get(srv.base, '/api/logs')).json();
+      if (all.lines.length >= 9) break;
+    }
+    assert.equal(all.lines.length, 9, 'all nine seeded lines are ingested');
+    for (const l of all.lines) assertLogLine(l);
+    assert.equal(all.lines.length, all.total, 'total equals lines when all lines fit the default limit');
+    const byText = (needle) => all.lines.find((l) => l.text.includes(needle));
+    assert.equal(byText('booting').level, 'info', 'info JSON line');
+    assert.equal(byText('boom 502 upstream').level, 'error', 'explicit error level');
+    assert.equal(byText('path=/orders').level, 'error', 'JSON access status 503 is classified error');
+    assert.equal(byText('path=/health').level, 'info', 'JSON access status 200 is classified info');
+    assert.equal(byText('slow query').level, 'warn', 'explicit warn level');
+    assert.equal(byText('docker wrapped failure').level, 'error', 'docker-wrapped JSON error is flattened and classified');
+    assert.ok(byText('docker wrapped failure').text.includes('status=500'), 'docker-wrapped message is flattened into text');
+    assert.equal(byText('plain docker line with error keyword').level, 'error', 'plain docker stderr/keyword line is error');
+    assert.equal(byText('POST /api/pay').level, 'error', 'nginx access 502 is error');
+    assert.equal(byText('GET /health HTTP/1.1" 200').level, 'info', 'nginx access 200 is info');
+
+    const errs = await (await get(srv.base, '/api/logs?level=error')).json();
+    assert.equal(errs.lines.length, 5, 'level=error returns exactly the 5 error lines');
+    assert.equal(errs.total, 5, 'filtered total counts all error matches');
+    assert.ok(errs.lines.every((l) => l.level === 'error'), 'level=error exact');
+    assert.ok(errs.lines.some((l) => l.text.includes('boom 502 upstream')), 'explicit error present');
+    assert.ok(errs.lines.some((l) => l.text.includes('path=/orders')), 'status 503 access line present');
+    assert.ok(errs.lines.some((l) => l.text.includes('docker wrapped failure')), 'docker-wrapped error present');
+    assert.ok(errs.lines.some((l) => l.text.includes('POST /api/pay')), 'nginx 502 present');
+    const warns = await (await get(srv.base, '/api/logs?level=warn')).json();
+    assert.equal(warns.lines.length, 1, 'level=warn returns the one warn line');
+    const info = await (await get(srv.base, '/api/logs?level=info')).json();
+    assert.equal(info.lines.length, 3, 'level=info returns the three info lines');
+    const q = await (await get(srv.base, '/api/logs?q=502')).json();
+    assert.equal(q.lines.length, 2, 'q=502 matches explicit error text and nginx 502 access line');
+    const snap = await (await get(srv.base, '/api/snapshot')).json();
+    assert.equal(snap.logs.sources.length, 3, 'three followed sources listed');
+    assert.equal(snap.logs.sources.reduce((a, s) => a + s.errorCount, 0), 5, 'source error counters agree with level=error');
+  } finally {
+    await srv.stop();
+    rmDir(dir);
   }
 });
 
