@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security issue
+    url: https://github.com/k1yr5/mothlight/security/advisories/new
+    about: Report a vulnerability privately instead of opening a public issue.
+  - name: Usage, flags and troubleshooting
+    url: https://github.com/k1yr5/mothlight/blob/main/docs/USAGE.md
+    about: Every flag and environment variable, remote mode, SSH tunnels, reverse proxies and permissions.
+  - name: Frequently asked questions
+    url: https://github.com/k1yr5/mothlight/blob/main/docs/FAQ.md
+    about: Short, honest answers about safety, storage, platforms and uninstalling.

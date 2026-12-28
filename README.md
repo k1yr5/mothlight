@@ -1,11 +1,51 @@
+<img src="docs/assets/hero.png" alt="mothlight: a small moth circling a warm lamp above a quiet server rack at night" width="100%">
+
 # mothlight
 
-**Hold a light up to your server.** A single-file, zero-dependency window into live logs,
-listening ports and connections, CPU / memory / disks / network, processes and SQLite databases —
-read-only, localhost by default, no accounts, no cloud.
+**Hold a light up to your server.**
 
-> v0.1.0 is being built in the open. The engineering contract lives in [`docs/SPEC.md`](docs/SPEC.md).
-> Until the first release tag, expect rough edges.
+mothlight is one file you copy to a machine and run with Node.js. It opens a calm page that shows what the server is doing right now — live logs, listening ports and connections, CPU, memory, disks and network traffic, processes, and SQLite databases — and then says plainly whether anything is wrong and where to look. Nothing to install, nothing to configure, nothing written down.
+
+![License: MIT](https://img.shields.io/badge/license-MIT-84BE8F?style=flat)
+![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D%2022.5-84BE8F?style=flat)
+![Dependencies: 0](https://img.shields.io/badge/dependencies-0-84BE8F?style=flat)
+![Single file](https://img.shields.io/badge/single%20file-mothlight.js-F2B13C?style=flat)
+![Read-only](https://img.shields.io/badge/read--only-yes-F2B13C?style=flat)
+
+## Why mothlight
+
+Watching a server shouldn't need an installed daemon, a metrics database and an account. It should need one file and one page, and give you plain answers.
+
+mothlight is read-only. It listens on `127.0.0.1` by default. It has zero npm dependencies, no telemetry, no sign-up and no cloud. You copy `mothlight.js` to the host, run it, look, and press Ctrl+C. When you no longer want it, delete the file.
+
+## What you see
+
+mothlight opens on **Pulse**, with a short list of observations at the top and the numbers behind them. Everything else is one click away.
+
+- **Pulse** — CPU usage overall and per core, memory and swap, load average, uptime, disks, temperatures, and live sparklines for CPU, memory and network traffic. Above the numbers sits a short list of plain-language observations built from fixed thresholds: a disk filling up, a public port you may not have meant to open, errors piling up in one log, a SQLite WAL file that has grown large.
+- **Logs** — follows your log files from the end and keeps going through rotation and truncation. It understands JSON lines, Docker `-json.log` files, nginx error and access lines, syslog priority and plain keyword levels. Filter by level or source, search the text, and watch error and warning counts move.
+- **Network** — every interface with its addresses and current receive/transmit rates, all listening TCP and UDP sockets with the owning process and PID, whether each is reachable from outside the machine, a summary of TCP connections, and the remote peers with the most connections.
+- **Processes** — the top 15 processes by CPU: PID, parent, user, name, command, CPU %, memory %, resident memory and elapsed time.
+- **Databases** — each SQLite file opened read-only: file size, WAL and shared-memory sizes, page size and count, free pages, and every table with its row count and column count.
+
+## Screenshots
+
+Real captures of `node mothlight.js --demo` against the simulated host `kestrel-vps`.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/desktop-pulse.png" alt="Pulse view: status tiles, observations and sparklines"></td>
+    <td width="50%"><img src="docs/screenshots/desktop-logs.png" alt="Logs view: live lines with level and source filters"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/desktop-network.png" alt="Network view: interfaces, listening ports and connections"></td>
+    <td><img src="docs/screenshots/desktop-processes.png" alt="Processes view: top processes by CPU"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/desktop-databases.png" alt="Databases view: SQLite files, sizes and tables"></td>
+    <td><img src="docs/screenshots/mobile-pulse.png" alt="Pulse view on a phone-sized screen"></td>
+  </tr>
+</table>
 
 ## Try it
 
@@ -13,17 +53,71 @@ read-only, localhost by default, no accounts, no cloud.
 git clone https://github.com/k1yr5/mothlight.git
 cd mothlight
 node mothlight.js --demo
-# open http://127.0.0.1:4280
 ```
 
-On a real server, copy the single file and point it at what you want to watch:
+Then open <http://127.0.0.1:4280>. You need Node.js 22.5 or newer; there is nothing to install.
+
+`--demo` runs a simulated server named `kestrel-vps`: three fictional log sources, two SQLite files, a disk that slowly fills, a public database port and occasional 502s. It never touches your real logs, processes, sockets or databases, so you can look around freely. In an interactive terminal the browser opens for you; pass `--no-open` to stop that.
+
+## Use it on a server
+
+Copy the single file — that is the whole install:
 
 ```bash
-scp mothlight.js you@server:/tmp/ && ssh you@server 'node /tmp/mothlight.js --logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite'
+scp mothlight.js you@server:/tmp/mothlight.js
+ssh you@server 'node /tmp/mothlight.js \
+  --logs /var/log/nginx/error.log,/var/log/nginx/access.log \
+  --db /srv/app/data/shop.sqlite \
+  --port 4280'
 ```
 
-Requires Node.js 22.5 or newer. Nothing to install.
+Then, from your laptop, open a tunnel and browse <http://127.0.0.1:4280>:
+
+```bash
+ssh -L 4280:127.0.0.1:4280 you@server
+```
+
+mothlight keeps listening on the server's own loopback address; the tunnel carries it to you. Without `--logs`, mothlight follows the usual log files that exist on the machine (`/var/log/syslog`, `/var/log/messages`, `/var/log/auth.log`, `/var/log/nginx/error.log`, `/var/log/nginx/access.log`). Without `--db`, it reads no databases.
+
+If you would rather reach it directly, bind to a public address with a token:
+
+```bash
+node mothlight.js --host 0.0.0.0 --token "$(openssl rand -hex 16)"
+```
+
+Any non-loopback bind requires a token. If you don't pass `--token`, mothlight creates one and prints the full URL in its banner. The page itself is plain HTTP, so in remote mode put it behind a TLS reverse proxy or an SSH tunnel — [docs/USAGE.md](docs/USAGE.md) has an nginx example.
+
+Docker and a systemd unit are arriving with the packaging work; the intended snippets are in [docs/USAGE.md](docs/USAGE.md#once-packaging-lands).
+
+## What it does not do
+
+- **Not an APM.** No traces, no request metrics, no service maps, no 30-day charts.
+- **No alerts or notifications.** mothlight does not page you, email you or send webhooks. It shows you what is true right now and lets you decide.
+- **No long-term storage.** Sparklines come from a small ring of samples in memory (150 by default). Quit, and it's gone. Nothing is written to disk.
+- **No AI.** The observations come from a fixed list of rules with plain thresholds in `src/insights.js`. The same snapshot always produces the same list.
+- **Read-only.** It never edits logs or databases, never changes configuration, never restarts a process. SQLite files are opened read-only.
+- **Not a security scanner.** It tells you which ports are listening and which are reachable from outside the machine. It does not audit them, fingerprint services or check for vulnerabilities.
+
+## How it works
+
+| Layer | What it does |
+| --- | --- |
+| Collectors (`src/collectors/`) | Read system counters, sockets, processes, log files and SQLite headers on an interval (2 s by default). Pure parsers under `src/parse/` turn text into data. A failing collector never stops the others. |
+| Snapshot (`src/server.js`) | One JSON document per tick: system, network, processes, logs, databases, observations and the in-memory history ring. |
+| SSE (`GET /api/stream`) | Pushes each new snapshot and any new log lines to connected browsers. The page also exposes plain JSON endpoints: `/api/snapshot`, `/api/insights`, `/api/logs`. |
+| One page (`src/ui/`) | A single HTML page with its own CSS, JS and inline icons. No frameworks, no CDN, no external fonts or images. |
+| Single-file build (`scripts/build.mjs`) | Bundles `src/` into `mothlight.js` at the repo root. That file is the whole program. |
+
+## Docs
+
+- [Why mothlight](docs/WHY.md) — the thinking behind a small, quiet tool.
+- [Usage](docs/USAGE.md) — every flag and environment variable, remote mode, tunnels, reverse proxy, permissions, systemd and Docker.
+- [Insights](docs/INSIGHTS.md) — every observation rule, its thresholds and what to do about it.
+- [FAQ](docs/FAQ.md) — honest answers to the questions people actually ask.
+- [Security](docs/SECURITY.md) — the security posture in plain terms.
+- [Contributing](CONTRIBUTING.md) — how to help, and the rules that keep mothlight small.
+- [Changelog](CHANGELOG.md)
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

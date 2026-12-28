@@ -1,0 +1,296 @@
+# Using mothlight
+
+mothlight is one file and one command. This page covers every flag and environment variable, how to run it on a remote server without leaving the door open, what access it needs, and how to keep it running under systemd or Docker.
+
+- [Quick start](#quick-start)
+- [Command line](#command-line)
+- [Environment variables](#environment-variables)
+- [Examples](#examples)
+- [What it reads](#what-it-reads)
+- [Remote mode](#remote-mode)
+- [SSH tunnel](#ssh-tunnel)
+- [Reverse proxy](#reverse-proxy)
+- [Permissions](#permissions)
+- [Once packaging lands](#once-packaging-lands)
+- [HTTP endpoints](#http-endpoints)
+- [Exit codes](#exit-codes)
+
+## Quick start
+
+```bash
+node mothlight.js --demo                  # simulated host, nothing real is touched
+node mothlight.js                         # watch this machine, loopback only
+node mothlight.js --logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite
+```
+
+The single file is `mothlight.js` at the repository root. Copy it anywhere on the target machine; it needs Node.js 22.5 or newer and nothing else. `node src/cli.js` accepts the same options when you are working from a checkout.
+
+On start, mothlight prints a banner:
+
+```
+mothlight 0.1.0 — hold a light up to your server
+  local     http://127.0.0.1:4280
+  bind      127.0.0.1:4280
+  mode      live
+  logs      /var/log/nginx/error.log, /var/log/nginx/access.log
+  databases 1 SQLite file
+  security  loopback only (no token needed)
+  read-only · sampled every 2000 ms · Ctrl+C to stop
+```
+
+If the port is taken, mothlight says so and exits; pick another with `--port`, or pass `--port 0` to let the system choose a free one (the banner prints the real port).
+
+## Command line
+
+Value flags accept both `--flag value` and `--flag=value`. Options on the command line override environment variables.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--port <n>` | `4280` | HTTP port, `0`–`65535`. `0` picks a free port and prints the actual URL. |
+| `--host <addr>` | `127.0.0.1` | Bind address. Anything other than a loopback address requires a token. |
+| `--token <secret>` | none | Shared secret. When set it is enforced everywhere, including on loopback. If the bind address is not loopback and no token is given, one is created for you. |
+| `--demo` | off | Run the simulated host `kestrel-vps` from `src/demo.js`. No real logs, processes, sockets or databases are read. |
+| `--logs <paths>` | auto | Comma-separated log files to follow. Repeatable (`--logs a.log --logs b.log`). Alias: `--log`. |
+| `--db <paths>` | none | Comma-separated SQLite files to inspect read-only. Repeatable (`--db a.sqlite --db b.sqlite`). |
+| `--interval <ms>` | `2000` | Sampling interval in milliseconds, clamped to `500`–`60000`. |
+| `--history <n>` | `150` | Number of samples kept in memory for the sparklines, clamped to `10`–`2000`. |
+| `--open` / `--no-open` | auto | Open the browser on start. Auto opens only in an interactive terminal, and never when `CI` or `MOTHLIGHT_NO_OPEN` is set. |
+| `--json` | off | Collect one snapshot, print it as JSON to stdout and exit. No server, no browser. |
+| `--version`, `-v` | | Print `mothlight <version>` and exit. |
+| `--help`, `-h` | | Print the help text (all flags, examples, security note) and exit. |
+
+Notes:
+
+- `--interval` and `--history` clamp out-of-range numbers (for example `--interval 100` becomes `500`). A value that is not a whole number is an error.
+- Duplicate paths in `--logs` and `--db` are ignored.
+- An unknown flag, an unexpected positional argument, or a missing value prints an error and a short usage line to stderr, and exits with code `2`.
+- `--demo` ignores `--logs` and `--db`; the simulated host always has its own three log sources and two SQLite files.
+
+## Environment variables
+
+| Variable | Used for | Notes |
+| --- | --- | --- |
+| `MOTHLIGHT_PORT` | Same as `--port` | Must be a whole number `0`–`65535`; anything else is a usage error (exit `2`). Overridden by `--port`. |
+| `MOTHLIGHT_HOST` | Same as `--host` | Overridden by `--host`. |
+| `MOTHLIGHT_TOKEN` | Same as `--token` | Overridden by `--token`. Prefer this over the flag on shared machines, where command lines are visible in `ps`. |
+| `MOTHLIGHT_NO_OPEN` | Browser auto-open | Any non-empty value stops the browser from opening when `--open` / `--no-open` are not given. |
+| `CI` | Browser auto-open | Any non-empty value stops the browser from opening. |
+
+## Examples
+
+```bash
+# Look around with the simulated host
+node mothlight.js --demo --no-open
+
+# Follow two nginx logs and one application log, watching a SQLite database
+node mothlight.js \
+  --logs /var/log/nginx/error.log,/var/log/nginx/access.log,/srv/app/app.log \
+  --db /srv/app/data/shop.sqlite
+
+# Repeatable flags work the same way
+node mothlight.js --log /var/log/syslog --log /var/log/auth.log --db /srv/app/data/shop.sqlite --db /srv/app/data/sessions.sqlite
+
+# Sample every second and keep about ten minutes of sparklines
+node mothlight.js --interval 1000 --history 600
+
+# Pick a free port, don't open a browser
+node mothlight.js --port 0 --no-open
+
+# One snapshot as JSON for a script or a cron job
+node mothlight.js --json --logs /var/log/nginx/error.log | jq '.insights'
+
+# Demo snapshot, no server involved
+node mothlight.js --demo --json | jq '.system.mem'
+
+# Check the version or the options
+node mothlight.js --version
+node mothlight.js --help
+```
+
+`--json` prints the same snapshot object the page receives on every tick (see [HTTP endpoints](#http-endpoints)), with `insights` already evaluated. It is a good fit for `jq`, a cron mail, or a quick check from a script.
+
+## What it reads
+
+**Logs.** On Linux and macOS, when `--logs` is not given, mothlight follows whichever of these files exist: `/var/log/syslog`, `/var/log/messages`, `/var/log/auth.log`, `/var/log/nginx/error.log`, `/var/log/nginx/access.log`. On Windows there are no default log files; pass `--logs`. Each file is followed from its current end: the initial read is the last 64 KB, up to 200 lines. Following survives rotation and truncation. Lines are parsed for timestamps and levels — JSON lines, Docker `-json.log` files, nginx error and access lines, syslog priority, and a plain keyword fallback — and kept in a bounded in-memory buffer sent to the browser.
+
+**Databases.** Only files you list with `--db` are inspected. Each is opened read-only, and mothlight never creates a file that does not exist. It reads the page size, page count and free-page count, lists the application tables (`sqlite_%` internal tables are skipped), and for each table reads the column count and `SELECT COUNT(*)`. The connection is closed straight away. A file that is missing, locked or unreadable is shown with `ok: false` and the reason, and the rest keep working.
+
+**Everything else.** CPU, memory, swap, load, uptime, disks and temperatures; interfaces with receive/transmit rates; listening sockets and TCP connections; the top 15 processes by CPU. A collector that fails on your platform keeps its previous data and reports the error in the snapshot's `errors` list instead of crashing the server. Fields a platform cannot provide are `null` and are shown as "—".
+
+## Remote mode
+
+mothlight sends the page over plain HTTP and has no TLS of its own. That is fine, because by default it only listens on `127.0.0.1` and nothing outside the machine can reach it. There are two ways to look from somewhere else: keep the loopback bind and carry it over SSH, or bind a reachable address with a token and put TLS in front of it.
+
+Binding to any non-loopback address turns on the token requirement. If you don't pass one, mothlight creates a random token and prints the full URL, token included, in the banner:
+
+```bash
+node mothlight.js --host 0.0.0.0
+# local     http://127.0.0.1:4280?token=...   (shown with the token it created)
+```
+
+To choose your own token, use a long random value without shell-special characters:
+
+```bash
+node mothlight.js --host 0.0.0.0 --token "$(openssl rand -hex 16)"
+```
+
+or keep it out of the process list with `MOTHLIGHT_TOKEN`. When a token is set, it is required even on loopback.
+
+How the token is accepted, once, when you open the page:
+
+- Open `http://host:4280/?token=<secret>`. mothlight sets an HttpOnly, SameSite=Strict cookie named `ml_token` for 30 days and redirects to the same URL without the token.
+- For scripts, send `X-Mothlight-Token: <secret>` or `Authorization: Bearer <secret>` on API requests.
+- Requests without a valid token get `401` (a JSON error for `/api/*`, a small page with a token form for `/`). Your browser will already have the cookie after the first visit.
+
+Anyone who can open the page sees log lines, process names and database table names, so treat the token like a password to your logs. Also remember:
+
+- No TLS is built in. Do not leave `--host 0.0.0.0` on an untrusted network without a TLS reverse proxy or a firewall in front of it.
+- There is no CORS support: the page must be served from the same origin that serves the API.
+
+## SSH tunnel
+
+The simplest safe setup, and the one we recommend. On the server, leave the default loopback bind:
+
+```bash
+node mothlight.js --no-open --logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite
+```
+
+On your own machine:
+
+```bash
+ssh -N -L 4280:127.0.0.1:4280 you@server
+```
+
+Then open <http://127.0.0.1:4280> in your browser. Everything travels inside SSH; there is nothing new to expose, no certificate to manage and no token to remember. If port 4280 is busy locally, use another local port: `-L 9000:127.0.0.1:4280`, then open <http://127.0.0.1:9000>. If you run mothlight on a different remote port with `--port`, use it on the right-hand side of the tunnel.
+
+## Reverse proxy
+
+If you want a stable address such as `https://watch.example.com` with a real certificate, keep mothlight on loopback with a token and let a reverse proxy terminate TLS. Because the page and the API are same-origin, the proxy just forwards everything to `127.0.0.1:4280`. The one thing to get right is response buffering: the page uses Server-Sent Events, so the proxy must pass events through as they arrive. mothlight sends `X-Accel-Buffering: no` to help with that.
+
+Run mothlight:
+
+```bash
+MOTHLIGHT_TOKEN="$(openssl rand -hex 16)" node mothlight.js --no-open --host 127.0.0.1 --port 4280
+```
+
+nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name watch.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/watch.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/watch.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:4280;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+    }
+}
+```
+
+Caddy takes care of the certificate and streams responses without extra configuration:
+
+```caddyfile
+watch.example.com {
+    reverse_proxy 127.0.0.1:4280
+}
+```
+
+Open `https://watch.example.com/?token=<your token>` once. The token is exchanged for the cookie, the address bar is cleaned, and from then on the address alone is enough. Keep the token out of access logs where you can: some proxies log query strings by default.
+
+Whichever route you choose, put the proxy in front of mothlight rather than beside it, and don't expose the mothlight port directly as well.
+
+## Permissions
+
+mothlight needs no special privileges and never needs root to run.
+
+- **Logs:** read access to each file you pass with `--logs` (or to the default ones it picks up). On Debian and Ubuntu, `/var/log/nginx` is often readable only by `www-data` and group `adm`; either run mothlight as a user in the right group, add a small group-readable ACL, or run `--logs` against files you can read.
+- **Databases:** read access to the SQLite file and to its directory, so the sibling `-wal` and `-shm` files can be read when the database is in WAL mode. No write permission is needed or used; the file is opened read-only. If it cannot be opened that way, the database is listed as unavailable with the reason rather than opened writable.
+- **Listening sockets:** on Linux, `ss -tulpn` shows which process owns a socket only when your user can see that process's file descriptors. As an unprivileged user you will see every port, but the process name may be missing for sockets owned by other users; running as root fills those in. Addresses and ports are always shown.
+- **Processes:** `ps` shows the command lines of other users' processes on most systems; on hardened setups with `hidepid` you will only see your own. That is the system's rule, and mothlight reports what it is given.
+- **Nothing else:** no writing to disk, no outbound connections, no systemd or Docker socket access, no kernel modules, no extra capabilities.
+
+On Windows, processes come from PowerShell's `Get-Process`, listening sockets and connections from `netstat -ano`. CPU percentage per process may not be available there and is shown as "—".
+
+## Once packaging lands
+
+Docker and systemd files are being prepared under `packaging/` and a `Dockerfile` at the repository root. They are not part of v0.1.0 yet. The snippets below show how they are meant to be used; when the files land, prefer what they actually contain.
+
+### Docker (when the Dockerfile lands)
+
+Build from a checkout and run with logs and databases mounted read-only, publishing the port on loopback only:
+
+```bash
+docker build -t mothlight .
+docker run --rm \
+  -p 127.0.0.1:4280:4280 \
+  -v /var/log/nginx:/host/logs/nginx:ro \
+  -v /srv/app/data:/host/data:ro \
+  mothlight --no-open --logs /host/logs/nginx/error.log --db /host/data/shop.sqlite
+```
+
+Flags after the image name are passed to mothlight. The container sees host paths only through the mounted directories, so always name the paths as they appear inside the container (`/host/...` above). To look from another machine, keep `-p 127.0.0.1:4280:4280` and use an SSH tunnel, or publish `-p 4280:4280` with `--host 0.0.0.0 --token ...` and a TLS proxy in front.
+
+### systemd (when the unit lands)
+
+The unit is expected at `packaging/mothlight.service` and to read its options from `/etc/mothlight/mothlight.env`. A copy of the intended unit, for reference:
+
+```ini
+[Unit]
+Description=mothlight - read-only view of this server
+Documentation=https://github.com/k1yr5/mothlight
+After=network.target
+
+[Service]
+Type=simple
+User=mothlight
+Group=mothlight
+EnvironmentFile=/etc/mothlight/mothlight.env
+ExecStart=/usr/bin/node /usr/local/bin/mothlight.js --no-open --host 127.0.0.1 --port 4280
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+with `/etc/mothlight/mothlight.env` along these lines:
+
+```bash
+MOTHLIGHT_HOST=127.0.0.1
+MOTHLIGHT_PORT=4280
+MOTHLIGHT_TOKEN=paste-a-long-random-token-here
+```
+
+The shipped unit may differ in details; read it before installing. Put extra options such as `--logs` and `--db` directly in `ExecStart` — either in a copy of the unit or in a drop-in created with `systemctl edit mothlight` — without editing `/usr/local/bin/mothlight.js`. `ProtectSystem=strict` makes the whole filesystem read-only for the service, which costs mothlight nothing since it never writes. `ProtectHome=true` hides `/home`, `/root` and `/run/user`; if the files you watch live there, set `ProtectHome=false` in the drop-in. Then open an SSH tunnel to `127.0.0.1:4280` as described above.
+
+## HTTP endpoints
+
+The page uses these, and they are handy from scripts. All of them are same-origin and carry the token requirements described under [Remote mode](#remote-mode).
+
+| Endpoint | Returns |
+| --- | --- |
+| `GET /` | The page. |
+| `GET /api/healthz` | `{ "ok": true, "name": "mothlight", "version": "0.1.0" }`. |
+| `GET /api/snapshot` | The latest snapshot: `meta`, `system`, `network`, `processes`, `logs`, `dbs`, `insights`, `history`, `errors`. |
+| `GET /api/insights` | `{ "insights": [ ... ] }`, the current observations, sorted by severity then id. |
+| `GET /api/logs` | `{ "lines": [ ... ], "total": n }`, newest last. Query: `limit` (default 300, max 2000), `level` (exact: `error`, `warn`, `info`, `debug`, `plain`), `source` (exact source id), `q` (case-insensitive substring of the text). |
+| `GET /api/stream` | Server-Sent Events. On connect: the last few hundred log lines as `event: logs`, then `event: snapshot`; then a `logs` event whenever new lines arrive and a `snapshot` event every tick. `: ping` comments keep the connection alive. |
+
+Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, a restrictive `Permissions-Policy` and a Content-Security-Policy that allows only the page's own assets. There are no CORS headers, no directory listing and no file serving beyond the page's own bundled assets.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Clean shutdown on Ctrl+C or `SIGTERM`; also `--help`, `--version` and `--json`. |
+| `1` | Could not start: for example the port is already in use, binding was not permitted, or the address is not available. The reason is printed to stderr. |
+| `2` | Bad usage: unknown option, missing value, or an invalid environment variable. |

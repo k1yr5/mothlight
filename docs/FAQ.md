@@ -1,0 +1,77 @@
+# Frequently asked questions
+
+Short, honest answers. If something here turns out to be wrong, open an issue and it gets fixed.
+
+### Is it safe to expose mothlight to the internet?
+
+Not directly, no. By default it listens only on `127.0.0.1:4280`, so nothing outside the machine can reach it. If you bind another address (`--host 0.0.0.0`, for example), a token is required: your own with `--token` or `MOTHLIGHT_TOKEN`, or one mothlight creates and prints in the startup banner. The token is checked on every request.
+
+What mothlight does **not** have is TLS. The page and the token travel as plain HTTP. So on any network you do not fully trust, do one of two things: keep the loopback bind and reach it through an SSH tunnel (`ssh -L 4280:127.0.0.1:4280 you@server`), or bind with a token and put a TLS reverse proxy in front of it. Both setups are written out in [USAGE.md](USAGE.md#remote-mode). And remember that anyone who gets in sees your logs, process names and database table names, so guard it like any other window into production.
+
+### Does it write anything to my server?
+
+No. mothlight reads and shows. It never writes to your log files, never writes to your databases (SQLite files are opened read-only), never edits configuration, never restarts a process and never creates files on disk. There is no cache directory, no state file and no config file. The one thing it stores is a cookie in your own browser (`ml_token`), and only when you use a token.
+
+### Does it collect metrics history?
+
+Only in memory, and only for the sparklines. Each tick mothlight appends CPU, memory and network rates to a small ring buffer — 150 samples by default, configurable with `--history` between 10 and 2000 — and draws the little charts on Pulse from it. When you stop mothlight, that is gone. Nothing is written down, so there is no history to browse from last week or last night. If you need retention and long-range graphs, use a tool built for that.
+
+### Does it use AI?
+
+No. The observations on Pulse come from a fixed list of rules with explicit thresholds, in `src/insights.js`. The same snapshot always produces the same list, every time. There is no model, no external service and no network call. Every rule, its numbers and what to do about it are documented in [INSIGHTS.md](INSIGHTS.md).
+
+### Does it phone home or include telemetry?
+
+No. mothlight makes no outbound network connections of any kind: no update checks, no usage statistics, no crash reports, no fonts or images fetched from anywhere. The page loads only its own bundled CSS, JS and icon, and ships a Content-Security-Policy that forbids everything else.
+
+### Which platforms does it support?
+
+Linux, macOS, Windows, and anything else that runs Node.js 22.5 or newer. Linux is the best-served: interface traffic comes from `/proc/net/dev`, listening sockets from `ss`, temperatures from `/sys/class/thermal`, and the usual `/var/log` files are followed when no `--logs` is given. macOS works with best-effort network details. On Windows, processes come from PowerShell, sockets and connections from `netstat -ano`, and there are no default log files, so you pass `--logs` yourself. Fields a platform cannot provide show as "—" — load average on Windows, for instance — rather than a misleading zero.
+
+### Why Node.js 22.5 or newer?
+
+For the built-in SQLite module, `node:sqlite`, which arrived in Node 22.5. It lets mothlight read SQLite files without a single npm dependency. Nothing else in the tool needs a recent feature; that is the line.
+
+### Can one mothlight watch several servers?
+
+No. One mothlight watches the machine it runs on, which keeps the model simple and the footprint small. If you have five servers, run one on each — over SSH that is five small commands — or put a TLS reverse proxy in front of each instance. There is no central aggregation and no plan to add one; that is what full monitoring platforms are for.
+
+### How much memory and CPU does it use?
+
+The footprint of a small Node.js process, and what it keeps is bounded on purpose. The history ring holds at most `--history` samples of four series (150 by default). Process data is the top 15 processes. Log lines live in a bounded in-memory buffer. Sampling happens once per interval, every 2 seconds by default, and failed collectors keep their last good data instead of retrying harder. We would rather not quote a single megabyte figure, because it depends on your Node version and how much log traffic you have; watch the mothlight process itself if you are curious.
+
+### Is it safe to run --demo in front of people?
+
+Yes. `--demo` never touches the real system. It runs a simulated host named `kestrel-vps` with fictional logs, fictional processes, fictional sockets and two fictional SQLite files, all driven by a fixed seed. It is deterministic and looks realistic enough to show what the tool does — including a disk slowly filling, a public database port and occasional 502s. The screenshots in the README are real captures of `--demo`.
+
+### Does it need root?
+
+No. Running as an ordinary user is the intended way. It needs read access to the log files you point it at, and read access to the SQLite file and its directory (for the `-wal` and `-shm` siblings). Without root you will still see every listening port, but Linux may withhold the owning process name for sockets owned by other users, and `hidepid` setups may hide other users' processes. Those are operating-system limits, not secrets. Details are in [USAGE.md](USAGE.md#permissions).
+
+### Which log files does it read by default?
+
+On Linux and macOS, whichever of these exist: `/var/log/syslog`, `/var/log/messages`, `/var/log/auth.log`, `/var/log/nginx/error.log`, `/var/log/nginx/access.log`. On Windows, none. Pass `--logs` (comma-separated, or repeated, `--log` works too) to choose your own. Files are followed from their current end, starting with up to 200 lines from the last 64 KB, and following survives rotation and truncation.
+
+### Can it show my Docker logs or JSON logs?
+
+Yes, as long as they are files on disk you can pass to `--logs`. JSON lines with `time`, `ts`, `level`, `msg`, `message`, `log` or `severity` fields are parsed, and Docker's `-json.log` format is flattened to the message. The Docker container itself is not required; mothlight just reads the file you give it.
+
+### Can it change or repair my database?
+
+No, never. It reads SQLite headers and counts rows. It cannot checkpoint a WAL, run a query you choose, or modify a row. When an observation suggests something to do about a database, you do it yourself with your own tools, outside mothlight.
+
+### How do I put it behind nginx or Caddy?
+
+Keep mothlight on loopback with a token, and have the proxy forward to `127.0.0.1:4280`, with response buffering off so live updates arrive as they happen. Complete examples are in [USAGE.md](USAGE.md#reverse-proxy). Then open `https://your-host/?token=<secret>` once; the token is exchanged for a cookie and removed from the address bar.
+
+### How do I uninstall it?
+
+Stop it with Ctrl+C, then delete `mothlight.js`. That is everything. There is no uninstall script, no package to remove, no service left running, no config directory, no database and no files in your home directory. If you added a systemd unit or a container around it, remove those as you would any other — then delete the file. (If you enabled the browser cookie, clearing cookies for the host clears that too.)
+
+### Why is it called mothlight?
+
+A mothlight is a small lamp you hold up at night to see what is in front of you. That is all this is: something light, carried to where you need it, that shows you what is there and then goes out again.
+
+### Is it a monitoring platform or a security scanner?
+
+Neither. It is not an APM, it does not alert or notify, it keeps no long-term storage, and it does not audit what is listening. It is a viewer for the present moment on one machine. The README's "What it does not do" list is meant literally; if you need one of those things, pick a tool that focuses on it.

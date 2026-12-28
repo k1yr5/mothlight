@@ -1,0 +1,162 @@
+# Insights
+
+The Pulse view opens with a short list of observations. They are the first thing mothlight says to you: *here is what looks worth a second look, in plain words, with the numbers behind it.* This page lists every rule, its thresholds and what to do about it.
+
+## How the list is built
+
+Insights are computed fresh on every tick by `evaluate(input)` in `src/insights.js`, a pure function over the current snapshot. Each one is shaped like this:
+
+```json
+{
+  "id": "log-errors",
+  "severity": "warn",
+  "title": "the rule's short headline",
+  "detail": "one or two plain sentences written by the rule",
+  "evidence": ["top error source and its share of the count"]
+}
+```
+
+The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `detail` are its own wording, written once in `src/insights.js`.
+
+- **No guesswork.** Every rule is a fixed comparison against a number in the snapshot. The same snapshot always produces the same list, and there is no model, service or external call involved.
+- **Severities.** `warn` means look at this now. `notice` means worth knowing and probably worth acting on soon. `note` is context. The list is sorted `warn` → `notice` → `note`, then by `id`.
+- **Every rule that applies is reported**, not just the worst one. `all-clear` is the only rule that depends on the others: it fires only when nothing else did.
+- **Missing data simply doesn't fire.** Load average is `null` on Windows, so `load-high` never triggers there. No databases are configured, so no SQLite rule triggers. A rule that cannot see its number stays quiet instead of guessing.
+
+## Thresholds at a glance
+
+| Rule | Id | Severity | Fires when |
+| --- | --- | --- | --- |
+| Disk filling | `disk-high` | `notice` / `warn` | Any disk at ≥ 85% used (`notice`), ≥ 92% (`warn`) |
+| Memory high | `mem-high` | `notice` / `warn` | Memory used ≥ 88% (`notice`), ≥ 95% (`warn`) |
+| Swap in use | `swap-high` | `notice` | Swap used ≥ 60% |
+| Load above core count | `load-high` | `notice` / `warn` | 1-minute load average > cores (`notice`), > cores × 2 (`warn`) |
+| CPU pegged | `cpu-high` | `notice` | Overall CPU ≥ 90%, or the top process ≥ 95% |
+| Public listening port | `port-open` | `note` / `notice` | Any listener reachable from outside the machine; `note` for 80 and 443, `notice` for everything else |
+| Errors in the logs | `log-errors` | `notice` / `warn` | ≥ 5 error lines in the last five minutes (`notice`), ≥ 25 (`warn`) |
+| Large SQLite WAL | `sqlite-wal` | `notice` / `warn` | WAL file ≥ 32 MiB (`notice`), ≥ 256 MiB (`warn`) |
+| Large table | `sqlite-big` | `note` | A table with ≥ 1,000,000 rows |
+| Database unreadable | `sqlite-error` | `notice` | A database reported `ok: false` |
+| Recent boot | `recent-boot` | `note` | Uptime under 600 seconds |
+| No log sources | `no-logs` | `note` | Zero log files are being followed (live mode only) |
+| All quiet | `all-clear` | `note` | Nothing else fired |
+
+## The rules in detail
+
+### `disk-high` — a disk is filling up
+
+**Fires when:** any mounted disk's used percentage is 85% or more (`notice`) or 92% or more (`warn`). The evidence names the mount point and filesystem.
+
+**What it means:** one of the filesystems on this machine is close to full. When it reaches 100%, services that write to it start failing — databases refuse writes, logs vanish, deploys break. Growth is often slow and boring: logs, old packages, caches, backups, a forgotten download.
+
+**What to do:** look at the disk that fired and find out what grew. `du -xh --max-depth=1 /var | sort -h | tail` is a good start for `/var`. Usual fixes: rotate or compress logs, clear old package caches, remove stale backups or containers, set a retention policy. If it is just a small volume, grow it. Then watch the number come down on Pulse.
+
+### `mem-high` — memory is nearly used up
+
+**Fires when:** memory used is 88% or more (`notice`) or 95% or more (`warn`). Evidence lists the used and total amounts.
+
+**What it means:** the machine is running out of headroom. Linux makes good use of spare memory for caches, so a high number by itself is not always bad — but above these lines the kernel starts reclaiming aggressively and then killing processes. Look at the Processes tab to see who is holding it.
+
+**What to do:** identify the largest resident processes and decide whether their size is expected. A process that grows steadily over days is usually a leak; give it a restart and a look at its config. If the machine is simply sized too small for its workload, add memory. Also check whether swap is being used heavily.
+
+### `swap-high` — the machine is leaning on swap
+
+**Fires when:** swap used is 60% or more (`notice`). Needs swap to be configured; a machine without swap never fires this.
+
+**What it means:** memory pressure has pushed pages out to disk. A little swap use after a long uptime is normal; a lot of it means the working set no longer fits in RAM, and everything gets slower. It is frequently a companion to `mem-high`.
+
+**What to do:** treat it as a memory warning even if `mem-high` has not crossed its line yet. Check which processes are large, look for a recent change or a leak, and plan for more memory if the workload genuinely needs it.
+
+### `load-high` — more work is runnable than the machine has cores
+
+**Fires when:** the 1-minute load average is greater than the number of CPU cores (`notice`) or more than twice the core count (`warn`). Not available on Windows, where load average is `null`.
+
+**What it means:** processes are waiting for CPU time (or waiting in uninterruptible I/O, which also counts toward load). At twice the core count, everything on the box feels slow, including ssh.
+
+**What to do:** open Processes and see what is on top. If one process is at the top, that is your story: a runaway job, a stuck worker pool, a build. If nothing shows high CPU, the wait is probably disk I/O — check whether a backup, database checkpoint or log rotation is running. Look at the 5- and 15-minute load numbers on Pulse to tell a spike from a trend.
+
+### `cpu-high` — the processor is pegged
+
+**Fires when:** overall CPU usage is 90% or more, or the busiest process is at 95% or more (`notice` in either case).
+
+**What it means:** there is no spare processing power at this moment. That is expected during a build or a batch job, and a problem when it lasts and requests start queueing. Because the check runs on the sampled snapshot, a brief spike can trigger it; look at the CPU sparkline to see whether it is a spike or a plateau.
+
+**What to do:** look at the top processes on Pulse or the full top 15 on the Processes tab. If it is a job you started, let it finish or renice it. If it is a service you run, check whether it is busy because of real traffic (good problem, scale it) or spinning on something (a loop, a retry storm, a stuck query).
+
+### `port-open` — something is listening where the world can reach it
+
+**Fires when:** a listening TCP or UDP socket is bound to an address that is not loopback. Loopback means `127.*`, `::1`, `::ffff:127.*` or `localhost`; everything else is treated as public, including `0.0.0.0` and `::`. One insight is produced per public listener, up to 8 per tick. Ports 80 and 443 are reported as a `note`, since they are public by design; every other port is a `notice`. The evidence lists the address and port, the process name and its PID.
+
+**What it means:** this is the most useful thing a small tool can tell you, and it is not a vulnerability report. A database on `0.0.0.0:5432`, a debug server on `:9229`, a dashboard on `:8080` — if you did not mean to expose it, a firewall somewhere else may be the only thing standing between it and the internet. If the process name is missing, see [Permissions](USAGE.md#permissions).
+
+**What to do:** for each one, decide whether you expected it. If yes, nothing to do; if the port is 80 or 443, that is why it is only a note. If no, either make the service listen on `127.0.0.1`, or close the port in your firewall or cloud security group. Then confirm with `ss -tulpn` on the host that it is gone.
+
+### `log-errors` — errors are piling up in a log
+
+**Fires when:** mothlight has seen 5 or more error-level log lines in the last five minutes (`notice`) or 25 or more (`warn`). The evidence names the source with the most errors and how they split across sources. The rule also has the previous five-minute window available, so it can put the current count in context.
+
+**What it means:** something is failing repeatedly, and one of the files you asked mothlight to follow is where it is saying so. A steady trickle can be background noise; a jump usually is not. Because mothlight follows files from their current end, only lines it has seen since starting count.
+
+**What to do:** open the Logs tab, set the level filter to `error`, and read the newest lines. They usually name the failing component and often the reason. Fix that, then watch the count stop growing. If the errors were a brief burst that has already stopped, the observation clears on its own once the window passes.
+
+### `sqlite-wal` — a SQLite write-ahead log has grown large
+
+**Fires when:** a database's `-wal` file is 32 MiB or more (`notice`) or 256 MiB or more (`warn`). The evidence names the database and the size.
+
+**What it means:** in WAL mode, SQLite appends changes to `-wal` and folds them back into the main file at a checkpoint. Usually the WAL stays small. When it grows, something is stopping checkpoints from finishing: a long-lived reader holding an old snapshot, a transaction left open, a burst of writes, or checkpointing not keeping up with a busy application. Until the WAL shrinks, it will keep taking disk space and read performance can suffer.
+
+**What to do:** make sure nothing in your application holds a read transaction or a database handle open indefinitely. If the app is simply busy, a checkpoint will usually happen on its own once the burst passes. In a maintenance window you can ask for one directly with the `sqlite3` tool (`PRAGMA wal_checkpoint(TRUNCATE);`) — outside mothlight, which never writes. Do not delete a `-wal` file by hand while anything has the database open.
+
+### `sqlite-big` — a table has a million rows or more
+
+**Fires when:** any table in an inspected database has 1,000,000 rows or more (`note`). The evidence names the table and the row count.
+
+**What it means:** this is context, not a fault. A large table is perfectly healthy. It is noted because it explains slower `COUNT(*)`, longer backups and queries that need the right index. On the demo host, `orders` in `shop.sqlite` is the example.
+
+**What to do:** nothing, unless it is a surprise. If queries against it are slow, check the indexes and whether old rows can be archived. If the number keeps climbing far faster than you expect, look at what is writing to it.
+
+### `sqlite-error` — a database could not be read
+
+**Fires when:** a file passed with `--db` comes back `ok: false` (`notice`). The evidence includes the path and the error message reported by the database layer.
+
+**What it means:** mothlight could not inspect that file. Common reasons: the path is wrong, the user running mothlight lacks read permission, the file is not a SQLite database, or it is locked in a way that blocks even a read-only open. mothlight never creates a missing file and never opens one writable as a fallback.
+
+**What to do:** check the path and the permissions from [Permissions](USAGE.md#permissions), and try reading the file as the same user with a tool like `sqlite3`. If the file lives in a directory mothlight cannot enter, it will report this error too.
+
+### `recent-boot` — the machine booted less than ten minutes ago
+
+**Fires when:** uptime is under 600 seconds (`note`). It is suppressed for the first moments after mothlight itself starts, so you are not told the server "just booted" when really you only just started watching.
+
+**What it means:** everything on this machine is fresh: caches are cold, services may still be coming up, and log files may have just rotated. Sometimes that is a planned reboot. Sometimes it means the machine crashed or was reset, which is worth knowing even if everything looks fine now.
+
+**What to do:** if you did not expect a reboot, find out why — check `last reboot`, your provider's event log, or kernel messages at the top of `dmesg`. If it was planned, give the services a minute. The observation clears by itself once uptime passes ten minutes.
+
+### `no-logs` — no log files are being followed
+
+**Fires when:** zero log sources are active in live mode (`note`). It never fires in `--demo`, which always has simulated logs.
+
+**What it means:** mothlight has nothing to read for the Logs view or for `log-errors`. This is normal on Windows, where there are no default log files, or on a minimal Linux host with none of the usual ones in `/var/log`.
+
+**What to do:** pass the files you care about: `node mothlight.js --logs /var/log/nginx/error.log,/srv/app/app.log`. Paths are comma-separated, the flag can be repeated, and files that do not exist yet will be picked up when they appear. A file you cannot read is reported as an error in the snapshot.
+
+### `all-clear` — nothing above fired
+
+**Fires when:** no other rule produced an observation (`note`). Its title is **All quiet** and its detail is one plain sentence with the current CPU, memory and disk numbers.
+
+**What it means:** against every threshold on this page, the machine looks unremarkable right now. Remember what that does and does not cover: mothlight only knows about the numbers it can read and the files you pointed it at. It is a calm reading, not a guarantee.
+
+**What to do:** nothing. If you are here because something feels wrong anyway, open the views themselves — a service can be broken while every threshold is green.
+
+## Reading insights from a script
+
+The same list is available outside the page:
+
+```bash
+# Just the ids and severities
+curl -s http://127.0.0.1:4280/api/insights | jq -r '.insights[] | "\(.severity)\t\(.id)"'
+
+# One snapshot, insights included, with no server running
+node mothlight.js --json --db /srv/app/data/shop.sqlite | jq '.insights'
+```
+
+The API reference is in [USAGE.md](USAGE.md#http-endpoints), and the source of every threshold is in [`src/insights.js`](../src/insights.js).

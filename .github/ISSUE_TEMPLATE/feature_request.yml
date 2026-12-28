@@ -1,0 +1,58 @@
+name: Feature request
+description: Suggest something mothlight should do better, or differently. Start with the problem.
+title: "feature: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        mothlight is deliberately small: zero npm dependencies, one file, read-only, localhost by default, no long-term storage. Ideas that fit inside those lines are the easiest to say yes to.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe the situation on your server, not just the missing feature. What do you do today instead, and where does it fall short?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like mothlight to do?
+      description: The behaviour you have in mind. A rough sketch is fine.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What else did you consider?
+      description: Other tools, workarounds, or a smaller version of the idea.
+    validations:
+      required: false
+  - type: checkboxes
+    id: fit
+    attributes:
+      label: Fit with mothlight
+      description: Tick what your idea keeps intact. None of these rule out a discussion; they just save a round of questions.
+      options:
+        - label: It can be built with the Node.js standard library alone (no npm packages).
+          required: false
+        - label: It keeps mothlight read-only and needs no outbound network access.
+          required: false
+        - label: It keeps the page working without external fonts, images or CDNs.
+          required: false
+        - label: It does not require storing data after the process exits.
+          required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Screenshots, examples from other tools, links to the format or platform involved.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and this has not been suggested yet.
+          required: true
