@@ -11,6 +11,7 @@ From the repository root:
 
 ```sh
 node mothlight.js --demo
+node src/cli.js --demo          # same behaviour straight from the sources
 ```
 
 Then open `http://127.0.0.1:4280` (the startup banner prints the exact address). The same
@@ -120,4 +121,8 @@ tick `t`'s sample covers; the 40-line tick-0 backlog is timestamped just before 
 
 `tests/demo.test.js` covers the interface, 60 ticks of realistic values, log ids, levels
 and counters, database fields, determinism across two instances and the absence of any
-filesystem, OS or module access. A 60-tick run takes only a few milliseconds.
+filesystem, OS or module access. It also checks the documented bounds across 24 seeds,
+drives the host through `logs.collect()` alone (60 calls, clock, ids and counters), checks
+that a missing or invalid `intervalMs` falls back to 2000, and confirms every `collect()`
+returns fresh copies so mutating a snapshot cannot leak into the next one. A 60-tick run
+takes only a few milliseconds.

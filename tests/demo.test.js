@@ -471,3 +471,189 @@ test("documented seed option changes PRNG output and intervalMs drives uptime an
   a.logs.collect();
   assert.equal(a.sqlite.collect().dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352 + 1, "tick advances after logs");
 });
+
+test("createDemo defaults and option fallbacks: no args, bad interval, string seed", () => {
+  const bare = createDemo();
+  assert.equal(bare.meta.hostname, "kestrel-vps");
+  const s0 = bare.system.collect(null);
+  assert.equal(s0.uptimeSec, 86400 * 9, "first collect is tick 0");
+  bare.logs.collect(); // closes tick 0
+  bare.logs.collect(); // closes tick 1
+  assert.equal(bare.system.collect(null).uptimeSec, 86400 * 9 + 4, "default intervalMs is 2000");
+
+  for (const bad of [0, -100, NaN, Infinity, "fast", null]) {
+    const d = createDemo({ intervalMs: bad, now: FIXED_NOW });
+    d.logs.collect();
+    assert.equal(d.system.collect(null).uptimeSec, 86400 * 9 + 2, `intervalMs ${String(bad)} falls back to 2000`);
+  }
+  const numeric = createDemo({ intervalMs: "1000", seed: "123", now: FIXED_NOW });
+  const ref = createDemo({ intervalMs: 1000, seed: 123, now: FIXED_NOW });
+  numeric.logs.collect();
+  ref.logs.collect();
+  assert.equal(numeric.system.collect(null).uptimeSec, 86400 * 9 + 1, "numeric strings are accepted");
+  assert.deepEqual(collectSnapshot(numeric).system.cpu, collectSnapshot(ref).system.cpu, "string seed matches numeric seed");
+});
+
+test("logs-only driver: 60 logs.collect() calls keep the clock, ids and counters coherent", () => {
+  const intervalMs = 2000;
+  const demo = createDemo({ intervalMs, seed: 42, now: FIXED_NOW });
+  const totals = { "nginx-access": { lineCount: 0, errorCount: 0, warnCount: 0, lastAt: null }, "nginx-error": { lineCount: 0, errorCount: 0, warnCount: 0, lastAt: null }, app: { lineCount: 0, errorCount: 0, warnCount: 0, lastAt: null } };
+  let prevId = 0;
+  let prevAt = -Infinity;
+  let totalLines = 0;
+  for (let t = 0; t < 60; t++) {
+    const { sources, newLines } = demo.logs.collect();
+    if (t === 0) assert.equal(newLines.length, 40);
+    else assert.ok(newLines.length >= 2 && newLines.length <= 6, `logs-only tick ${t} yields 2-6 lines`);
+    for (const line of newLines) {
+      assert.equal(line.id, prevId + 1, "ids are contiguous as well as monotonic");
+      prevId = line.id;
+      const at = Date.parse(line.at);
+      assert.ok(at > prevAt, "lines arrive in timestamp order");
+      prevAt = at;
+      totals[line.source].lineCount += 1;
+      if (line.level === "error") totals[line.source].errorCount += 1;
+      if (line.level === "warn") totals[line.source].warnCount += 1;
+      totals[line.source].lastAt = line.at;
+      totalLines += 1;
+    }
+    assert.equal(sources.length, 3);
+    for (const s of sources) assert.deepEqual(
+      { lineCount: s.lineCount, errorCount: s.errorCount, warnCount: s.warnCount, lastAt: s.lastAt },
+      totals[s.id],
+      `counter match for ${s.id} at logs-only tick ${t}`
+    );
+    assert.ok(prevAt <= FIXED_NOW + t * intervalMs, "no log line sits after the tick it was returned in");
+  }
+  assert.equal(prevId, totalLines);
+  // 60 logs.collect() calls leave the clock at tick 60.
+  const sys = demo.system.collect(null);
+  assert.equal(sys.uptimeSec, 86400 * 9 + (60 * intervalMs) / 1000);
+  assert.equal(demo.sqlite.collect().dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352 + 60);
+  // The tick-60 line batch falls just before base + 60 * interval, never in the future.
+  const next = demo.logs.collect();
+  for (const line of next.newLines) {
+    const at = Date.parse(line.at);
+    assert.ok(at > FIXED_NOW + 59 * intervalMs && at <= FIXED_NOW + 60 * intervalMs);
+  }
+});
+
+test("every seed keeps the documented bounds over 30 ticks (24 seeds)", () => {
+  const seeds = [0, 1, 2, 3, 7, 42, 99, 123, 255, 1024, 4096, 65535, 0x12345678, 0x51a7c0de, 0x7fffffff, 0x80000000, 0x9e3779b9, 0xbadf00d, 0xdeadbeef, 0xfeedface, 0xc0ffee, 0xabcdef01, 0xfffffffe, 0xffffffff];
+  for (const seed of seeds) {
+    const intervalMs = 1000;
+    const demo = createDemo({ intervalMs, seed, now: FIXED_NOW });
+    let prevRx = -1;
+    let prevTx = -1;
+    let prevOrders = null;
+    let prevId = 0;
+    for (let t = 0; t < 30; t++) {
+      const { system, network, processes, logs, sqlite } = collectSnapshot(demo);
+      assert.equal(system.uptimeSec, 86400 * 9 + t, `seed ${seed} tick ${t} uptime`);
+      const cpu = system.cpu.usagePct;
+      if (t >= 8 && t <= 12) assert.ok(cpu >= 52 && cpu <= 82, `seed ${seed} tick ${t} burst cpu ${cpu}`);
+      else assert.ok(cpu >= 18 && cpu <= 45, `seed ${seed} tick ${t} cpu ${cpu}`);
+      assert.equal(cpu, system.cpu.usagePct);
+      assert.ok(system.mem.usedPct >= 58 && system.mem.usedPct <= 72, `seed ${seed} mem`);
+      for (const l of system.load) assert.ok(l >= 0.4 && l <= 2.1, `seed ${seed} load`);
+      const diskVar = system.disks.find((d) => d.mount === "/var");
+      assert.ok(Math.abs(diskVar.usedPct - (86.875 + 0.02 * t)) < 0.02, `seed ${seed} /var creep`);
+      assert.ok(diskVar.usedPct >= 86.8 && diskVar.usedPct < 95, `seed ${seed} /var stays under 95%`);
+      for (const temp of system.temps) assert.ok(temp.celsius >= 41 && temp.celsius <= 55, `seed ${seed} temp`);
+
+      const eth0 = network.interfaces.find((i) => i.name === "eth0");
+      assert.ok(eth0.rxBytes > prevRx && eth0.txBytes > prevTx, `seed ${seed} tick ${t} cumulative bytes grow`);
+      prevRx = eth0.rxBytes;
+      prevTx = eth0.txBytes;
+      if (t >= 16 && t <= 18) assert.ok(eth0.rxBps >= 4 * MIB && eth0.rxBps <= 12 * MIB, `seed ${seed} spike`);
+      else assert.ok(eth0.rxBps >= 40 * KIB && eth0.rxBps <= 900 * KIB, `seed ${seed} rx ${eth0.rxBps}`);
+      const conns = network.connections;
+      assert.ok(conns.established >= 23 && conns.established <= 41, `seed ${seed} established`);
+      assert.ok(conns.tcp >= 26 && conns.tcp <= 48 && conns.tcp >= conns.established, `seed ${seed} tcp`);
+      assert.equal(conns.udp, 6);
+
+      assert.equal(processes.length, 12);
+      const node = processes[0];
+      assert.equal(node.name, "node");
+      assert.ok(node.memPct >= 6.2 && node.memPct <= 7.8, `seed ${seed} node mem`);
+      assert.ok(node.rssBytes >= 520 * MIB && node.rssBytes <= 535 * MIB, `seed ${seed} node rss`);
+      if (t >= 9 && t <= 11) assert.equal(node.cpuPct, 96, `seed ${seed} tick ${t} node spike`);
+      else assert.ok(node.cpuPct >= 38 && node.cpuPct <= 72, `seed ${seed} tick ${t} node cpu ${node.cpuPct}`);
+      for (let i = 1; i < processes.length; i++) assert.ok(processes[i - 1].cpuPct >= processes[i].cpuPct, `seed ${seed} sorted`);
+
+      if (t === 0) assert.equal(logs.newLines.length, 40);
+      else assert.ok(logs.newLines.length >= 2 && logs.newLines.length <= 6, `seed ${seed} tick ${t} lines ${logs.newLines.length}`);
+      for (const line of logs.newLines) {
+        assert.ok(line.id > prevId, `seed ${seed} ids increase`);
+        prevId = line.id;
+        assert.ok(LEVELS.has(line.level) && line.text.length > 0 && line.text.length <= 4000, `seed ${seed} line shape`);
+      }
+      const errLines = logs.newLines.filter((l) => l.source === "nginx-error");
+      if (t > 0 && BURST_TICKS.has(t)) assert.ok(errLines.length >= 1, `seed ${seed} tick ${t} error burst`);
+      else if (t > 0) assert.equal(errLines.length, 0, `seed ${seed} tick ${t} has no error burst`);
+
+      const shop = sqlite.dbs.find((d) => d.name === "shop.sqlite");
+      assert.ok(shop.walBytes >= 38 * MIB && shop.walBytes <= 46 * MIB, `seed ${seed} wal`);
+      const orders = shop.tables.find((x) => x.name === "orders").rows;
+      if (prevOrders !== null) assert.ok(orders - prevOrders >= 3 && orders - prevOrders <= 9, `seed ${seed} orders growth`);
+      prevOrders = orders;
+    }
+  }
+});
+
+test("collected objects are fresh copies: mutating one snapshot never leaks into the next", () => {
+  const opts = { intervalMs: 2000, seed: 0x5eed, now: FIXED_NOW };
+  const dirty = createDemo(opts);
+  const clean = createDemo(opts);
+  const a = collectSnapshot(dirty); // both instances move to tick 1
+  const b = collectSnapshot(clean);
+  const pristine = collectSnapshot(createDemo(opts)); // independent instance at tick 1
+  assert.deepEqual(a, b);
+  assert.deepEqual(b, pristine);
+  // Vandalise everything the first instance returned, including nested arrays and rows.
+  a.system.cpu.perCore[0] = -1;
+  a.system.cpu.usagePct = -1;
+  a.system.mem.usedPct = -1;
+  a.system.disks[1].usedPct = -1;
+  a.system.disks.length = 0;
+  a.system.temps[0].celsius = -1;
+  a.network.interfaces[0].addresses[0].address = "x";
+  a.network.interfaces.length = 0;
+  a.network.ports[0].port = -1;
+  a.network.ports.length = 0;
+  a.network.connections.top[0].count = -1;
+  a.network.connections.top.length = 0;
+  a.processes[0].cpuPct = -1;
+  a.processes.length = 0;
+  a.logs.sources[0].lineCount = -1;
+  a.logs.sources.length = 0;
+  a.logs.newLines[0].text = "tampered";
+  a.logs.newLines.length = 0;
+  a.sqlite.dbs[1].walBytes = -1;
+  a.sqlite.dbs[1].tables[0].rows = -1;
+  a.sqlite.dbs.length = 0;
+
+  // The clean instance's tick-1 snapshot is untouched by the vandalism.
+  assert.deepEqual(b, pristine, "vandalising one instance's snapshot leaves another instance untouched");
+
+  // Advance both instances and compare the later ticks as well.
+  let nextDirty = null;
+  let nextClean = null;
+  for (let t = 0; t < 3; t++) {
+    nextDirty = collectSnapshot(dirty);
+    nextClean = collectSnapshot(clean);
+    assert.deepEqual(nextDirty, nextClean, "tick " + (t + 2) + " matches after mutating earlier return values");
+  }
+  assert.equal(nextClean.system.cpu.cores, 4);
+  assert.equal(nextClean.network.ports.length, 7);
+  assert.equal(nextClean.processes.length, 12);
+  assert.equal(nextClean.sqlite.dbs.length, 2);
+  // JSON round-trip works and mutating the round-tripped copy is isolated too.
+  const clone = JSON.parse(JSON.stringify(nextDirty));
+  assert.deepEqual(clone, nextClean);
+  clone.system.cpu.usagePct = 999;
+  const againDirty = collectSnapshot(dirty);
+  const againClean = collectSnapshot(clean);
+  assert.deepEqual(againDirty, againClean);
+  assert.notEqual(againDirty.system.cpu.usagePct, 999);
+});
