@@ -1424,3 +1424,207 @@ test('collector (linux): thermal zones are ordered numerically (zone2 before zon
     { label: 'thermal_zone10', celsius: 50 },
   ]);
 });
+
+// ---------------------------------------------------------------------------
+// parser resilience, guest time, injected paths
+// ---------------------------------------------------------------------------
+
+test('parsers: zero-argument calls return empty shapes', () => {
+  assert.deepEqual(parseMeminfo(), ZERO_MEM);
+  assert.deepEqual(parseDf(), []);
+  assert.deepEqual(parseProcStat(), { total: null, cores: [] });
+  assert.equal(parseThermal(), null);
+});
+
+test('parseDf: df diagnostic lines are skipped even when they look like rows', () => {
+  const text = [
+    'Filesystem 1024-blocks Used Available Capacity Mounted on',
+    'df: /mnt/nfs 100 50 50 50% /mnt/nfs',
+    '/dev/sda1 1000 400 600 40% /',
+    'df: /mnt/other: 100 50 50 50% /mnt/other',
+    'df: /mnt/stale: Stale file handle',
+    '   2048 1024 1024 50% /mnt/orphan',
+  ].join('\n');
+  assert.deepEqual(parseDf(text), [
+    { mount: '/', fs: '/dev/sda1', totalBytes: 1000 * KIB, usedBytes: 400 * KIB, availBytes: 600 * KIB, usedPct: 40 },
+  ]);
+  // A diagnostic line right after a wrapped name discards the pending name.
+  assert.deepEqual(parseDf('//nas/long-name\ndf: /mnt/x 100 50 50 50% /mnt/x\n   100 50 50 50% /mnt/x'), []);
+});
+
+test('parseThermal: Buffer readings inside array entries are decoded', () => {
+  assert.deepEqual(
+    parseThermal([
+      { label: 'thermal_zone0', temp: Buffer.from('41000\n', 'utf8') },
+      ['thermal_zone1', Buffer.from('39.5')],
+    ]),
+    [
+      { label: 'thermal_zone0', celsius: 41 },
+      { label: 'thermal_zone1', celsius: 39.5 },
+    ]
+  );
+});
+
+test('collector cpu: guest/guest_nice time inside user/nice is not double-counted', () => {
+  // Since boot: 100 busy (50 of it guest, 30 guest_nice) of 200 total = 50%.
+  const boot = createSystemCollector(
+    baseOpts({
+      cpus: () => [
+        { model: 'Fake Xeon', speed: 2400, times: { user: 100, nice: 0, sys: 0, idle: 100, guest: 50, guestNice: 0, guest_nice: 30 } },
+      ],
+    })
+  ).collect();
+  assert.deepEqual(boot.cpu, { model: 'Fake Xeon', cores: 1, usagePct: 50, perCore: [50] });
+
+  // Deltas: user +100 (guest +40 inside), idle +100 -> 100 busy of 200 = 50%.
+  const delta = createSystemCollector(
+    baseOpts({
+      cpus: () => [
+        { model: 'Fake Xeon', speed: 2400, times: { user: 200, nice: 0, sys: 0, idle: 200, guest: 90, guestNice: 0 } },
+      ],
+    })
+  ).collect({
+    cpu: {
+      times: [{ model: 'Fake Xeon', speed: 2400, times: { user: 100, nice: 0, sys: 0, idle: 100, guest: 50, guestNice: 0 } }],
+    },
+  });
+  assert.deepEqual(delta.cpu, { model: 'Fake Xeon', cores: 1, usagePct: 50, perCore: [50] });
+});
+
+test('collector cpu: iowait counts as idle in since-boot and delta math', () => {
+  const core = (user, sys, idle, iowait) => ({ model: 'Fake Xeon', speed: 2400, times: { user, nice: 0, sys, idle, iowait, irq: 0 } });
+
+  // Since boot: busy 20 / total 180 = 11.1%.
+  const boot = createSystemCollector(baseOpts({ cpus: () => [core(20, 0, 100, 60)] })).collect();
+  assert.deepEqual(boot.cpu, { model: 'Fake Xeon', cores: 1, usagePct: 11.1, perCore: [11.1] });
+
+  // Deltas: user +20, sys +20, idle +120, iowait +60 -> busy 40 / total 220 = 18.2%.
+  const delta = createSystemCollector(baseOpts({ cpus: () => [core(40, 20, 220, 120)] })).collect({
+    cpu: { times: [core(20, 0, 100, 60)] },
+  });
+  assert.deepEqual(delta.cpu, { model: 'Fake Xeon', cores: 1, usagePct: 18.2, perCore: [18.2] });
+});
+
+test('collector cpu: zeroed counters never divide by zero', () => {
+  const snap = createSystemCollector(
+    baseOpts({ cpus: () => [{ model: 'Idle', speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } }] })
+  ).collect();
+  assert.deepEqual(snap.cpu, { model: 'Idle', cores: 1, usagePct: 0, perCore: [0] });
+});
+
+test('collector cpu: single-core prev under prev.cpu.times takes model/speed from prev.cpu', () => {
+  const cur = [coreTimes({ user: 80, sys: 20, idle: 100 })]; // total 200, since-boot 50%
+  const prevTimes = { user: 10, nice: 0, sys: 0, idle: 90, irq: 0 }; // total 100
+
+  // Matching model: delta busy +90 / total +100 = 90%.
+  const matching = createSystemCollector(baseOpts({ cpus: () => cur })).collect({
+    cpu: { model: 'Fake Xeon', speed: 2400, times: prevTimes },
+  });
+  assert.deepEqual(matching.cpu, { model: 'Fake Xeon', cores: 1, usagePct: 90, perCore: [90] });
+
+  // Different model: the baseline does not apply, so since-boot is used instead.
+  const mismatch = createSystemCollector(baseOpts({ cpus: () => cur })).collect({
+    cpu: { model: 'Other CPU', speed: 2400, times: prevTimes },
+  });
+  assert.deepEqual(mismatch.cpu, { model: 'Fake Xeon', cores: 1, usagePct: 50, perCore: [50] });
+});
+
+test('collector: loadavg with fewer than three values is unavailable; numeric strings convert', () => {
+  assert.equal(createSystemCollector(baseOpts({ loadavg: () => [0.5, 0.4] })).collect().load, null);
+  assert.deepEqual(createSystemCollector(baseOpts({ loadavg: () => ['0.75', '0.5', '0.25'] })).collect().load, [0.75, 0.5, 0.25]);
+});
+
+test('collector (win32): BigInt statfs fields convert on the drive-letter branch', () => {
+  const snap = createSystemCollector(
+    baseOpts({
+      platform: 'win32',
+      loadavg: () => [0, 0, 0],
+      statfs: (p) => {
+        if (p === 'C:\\') return { bsize: 4096n, blocks: 1000n, bfree: 400n, bavail: 300n };
+        throw new Error('ENOENT');
+      },
+    })
+  ).collect();
+  assert.equal(snap.load, null);
+  assert.deepEqual(snap.disks, [
+    {
+      mount: 'C:\\',
+      fs: 'local',
+      totalBytes: 1000 * 4096,
+      usedBytes: 600 * 4096,
+      availBytes: 300 * 4096,
+      // 600 / 900 = 66.666... -> 66.7
+      usedPct: 66.7,
+    },
+  ]);
+});
+
+test('collector: custom hostProc and thermalDir are honored (trailing slashes trimmed)', () => {
+  const files = {
+    '/host/proc/meminfo': [
+      'MemTotal:        4194304 kB',
+      'MemAvailable:    1048576 kB',
+      'SwapTotal:       2097152 kB',
+      'SwapFree:        1572864 kB',
+    ].join('\n'),
+    '/host/thermal/thermal_zone0/temp': '52000\n',
+  };
+  const readFileCalls = [];
+  const readdirCalls = [];
+  const collector = createSystemCollector(
+    baseOpts({
+      hostProc: '/host/proc/',
+      thermalDir: '/host/thermal/',
+      totalmem: () => 4 * GIB,
+      freemem: () => 3 * GIB,
+      readFile: (p) => {
+        readFileCalls.push(p);
+        return Object.prototype.hasOwnProperty.call(files, p) ? files[p] : null;
+      },
+      readdir: (p) => {
+        readdirCalls.push(p);
+        return p === '/host/thermal' ? ['thermal_zone0'] : [];
+      },
+    })
+  );
+  const snap = collector.collect();
+  assert.deepEqual(snap.mem, {
+    totalBytes: 4 * GIB,
+    usedBytes: 3 * GIB,
+    availableBytes: 1 * GIB,
+    usedPct: 75,
+    swapTotalBytes: 2 * GIB,
+    swapUsedBytes: 512 * 1024 * 1024,
+    swapUsedPct: 25,
+  });
+  assert.deepEqual(snap.temps, [{ label: 'thermal_zone0', celsius: 52 }]);
+  assert.ok(readFileCalls.includes('/host/proc/meminfo'));
+  assert.ok(readFileCalls.includes('/host/thermal/thermal_zone0/temp'));
+  assert.deepEqual(readdirCalls, ['/host/thermal']);
+});
+
+test('collector (unix): Buffer df output is parsed and exec options are fixed', () => {
+  const exec = makeExec(Buffer.from(DF_FIXTURE.replace(/\n/g, '\r\n'), 'utf8'));
+  const collector = createSystemCollector(
+    baseOpts({
+      execFn: exec,
+      statfs: () => {
+        throw new Error('statfs should not be consulted');
+      },
+    })
+  );
+  const snap = collector.collect();
+  assert.deepEqual(snap.disks, DF_COLLECTED_DISKS);
+  assert.equal(exec.calls.length, 1);
+  assert.deepEqual(exec.calls[0], {
+    file: 'df',
+    args: ['-kP'],
+    options: {
+      timeout: 1500,
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 1024 * 1024,
+    },
+  });
+});

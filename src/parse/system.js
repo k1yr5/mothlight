@@ -154,6 +154,13 @@ function parseDf(text) {
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
+    // Diagnostics from df itself (`df: /mnt: Stale file handle`) are never
+    // data rows, even if the message happens to contain numbers and an `NN%`
+    // token; they also end any half-seen wrapped filesystem name.
+    if (/^df:/.test(trimmed)) {
+      pendingFs = null;
+      continue;
+    }
     const tokens = trimmed.split(/\s+/);
     let capIdx = -1;
     for (let i = 0; i < tokens.length; i += 1) {
@@ -165,8 +172,8 @@ function parseDf(text) {
     const indented = /^[ \t]/.test(line);
     if (capIdx === -1) {
       // A name-only line (wrapped filesystem) is remembered for the next
-      // indented continuation line; errors and stray indented junk clear it.
-      if (indented || /^df:/.test(trimmed)) pendingFs = null;
+      // indented continuation line; stray indented junk clears it.
+      if (indented) pendingFs = null;
       else pendingFs = trimmed;
       continue;
     }

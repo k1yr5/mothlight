@@ -103,11 +103,16 @@ function emptySystem() {
 }
 
 /** Sum os.cpus()-style times into { idle, total }. iowait counts as idle. */
+// Linux already includes guest/guest_nice inside user/nice; counting the
+// guest fields again would inflate both `total` and `busy`.
+const GUEST_TIME_KEYS = new Set(['guest', 'guestNice', 'guest_nice']);
+
 function timesTotals(times) {
   let idle = 0;
   let total = 0;
   if (!times || typeof times !== 'object') return { idle, total };
   for (const key of Object.keys(times)) {
+    if (GUEST_TIME_KEYS.has(key)) continue;
     const n = Number(times[key]);
     if (!Number.isFinite(n) || n <= 0) continue;
     total += n;
@@ -157,7 +162,18 @@ function prevCpuSnapshot(prev) {
     return list.map(cpuEntrySnapshot);
   }
   if (list && typeof list === 'object') {
-    return [{ model: prev.model === undefined ? null : prev.model, speed: prev.speed === undefined ? null : prev.speed, times: { ...list } }];
+    // Single-core times object: the wrapper may be `{ model, speed, times }`
+    // or a snapshot's `{ cpu: { model, speed, times } }`.
+    const owner = prev.cpu && typeof prev.cpu === 'object' && !Array.isArray(prev.cpu) ? prev.cpu : prev;
+    const model = prev.model !== undefined ? prev.model : owner.model;
+    const speed = prev.speed !== undefined ? prev.speed : owner.speed;
+    return [
+      {
+        model: model === undefined ? null : model,
+        speed: speed === undefined ? null : speed,
+        times: { ...list },
+      },
+    ];
   }
   if (!Array.isArray(prev) && !prev.cpu && TIME_KEYS.some((key) => key in prev)) {
     return [cpuEntrySnapshot(prev)];
