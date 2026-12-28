@@ -197,8 +197,10 @@ jobs:
           # The generated token appears in the startup banner so the operator can open the URL.
           docker logs mothlight-generated >container.log 2>&1
           cat container.log
+          # The banner prints the URL without a trailing slash before the query
+          # (http://127.0.0.1:4280?token=...); accept either spelling.
           grep -q 'token generated because the bind address is not loopback' container.log
-          grep -q 'http://127.0.0.1:4280/?token=' container.log
+          grep -Eq 'http://127\.0\.0\.1:4280/?\?token=' container.log
 
           # With a generated token, the HEALTHCHECK still reports healthy (HTTP 401 counts as up).
           status="unknown"
