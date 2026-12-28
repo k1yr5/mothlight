@@ -928,6 +928,7 @@ pre {
   color: var(--muted);
   font-size: 14.5px;
   line-height: 1.6;
+  text-wrap: pretty;
 }
 
 /* ==========================================================================
@@ -961,6 +962,7 @@ pre {
   font-size: 14.5px;
   line-height: 1.6;
   overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 /* ==========================================================================
@@ -1023,6 +1025,10 @@ pre {
   border-color: #2B3644;
 }
 
+.stat-tile:hover .stat-label {
+  color: var(--text);
+}
+
 .stat-tile:hover::after {
   width: 42px;
   opacity: 1;
@@ -1048,6 +1054,7 @@ pre {
   letter-spacing: 0.16em;
   text-transform: uppercase;
   color: var(--muted);
+  transition: color 0.2s var(--ease);
 }
 
 .stat-value {
@@ -1317,6 +1324,13 @@ pre {
   font-size: 11.5px;
   font-weight: 700;
   line-height: 1;
+  transition: background-color 0.18s var(--ease), color 0.18s var(--ease);
+}
+
+/* the drawn severity mark fills with lamplight on hover so the card answers the pointer */
+.insight-card:hover::before {
+  background: var(--sev);
+  color: var(--ink);
 }
 
 .insight-notice .insight-card::before,
@@ -1362,6 +1376,7 @@ pre {
   font-size: 13.5px;
   line-height: 1.6;
   overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 .insight-evidence {
@@ -1904,7 +1919,9 @@ pre {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 20px;
-    align-items: start;
+    /* both ledgers share one height, so the spread reads as two pages of a
+       single open book rather than a long page beside a short one */
+    align-items: stretch;
   }
 
   .db-list > .db-card .db-stats {
@@ -2167,8 +2184,20 @@ pre {
 }
 
 .select {
-  padding-right: 8px;
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 34px;
   cursor: pointer;
+  /* the chevron is drawn inline so every browser shows the same quiet slate mark
+     instead of a bright native arrow sitting on the dark field */
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8' width='12' height='8'%3E%3Cpath d='M1.5 1.75 6 6.25l4.5-4.5' fill='none' stroke='%2398A1AE' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 13px center;
+  background-size: 12px 8px;
+}
+
+.select:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8' width='12' height='8'%3E%3Cpath d='M1.5 1.75 6 6.25l4.5-4.5' fill='none' stroke='%23ECE6DA' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
 .select option {
@@ -2277,12 +2306,28 @@ pre {
 }
 
 .log-panel {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 340px;
   padding: 0;
   overflow: hidden;
   background: var(--ink);
+}
+
+/* the stream tails at the bottom, so the topmost visible row is regularly half
+   scrolled out; a short ink fade lets that edge read as a soft fold instead of
+   a line sliced in two. The 12 px right inset leaves the scrollbar untouched. */
+.log-panel::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 12px;
+  left: 0;
+  height: 10px;
+  z-index: 1;
+  background: linear-gradient(to bottom, var(--ink), rgba(14, 17, 22, 0));
+  pointer-events: none;
 }
 
 .log-list {
@@ -2445,10 +2490,12 @@ pre {
 .empty::before {
   content: "";
   display: block;
-  width: 30px;
-  height: 1px;
+  width: 6px;
+  height: 6px;
   margin: 0 auto 14px;
-  background: var(--faint);
+  background: var(--amber);
+  border-radius: 50%;
+  box-shadow: 0 0 0 4px rgba(242, 177, 60, 0.14);
 }
 
 .log-empty {
@@ -2882,11 +2929,15 @@ pre {
     left: 0;
     z-index: 1;
     background: var(--surface);
-    box-shadow: inset -1px 0 0 var(--hairline);
+    box-shadow: inset -1px 0 0 var(--hairline), 6px 0 10px -8px rgba(14, 17, 22, 0.9);
   }
 
   .proc-table th:nth-child(2) {
     z-index: 2;
+  }
+
+  .proc-table tbody tr:hover td:nth-child(2) {
+    background: #181E26;
   }
 
   .proc-cmd {
