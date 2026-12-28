@@ -5,6 +5,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const os = require("node:os");
 const {
   PKG,
   CSP,
@@ -914,5 +915,187 @@ test("token mode: every /api route and asset needs the token; crafted ?token= re
     }
     const rootRedirect = await rawRequest(base + "/?token=" + enc + "&view=logs");
     assert.equal(rootRedirect.headers.location, "/?view=logs", "non-token query params survive the redirect");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DNS-rebinding guard (token-less loopback mode) and token-mode behaviour
+// ---------------------------------------------------------------------------
+
+test("DNS-rebinding guard: token-less mode rejects foreign Host headers with 403 (JSON for /api/*, text otherwise) and accepts loopback names", BASE, async () => {
+  await withServer({}, async ({ base, port }) => {
+    const badHosts = [
+      "evil.example",
+      "evil.example:" + port,
+      "192.168.1.20:" + port,
+      "localhost.evil.example",
+      "127.0.0.1.evil.example",
+      "notlocalhost",
+    ];
+    for (const host of badHosts) {
+      const api = await rawRequest(base + "/api/snapshot", { headers: { Host: host } });
+      assert.equal(api.status, 403, `Host ${host}: /api/snapshot is 403`);
+      assert.match(api.headers["content-type"], /^application\/json/, `Host ${host}: 403 API body is JSON`);
+      let body = null;
+      try {
+        body = JSON.parse(api.text);
+      } catch {
+        body = null;
+      }
+      assert.ok(body && typeof body.error === "string", `Host ${host}: 403 JSON carries { error }`);
+      assert.ok(!/kestrel|readOnly|hostname|insights/.test(api.text), `Host ${host}: 403 body does not leak snapshot data`);
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+        assert.equal(api.headers[name], value, `Host ${host}: ${name} on 403 JSON`);
+      }
+      assert.equal(api.headers["access-control-allow-origin"], undefined, `Host ${host}: no CORS header on 403`);
+
+      const page = await rawRequest(base + "/", { headers: { Host: host } });
+      assert.equal(page.status, 403, `Host ${host}: / is 403`);
+      assert.match(page.headers["content-type"], /^text\/plain/, `Host ${host}: 403 page is text/plain`);
+      assert.ok(!/<html/i.test(page.text), `Host ${host}: 403 page is not the app shell`);
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+        assert.equal(page.headers[name], value, `Host ${host}: ${name} on 403 text`);
+      }
+
+      const asset = await rawRequest(base + "/assets/app.js", { headers: { Host: host } });
+      assert.equal(asset.status, 403, `Host ${host}: bundled assets are not served under a foreign Host`);
+
+      // The host check runs before routing: even unknown routes and streams are refused.
+      const unknownApi = await rawRequest(base + "/api/does-not-exist", { headers: { Host: host } });
+      assert.equal(unknownApi.status, 403, `Host ${host}: unknown /api path under a foreign Host is 403, not 404`);
+      assert.match(unknownApi.headers["content-type"], /^application\/json/);
+      const stream = await rawRequest(base + "/api/stream", { headers: { Host: host } });
+      assert.equal(stream.status, 403, `Host ${host}: /api/stream under a foreign Host is 403`);
+      assert.match(stream.headers["content-type"], /^application\/json/);
+    }
+
+    const goodHosts = [
+      "localhost:" + port,
+      "LOCALHOST:" + port,
+      "app.localhost:" + port,
+      "a.b.localhost",
+      "127.0.0.1:" + port,
+      "127.0.0.2:" + port,
+      "[::1]:" + port,
+      os.hostname(),
+      os.hostname() + ":" + port,
+    ];
+    for (const host of goodHosts) {
+      const r = await rawRequest(base + "/api/healthz", { headers: { Host: host } });
+      assert.equal(r.status, 200, `Host ${host}: allowed on /api/healthz`);
+      assert.deepEqual(JSON.parse(r.text), { ok: true, name: "mothlight", version: PKG.version });
+      const shell = await rawRequest(base + "/", { headers: { Host: host } });
+      assert.equal(shell.status, 200, `Host ${host}: allowed on /`);
+      assert.match(shell.headers["content-type"], /^text\/html/);
+    }
+  });
+});
+
+test("DNS-rebinding guard is off in token mode: a foreign Host is gated by the token alone (401 without, 200 with)", DEMO, async () => {
+  await withServer({ token: SECRET }, async ({ base }) => {
+    const noToken = await rawRequest(base + "/api/snapshot", { headers: { Host: "evil.example" } });
+    assert.equal(noToken.status, 401, "foreign Host without a token is 401, not 403");
+    assert.deepEqual(JSON.parse(noToken.text), { error: "A token is required." });
+
+    const withHeader = await rawRequest(base + "/api/snapshot", {
+      headers: { Host: "evil.example", "X-Mothlight-Token": SECRET },
+    });
+    assert.equal(withHeader.status, 200, "foreign Host with a valid token header is served");
+    assert.equal(JSON.parse(withHeader.text).meta.hostname, "kestrel-vps");
+
+    const withBearer = await rawRequest(base + "/api/snapshot", {
+      headers: { Host: "evil.example:1234", Authorization: "Bearer " + SECRET },
+    });
+    assert.equal(withBearer.status, 200, "foreign Host with a valid bearer token is served");
+
+    const rootNoToken = await rawRequest(base + "/", { headers: { Host: "evil.example" } });
+    assert.equal(rootNoToken.status, 401, "foreign Host on / without a token gets the token page (401)");
+    assert.match(rootNoToken.headers["content-type"], /^text\/html/);
+
+    const rootWithCookie = await rawRequest(base + "/", {
+      headers: { Host: "evil.example", Cookie: "ml_token=" + encodeURIComponent(SECRET) },
+    });
+    assert.equal(rootWithCookie.status, 200, "foreign Host on / with a valid cookie is served");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Resource limits: SSE client cap and HTTP server timeouts
+// ---------------------------------------------------------------------------
+
+test("resource limits: 24 live SSE streams are accepted, the 25th gets 503 JSON + Retry-After: 5, and a freed slot is reusable", BASE, async () => {
+  await withServer({ intervalMs: 1000 }, async ({ base, app }) => {
+    assert.equal(app.server.maxConnections, 256, "server.maxConnections is 256");
+    assert.equal(app.server.headersTimeout, 20000, "server.headersTimeout is 20 s");
+    assert.equal(app.server.requestTimeout, 30000, "server.requestTimeout is 30 s");
+
+    const streams = [];
+    try {
+      for (let i = 0; i < 24; i++) {
+        const s = await openRaw(base + "/api/stream");
+        streams.push(s);
+        assert.equal(s.status, 200, `stream ${i + 1}/24 accepted with 200`);
+        assert.match(String(s.headers["content-type"]), /^text\/event-stream/);
+        assert.equal(s.headers["x-accel-buffering"], "no");
+      }
+
+      const over = await rawRequest(base + "/api/stream");
+      assert.equal(over.status, 503, "25th concurrent stream is refused with 503");
+      assert.match(over.headers["content-type"], /^application\/json/, "503 body is JSON");
+      assert.equal(over.headers["retry-after"], "5", "503 carries Retry-After: 5");
+      const body = JSON.parse(over.text);
+      assert.ok(body && typeof body.error === "string" && body.error.length > 0, "503 JSON carries { error }");
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+        assert.equal(over.headers[name], value, `503: ${name} header`);
+      }
+
+      // Non-stream routes keep working while the live-stream slots are full.
+      const health = await rawRequest(base + "/api/healthz");
+      assert.equal(health.status, 200, "/api/healthz still answers while SSE slots are full");
+
+      // Closing one stream frees exactly one slot.
+      streams[0].destroy();
+      streams.shift();
+      let reuse = null;
+      await waitFor(
+        async () => {
+          const s = await openRaw(base + "/api/stream");
+          if (s.status === 200) {
+            reuse = s;
+            return true;
+          }
+          s.destroy();
+          return false;
+        },
+        { timeoutMs: 5000, intervalMs: 50, label: "a freed SSE slot to become reusable" }
+      );
+      streams.push(reuse);
+      assert.match(String(reuse.headers["content-type"]), /^text\/event-stream/);
+
+      const again = await rawRequest(base + "/api/stream");
+      assert.equal(again.status, 503, "the cap still holds at 24 after a slot is reused");
+    } finally {
+      for (const s of streams) s.destroy();
+    }
+
+    // Once every stream is gone, new connections are accepted again.
+    let after = null;
+    try {
+      await waitFor(
+        async () => {
+          const s = await openRaw(base + "/api/stream");
+          if (s.status === 200) {
+            after = s;
+            return true;
+          }
+          s.destroy();
+          return false;
+        },
+        { timeoutMs: 5000, intervalMs: 50, label: "SSE slots to free up after all clients disconnect" }
+      );
+      assert.equal(after.status, 200, "streams are accepted again after all clients disconnect");
+    } finally {
+      if (after) after.destroy();
+    }
   });
 });
