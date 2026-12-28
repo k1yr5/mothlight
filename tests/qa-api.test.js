@@ -1242,6 +1242,83 @@ test('token query on API paths: 303 keeps other query params, strips token; wron
   }
 });
 
+// Probed on the real bundle (3f3bb79): the token cookie exchange appends `; Secure` only when
+// --cookie-secure or MOTHLIGHT_COOKIE_SECURE=1/true is set (TLS reverse proxy mode). The default
+// stays off so plain-HTTP loopback keeps working, and a supplied token never reaches the banner.
+test('--cookie-secure / MOTHLIGHT_COOKIE_SECURE adds Secure to the token cookie only when enabled', { skip: SKIP_BUNDLE }, async () => {
+  const token = 'qa-cookie-secure-77';
+  const baseAttrs = 'Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict';
+
+  // Default (token supplied via env): no Secure attribute, cookie still opens the API over HTTP.
+  const plain = await startServer(['--demo', '--no-open', '--port', '0'], { env: { MOTHLIGHT_TOKEN: token } });
+  try {
+    assert.ok(!plain.stdout.includes(token), 'banner does not echo a supplied token');
+    const res = await get(plain.base, `/?token=${token}`);
+    assert.equal(res.status, 303, 'default exchange 303');
+    assertSecurityHeaders(res, '303 default ?token=');
+    const sc = res.headers.get('set-cookie') || '';
+    assert.ok(sc.startsWith(`ml_token=${token}; `), 'cookie carries token');
+    assert.ok(sc.includes(baseAttrs), 'base cookie attributes');
+    assert.ok(!/;\s*Secure\b/i.test(sc), `default cookie has no Secure attribute: ${sc}`);
+    const cookie = sc.split(';')[0];
+    const authed = await get(plain.base, '/api/healthz', { headers: { Cookie: cookie } });
+    assert.equal(authed.status, 200, 'plain-HTTP cookie still authenticates');
+  } finally {
+    await plain.stop();
+  }
+
+  // Flag and env forms: Secure appended after SameSite=Strict; other query params and the
+  // 401-on-wrong-token behaviour are unchanged.
+  const variants = [
+    { label: '--cookie-secure flag', args: ['--cookie-secure'], env: { MOTHLIGHT_TOKEN: token } },
+    { label: 'MOTHLIGHT_COOKIE_SECURE=1', args: [], env: { MOTHLIGHT_TOKEN: token, MOTHLIGHT_COOKIE_SECURE: '1' } },
+    { label: 'MOTHLIGHT_COOKIE_SECURE=true', args: [], env: { MOTHLIGHT_TOKEN: token, MOTHLIGHT_COOKIE_SECURE: 'true' } },
+  ];
+  for (const v of variants) {
+    const srv = await startServer(['--demo', '--no-open', '--port', '0', ...v.args], { env: v.env });
+    try {
+      assert.ok(!srv.stdout.includes(token), `${v.label}: banner does not echo token`);
+      const res = await get(srv.base, `/?token=${token}&view=logs`);
+      assert.equal(res.status, 303, `${v.label}: 303`);
+      assert.equal(res.headers.get('location'), '/?view=logs', `${v.label}: Location keeps other params`);
+      assertSecurityHeaders(res, `${v.label}: 303`);
+      const sc = res.headers.get('set-cookie') || '';
+      assert.equal(sc, `ml_token=${token}; ${baseAttrs}; Secure`, `${v.label}: exact Secure cookie`);
+      const wrong = await get(srv.base, '/api/healthz?token=nope');
+      assert.equal(wrong.status, 401, `${v.label}: wrong token still 401`);
+      assert.equal(wrong.headers.get('set-cookie'), null, `${v.label}: wrong token sets no cookie`);
+      const cookie = sc.split(';')[0];
+      const authed = await get(srv.base, '/api/healthz', { headers: { Cookie: cookie } });
+      assert.equal(authed.status, 200, `${v.label}: cookie authenticates`);
+    } finally {
+      await srv.stop();
+    }
+  }
+
+  // Env off value stays off; inline value on the boolean flag is rejected with exit 2; help lists both forms.
+  const off = await startServer(['--demo', '--no-open', '--port', '0'], {
+    env: { MOTHLIGHT_TOKEN: token, MOTHLIGHT_COOKIE_SECURE: '0' },
+  });
+  try {
+    const res = await get(off.base, `/?token=${token}`);
+    assert.equal(res.status, 303, 'env 0 exchange 303');
+    const sc = res.headers.get('set-cookie') || '';
+    assert.ok(!/;\s*Secure\b/i.test(sc), `MOTHLIGHT_COOKIE_SECURE=0 stays off: ${sc}`);
+  } finally {
+    await off.stop();
+  }
+
+  const bad = await runCli(['--demo', '--json', '--cookie-secure=1'], { timeoutMs: 10000 });
+  assert.equal(bad.code, 2, 'inline value on boolean --cookie-secure exits 2');
+  assert.equal(bad.stdout.trim(), '', 'rejected inline boolean prints nothing on stdout');
+  assert.match(bad.stderr, /does not take a value/i, 'rejected inline boolean explains the usage error');
+
+  const help = await runCli(['--help'], { timeoutMs: 10000 });
+  assert.equal(help.code, 0, '--help exits 0');
+  assert.match(help.stdout, /--cookie-secure/, 'help lists --cookie-secure');
+  assert.match(help.stdout, /MOTHLIGHT_COOKIE_SECURE=1/, 'help lists MOTHLIGHT_COOKIE_SECURE=1');
+});
+
 // Regression: SPEC §8 says unknown /api/* routes return 404 { error }. Observed at 1a65b75:
 // `POST /api/nope` (and any non-GET method on an unknown /api/* path) returns 405 Method Not
 // Allowed because the router marks every /api/* path as "known". tests/server.test.js currently
