@@ -450,6 +450,34 @@ test('cpu-high: a process without a usable name reads "A process is taking ..." 
   assert.deepEqual(cmd.evidence, ['worker (pid 8) \u2014 97% CPU']);
 });
 
+test('cpu-high: processes without a CPU share read "CPU share not reported" instead of 0% CPU', () => {
+  // Windows process rows carry rssBytes but no CPU percentage.
+  const processes = [
+    { pid: 300, name: 'chrome', cpuPct: null, memPct: 12, rssBytes: 900 * MIB },
+    { pid: 301, name: 'node', cpuPct: undefined, memPct: 8, rssBytes: 400 * MIB },
+    { pid: 302, name: 'idle', cpuPct: 0, memPct: 2, rssBytes: 50 * MIB },
+    { pid: 303, name: 'fourth', cpuPct: 0, memPct: 1, rssBytes: 20 * MIB },
+  ];
+  const out = evaluateChecked(makeInput({ system: { cpu: { usagePct: 93, cores: 4 } }, processes }));
+  const ins = find(out, 'cpu-high');
+  assert.ok(ins);
+  assert.equal(ins.severity, 'notice');
+  assert.equal(ins.title, 'CPU is busy');
+  assert.equal(ins.detail, 'Overall CPU use is 93% across 4 cores.');
+  assert.deepEqual(ins.evidence, [
+    'chrome (pid 300) \u2014 CPU share not reported',
+    'node (pid 301) \u2014 CPU share not reported',
+    'idle (pid 302) \u2014 0% CPU',
+  ]);
+  assert.ok(!ins.evidence.some((line) => line.includes('fourth')));
+  assert.ok(!ins.evidence.some((line) => /chrome|node/.test(line) && line.includes('0%')));
+  for (const line of ins.evidence) assert.ok(!/NaN|undefined|\[object/.test(line));
+
+  // Unmeasured process shares never fire cpu-high on their own.
+  const quiet = evaluateChecked(makeInput({ system: { cpu: { usagePct: 10 } }, processes }));
+  assert.deepEqual(quiet.map((i) => i.id), ['all-clear']);
+});
+
 test('cpu-high: missing overall CPU or core count reads "not reported" instead of inventing 0% or "?"', () => {
   const noCores = find(evaluateChecked(makeInput({ system: { cpu: { usagePct: 95, cores: null } } })), 'cpu-high');
   assert.ok(noCores);
@@ -1185,6 +1213,40 @@ test('all-clear: reports disk usage not measured when there are no usable disk n
   const unmeasured = evaluateChecked(makeInput({ system: { disks: [null, { mount: '/' }] } }));
   assert.deepEqual(unmeasured.map((i) => i.id), ['all-clear']);
   assert.ok(unmeasured[0].detail.includes('disk usage not measured'));
+});
+
+test('all-clear: a missing CPU or memory reading is reported as not reported, never as 0%', () => {
+  const neither = evaluateChecked(makeInput({
+    system: { cpu: { usagePct: null }, mem: { usedPct: null } },
+  }));
+  assert.deepEqual(neither.map((i) => i.id), ['all-clear']);
+  assert.equal(neither[0].title, 'All quiet');
+  assert.equal(neither[0].detail, 'Nothing crosses a threshold right now: CPU usage not reported, memory usage not reported, disk 40% on /.');
+  assert.ok(!neither[0].detail.includes('CPU at 0%'));
+  assert.ok(!neither[0].detail.includes('memory at 0%'));
+
+  const noCpu = evaluateChecked(makeInput({ system: { cpu: { usagePct: undefined } } }));
+  assert.equal(noCpu[0].detail, 'Nothing crosses a threshold right now: CPU usage not reported, memory at 25%, disk 40% on /.');
+
+  const noMem = evaluateChecked(makeInput({ system: { mem: { usedPct: null } } }));
+  assert.equal(noMem[0].detail, 'Nothing crosses a threshold right now: CPU at 10%, memory usage not reported, disk 40% on /.');
+
+  // An explicit zero is real data and still reads 0%.
+  const zero = evaluateChecked(makeInput({ system: { cpu: { usagePct: 0 }, mem: { usedPct: 0 } } }));
+  assert.equal(zero[0].detail, 'Nothing crosses a threshold right now: CPU at 0%, memory at 0%, disk 40% on /.');
+
+  // Nothing at all: no placeholder text or invented figures leak in.
+  const bare = evaluateChecked({});
+  assert.deepEqual(bare.map((i) => i.id), ['no-logs']);
+  const quiet = evaluateChecked({ logs: { sources: [{ id: 'app' }] } });
+  assert.deepEqual(quiet.map((i) => i.id), ['all-clear']);
+  assert.equal(quiet[0].detail, 'Nothing crosses a threshold right now: CPU usage not reported, memory usage not reported, disk usage not measured.');
+  for (const ins of [neither[0], noCpu[0], noMem[0], zero[0], quiet[0]]) {
+    assert.ok(!/NaN|undefined|\[object/.test(ins.detail), ins.detail);
+  }
+  for (const ins of [neither[0], noCpu[0], noMem[0], quiet[0]]) {
+    assert.ok(!ins.detail.includes('at 0%'), `missing readings never read as 0%: ${ins.detail}`);
+  }
 });
 
 test('all-clear: never appears alongside another rule, including note-level rules', () => {

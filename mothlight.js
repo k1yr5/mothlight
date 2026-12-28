@@ -3560,6 +3560,7 @@ function evaluate(input) {
 
   // mem-high
   const memPct = num(mem.usedPct);
+  const memReported = finiteNum(mem.usedPct) !== null;
   if (memPct >= T.memNoticePct) {
     const severity = memPct >= T.memWarnPct ? "warn" : "notice";
     const topMem = processes
@@ -3615,7 +3616,11 @@ function evaluate(input) {
   const byCpu = processes.slice().sort((a, b) => num(b && b.cpuPct) - num(a && a.cpuPct));
   const topProc = byCpu[0] && num(byCpu[0].cpuPct) >= T.procNoticePct ? byCpu[0] : null;
   if (usagePct >= T.cpuNoticePct || topProc) {
-    const evidence = byCpu.slice(0, 3).map((p) => `${slaveText(p, true)} — ${fmtPct(p.cpuPct || 0)} CPU`);
+    // A process whose CPU share was not measured reads "not reported", not "0% CPU".
+    const evidence = byCpu.slice(0, 3).map((p) => {
+      const share = finiteNum(p.cpuPct) === null ? "CPU share not reported" : `${fmtPct(p.cpuPct)} CPU`;
+      return `${slaveText(p, true)} — ${share}`;
+    });
     let title = "CPU is busy";
     let detail;
     if (topProc) {
@@ -3789,11 +3794,14 @@ function evaluate(input) {
     const measured = disks.filter((d) => finiteNum(d.usedPct) !== null);
     const worstDisk = measured.slice().sort((a, b) => num(b.usedPct) - num(a.usedPct))[0];
     const diskPart = worstDisk ? `disk ${fmtPct(worstDisk.usedPct)} on ${diskMount(worstDisk, "/")}` : "disk usage not measured";
+    // Never report a missing CPU or memory reading as 0%.
+    const cpuPart = usageReported ? `CPU at ${fmtPct(usagePct)}` : "CPU usage not reported";
+    const memPart = memReported ? `memory at ${fmtPct(memPct)}` : "memory usage not reported";
     out.push({
       id: "all-clear",
       severity: "note",
       title: "All quiet",
-      detail: `Nothing crosses a threshold right now: CPU at ${fmtPct(usagePct)}, memory at ${fmtPct(memPct)}, ${diskPart}.`,
+      detail: `Nothing crosses a threshold right now: ${cpuPart}, ${memPart}, ${diskPart}.`,
       evidence: [],
     });
   }
