@@ -1342,11 +1342,11 @@ test('defaultExecFn: returns stdout, keeps complete df rows after a non-zero exi
     ['/dev/sdb1', '/var', 50],
   ]);
 
-  // Non-zero exit without encoding: stdout Buffer is decoded to a string.
+  // Non-zero exit with Buffer stdout (encoding: 'buffer') is decoded to a string.
   const bufPartial = defaultExecFn(
     process.execPath,
     ['-e', 'process.stdout.write("plain\\n"); process.exit(3)'],
-    { ...EXEC_OPTS, encoding: undefined }
+    { ...EXEC_OPTS, encoding: 'buffer' }
   );
   assert.equal(bufPartial, 'plain\n');
 
@@ -1625,6 +1625,67 @@ test('collector (unix): Buffer df output is parsed and exec options are fixed', 
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 1024 * 1024,
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
     },
   });
+});
+
+test('collector (unix): df is pinned to the C locale and keeps the inherited environment', () => {
+  const exec = makeExec(DF_FIXTURE);
+  createSystemCollector(baseOpts({ execFn: exec })).collect();
+  const { env } = exec.calls[0].options;
+  assert.equal(env.LC_ALL, 'C');
+  assert.equal(env.LANG, 'C');
+  // The inherited environment is passed through (same keys as process.env).
+  assert.deepEqual(Object.keys(env).sort(), Array.from(new Set([...Object.keys(process.env), 'LC_ALL', 'LANG'])).sort());
+});
+
+test('defaultExecFn: applies its own 1500 ms timeout and utf8 decoding without options', () => {
+  // Called directly with no options (or null): stdout comes back as a string.
+  const ok = defaultExecFn(process.execPath, ['-e', 'process.stdout.write("plain\\n")']);
+  assert.equal(ok, 'plain\n');
+  const viaNull = defaultExecFn(process.execPath, ['-e', 'process.stdout.write("ok")'], null);
+  assert.equal(viaNull, 'ok');
+
+  // The wrapper's built-in timeout aborts a hung child even without caller options.
+  const started = Date.now();
+  const timedOut = defaultExecFn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)']);
+  assert.equal(timedOut, null);
+  assert.ok(Date.now() - started < 5000, 'default timeout must abort the child promptly');
+
+  // Explicit defined options still win over the defaults.
+  const override = defaultExecFn(process.execPath, ['-e', 'process.stdout.write("x")'], { encoding: 'buffer' });
+  assert.equal(Buffer.isBuffer(override), true);
+  assert.equal(override.toString('utf8'), 'x');
+});
+
+test('collector: non-callable execFn (null) is treated as unavailable df and falls back to statfs', () => {
+  const statfsCalls = [];
+  const snap = createSystemCollector(
+    baseOpts({
+      execFn: null,
+      statfs: (p) => {
+        statfsCalls.push(p);
+        return FALLBACK_STAT;
+      },
+    })
+  ).collect();
+  assert.deepEqual(snap.disks, [FALLBACK_DISK]);
+  assert.deepEqual(statfsCalls, ['/']);
+});
+
+test('collector cpu: a prev snapshot without raw times (JSON round-trip) uses the own last counters', () => {
+  // Same collector: the JSON round-tripped prev has no hidden times, so the
+  // collector's own baseline provides the delta.
+  const collector = createSystemCollector(baseOpts({ cpus: seqCpus([PREV_S1, PREV_S2]) }));
+  const first = collector.collect();
+  const roundTripped = JSON.parse(JSON.stringify(first));
+  assert.equal('times' in roundTripped.cpu, false);
+  const second = collector.collect(roundTripped);
+  assert.deepEqual(second.cpu, PREV_DELTA);
+
+  // A fresh collector given only the round-tripped snapshot has no baseline:
+  // it reports usage since boot for the current counters.
+  const fresh = createSystemCollector(baseOpts({ cpus: () => PREV_S2 })).collect(roundTripped);
+  assert.deepEqual(fresh.cpu, PREV_S2_BOOT);
 });

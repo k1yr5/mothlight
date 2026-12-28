@@ -1897,6 +1897,16 @@ const { parseMeminfo, parseDf, filterDisks, dedupeDisks, parseThermal, zeroMem, 
 
 const DF_TIMEOUT_MS = 1500;
 const DF_MAX_BUFFER = 1024 * 1024;
+const EXEC_DEFAULTS = {
+  timeout: DF_TIMEOUT_MS,
+  encoding: 'utf8',
+  windowsHide: true,
+  stdio: ['ignore', 'pipe', 'ignore'],
+  maxBuffer: DF_MAX_BUFFER,
+};
+// Keep df in the C locale so localized digits, separators or headers can
+// never change what parseDf sees.
+const DF_ENV = { ...process.env, LC_ALL: 'C', LANG: 'C' };
 const THERMAL_DIR = '/sys/class/thermal';
 const DRIVE_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 const MEM_TOTAL_TOLERANCE = 0.05;
@@ -1922,8 +1932,16 @@ function defaultStatfs(target) {
 }
 
 function defaultExecFn(file, args, options) {
+  // The wrapper itself guarantees the 1500 ms timeout and text decoding even
+  // when called without options; explicit defined options win.
+  const merged = { ...EXEC_DEFAULTS };
+  if (options && typeof options === 'object') {
+    for (const key of Object.keys(options)) {
+      if (options[key] !== undefined) merged[key] = options[key];
+    }
+  }
   try {
-    return execFileSync(file, args, options);
+    return execFileSync(file, Array.isArray(args) ? args : [], merged);
   } catch (err) {
     // df exits non-zero when any single mount is unreadable (for example a
     // FUSE or network mount returning EACCES) yet still prints every readable
@@ -2251,6 +2269,7 @@ function createSystemCollector(opts = {}) {
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'ignore'],
           maxBuffer: DF_MAX_BUFFER,
+          env: DF_ENV,
         }),
       null
     );
