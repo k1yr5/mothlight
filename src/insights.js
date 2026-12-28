@@ -48,14 +48,27 @@ function pidOf(proc) {
   return Number.isFinite(n) ? n : null;
 }
 
+function cleanText(v) {
+  if (typeof v === "string") return v.trim();
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return "";
+}
+
 function baseName(file) {
   const s = String(file == null ? "" : file).replace(/[\\/]+$/, "");
   const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
   return i >= 0 ? s.slice(i + 1) : s;
 }
 
+// Display label for a database: an explicit name wins, then the file's base name, then "database".
+function dbLabel(db) {
+  const name = cleanText(db && db.name);
+  if (name) return name;
+  return baseName(cleanText(db && db.path)) || "database";
+}
+
 function addrPort(listener, port) {
-  const addr = listener.addr || (listener.family === "ipv6" ? "::" : "0.0.0.0");
+  const addr = cleanText(listener.addr) || (listener.family === "ipv6" ? "::" : "0.0.0.0");
   return `${addr}:${port}`;
 }
 
@@ -102,12 +115,14 @@ function fmtDuration(sec) {
 
 function nameOfProcess(p) {
   if (!p || typeof p !== "object") return "unknown";
-  return String(p.name || p.command || "unknown").split(/\s+/)[0] || "unknown";
+  const raw = cleanText(p.name) || cleanText(p.command);
+  return raw.split(/\s+/)[0] || "unknown";
 }
 
 function slaveText(proc, withPid) {
   const name = nameOfProcess(proc);
   const pid = pidOf(proc);
+  if (name === "unknown") return withPid && pid !== null ? `an unknown process (pid ${pid})` : "an unknown process";
   return withPid && pid !== null ? `${name} (pid ${pid})` : name;
 }
 
@@ -205,7 +220,8 @@ function evaluate(input) {
     let title = "CPU is busy";
     let detail;
     if (topProc) {
-      title = `${nameOfProcess(topProc)} is taking ${fmtPct(topProc.cpuPct)} CPU`;
+      const topName = nameOfProcess(topProc);
+      title = topName === "unknown" ? `A process is taking ${fmtPct(topProc.cpuPct)} CPU` : `${topName} is taking ${fmtPct(topProc.cpuPct)} CPU`;
       detail = `One process is taking most of a core (overall CPU ${fmtPct(usagePct)} across ${cores || "?"} core${cores === 1 ? "" : "s"}). If it stays there, check whether it is expected work or a loop.`;
     } else {
       detail = `Overall CPU use is ${fmtPct(usagePct)} across ${cores || "?"} core${cores === 1 ? "" : "s"}.`;
@@ -233,8 +249,8 @@ function evaluate(input) {
     });
     for (const { port, listeners } of list.slice(0, T.maxPortInsights)) {
       const first = listeners[0];
-      const owner = listeners.find((l) => l.process) || first;
-      const proc = owner.process || null;
+      const owner = listeners.find((l) => cleanText(l.process)) || first;
+      const proc = cleanText(owner.process) || null;
       const pid = pidOf(owner);
       const where = [...new Set(listeners.map((l) => addrPort(l, port)))].join(", ");
       const who = proc
@@ -244,7 +260,7 @@ function evaluate(input) {
           : "an unknown process";
       const web = isWeb(port);
       const evidence = listeners.map((l) => {
-        const pname = l.process || "an unknown process";
+        const pname = cleanText(l.process) || "an unknown process";
         const lpid = pidOf(l);
         return `${addrPort(l, port)} — ${pname}${lpid !== null ? ` (pid ${lpid})` : ""}`;
       });
@@ -264,7 +280,7 @@ function evaluate(input) {
   const errors5m = num(logStats.errors5m);
   if (errors5m >= T.logErrorsNotice) {
     const severity = errors5m >= T.logErrorsWarn ? "warn" : "notice";
-    const top = logStats.topErrorSource ? String(logStats.topErrorSource) : null;
+    const top = cleanText(logStats.topErrorSource) || null;
     const prev = num(logStats.errorsPrev5m);
     const evidence = [`error lines in the last 5 minutes: ${errors5m}`];
     if (prev > 0) evidence.push(`error lines in the 5 minutes before: ${prev}`);
@@ -289,8 +305,8 @@ function evaluate(input) {
       id: "sqlite-wal",
       severity,
       title: "SQLite write-ahead log is large",
-      detail: `${worst.name || "A database"} has a ${fmtBytes(worst.walBytes)} write-ahead log next to a ${fmtBytes(worst.sizeBytes)} database file. Long-running readers can stop SQLite from checkpointing; it is usually harmless, but worth a look.`,
-      evidence: walDbs.map((d) => `${d.name || "database"} — WAL ${fmtBytes(d.walBytes)}, database ${fmtBytes(d.sizeBytes)}`),
+      detail: `${dbLabel(worst)} has a ${fmtBytes(worst.walBytes)} write-ahead log next to a ${fmtBytes(worst.sizeBytes)} database file. Long-running readers can stop SQLite from checkpointing; it is usually harmless, but worth a look.`,
+      evidence: walDbs.map((d) => `${dbLabel(d)} — WAL ${fmtBytes(d.walBytes)}, database ${fmtBytes(d.sizeBytes)}`),
     });
   }
 
@@ -300,7 +316,7 @@ function evaluate(input) {
     if (!db || db.ok === false || !Array.isArray(db.tables)) continue;
     for (const t of db.tables) {
       if (t && num(t.rows) >= T.sqliteBigTableRows) {
-        bigTables.push({ db: db.name || "database", table: t.name || "?", rows: num(t.rows) });
+        bigTables.push({ db: dbLabel(db), table: cleanText(t.name) || "?", rows: num(t.rows) });
       }
     }
   }
@@ -319,9 +335,9 @@ function evaluate(input) {
   // sqlite-error
   for (const db of dbs) {
     if (db.ok === false) {
-      const pathText = db.path ? String(db.path) : "";
-      const name = db.name ? String(db.name) : baseName(pathText) || "database";
-      const errorText = db.error ? String(db.error).trim().replace(/[.!?\s]+$/, "") : "";
+      const pathText = cleanText(db.path);
+      const name = dbLabel(db);
+      const errorText = cleanText(db.error).replace(/[.!?\s]+$/, "");
       out.push({
         id: `sqlite-error-${name}`,
         severity: "notice",

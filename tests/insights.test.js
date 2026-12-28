@@ -80,6 +80,14 @@ function assertSorted(insights) {
   }
 }
 
+function deepFreeze(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Object.keys(value)) deepFreeze(value[key]);
+  }
+  return value;
+}
+
 function evaluateChecked(input) {
   const out = evaluate(input);
   assertShape(out);
@@ -383,7 +391,58 @@ test('cpu-high: high overall usage and a hot process together produce one insigh
   assert.ok(hits[0].detail.includes('2 cores'));
 });
 
+test('cpu-high: a process without a usable name reads "A process is taking ..." and falls back to its command', () => {
+  const unnamed = evaluateChecked(makeInput({
+    processes: [{ pid: 7, name: null, cpuPct: 96, rssBytes: 100 * MIB, memPct: 2 }],
+  }));
+  const ins = find(unnamed, 'cpu-high');
+  assert.ok(ins);
+  assert.equal(ins.title, 'A process is taking 96% CPU');
+  assert.deepEqual(ins.evidence, ['an unknown process (pid 7) \u2014 96% CPU']);
+
+  const fromCommand = evaluateChecked(makeInput({
+    processes: [{ pid: 8, name: '   ', command: 'worker --queue mail', cpuPct: 97, memPct: 1, rssBytes: 50 * MIB }],
+  }));
+  const cmd = find(fromCommand, 'cpu-high');
+  assert.ok(cmd);
+  assert.equal(cmd.title, 'worker is taking 97% CPU');
+  assert.deepEqual(cmd.evidence, ['worker (pid 8) \u2014 97% CPU']);
+});
+
+test('cpu-high and mem-high: an unnamed process with no pid keeps the plain "an unknown process" wording', () => {
+  const out = evaluateChecked(makeInput({
+    system: { cpu: { usagePct: 10 }, mem: { usedPct: 90 } },
+    processes: [{ name: {}, cpuPct: 95, memPct: 12, rssBytes: 300 * MIB }],
+  }));
+  const cpu = find(out, 'cpu-high');
+  assert.equal(cpu.title, 'A process is taking 95% CPU');
+  assert.deepEqual(cpu.evidence, ['an unknown process \u2014 95% CPU']);
+  const mem = find(out, 'mem-high');
+  assert.deepEqual(mem.evidence, [
+    'used 2.0 GiB \u00b7 available 6.0 GiB \u00b7 total 8.0 GiB',
+    'an unknown process \u2014 12% memory, 300 MiB RSS',
+  ]);
+});
+
 // ------------------------------------------------------------------ port-open
+
+test('port-open: object-valued process names and addresses fall back to plain wording', () => {
+  const ports = [
+    { port: 22, public: true, addr: {}, family: 'ipv4', process: {}, pid: 5 },
+    { port: 8080, public: true, addr: ' 10.0.0.5 ', family: 'ipv4', process: '  node  ', pid: 6 },
+  ];
+  const out = evaluateChecked(makeInput({ network: { ports } }));
+  const ssh = find(out, 'port-open-22');
+  assert.ok(ssh.detail.startsWith('an unknown process (pid 5) is listening on 0.0.0.0:22 '));
+  assert.deepEqual(ssh.evidence, ['0.0.0.0:22 \u2014 an unknown process (pid 5)']);
+  const web = find(out, 'port-open-8080');
+  assert.ok(web.detail.startsWith('node (pid 6) is listening on 10.0.0.5:8080 '));
+  assert.deepEqual(web.evidence, ['10.0.0.5:8080 \u2014 node (pid 6)']);
+  for (const ins of out) {
+    const text = [ins.title, ins.detail, ...ins.evidence].join('\n');
+    assert.ok(!text.includes('[object'), `${ins.id} leaks an object`);
+  }
+});
 
 test('port-open: non-public, loopback-only and flagless listeners are ignored', () => {
   const ports = [
@@ -559,6 +618,15 @@ test('log-errors: top source and previous count are carried in detail and eviden
   assert.ok(!warn.detail.includes('most of them from'));
   assert.ok(!warn.detail.includes('before'));
   assert.ok(!warn.detail.includes('undefined'));
+});
+
+test('log-errors: a non-text topErrorSource is ignored instead of leaking an object', () => {
+  const out = evaluateChecked(makeInput({ logStats: { errors5m: 6, errorsPrev5m: 0, topErrorSource: {} } }));
+  const ins = find(out, 'log-errors');
+  assert.ok(ins);
+  assert.deepEqual(ins.evidence, ['error lines in the last 5 minutes: 6']);
+  assert.ok(!ins.detail.includes('most of them from'));
+  assert.ok(!ins.detail.includes('[object'));
 });
 
 // ------------------------------------------------------------------ sqlite-wal
@@ -744,6 +812,48 @@ test('sqlite-error: id uses the base name when only a path is given', () => {
   assert.equal(fallback.title, 'Could not read database');
   assert.ok(fallback.detail.includes('read-only: unreadable.'));
   assert.deepEqual(fallback.evidence, ['database']);
+});
+
+test('sqlite rules fall back to the file name when a database has no usable name', () => {
+  const dbs = [
+    {
+      path: '/srv/app/data/shop.sqlite',
+      ok: true,
+      sizeBytes: 120 * MIB,
+      walBytes: 41 * MIB,
+      tables: [{ name: 'orders', rows: 1400000 }],
+    },
+    { name: '   ', path: '/srv/app/data/sessions.sqlite', ok: true, sizeBytes: 4 * MIB, walBytes: 0, tables: [] },
+    { name: [], path: 'C:\\data\\broken.sqlite', ok: false, error: 'File is not a database', sizeBytes: 1 * MIB, walBytes: 40 * MIB },
+    { name: {}, ok: false, error: 'unreadable' },
+  ];
+  const out = evaluateChecked(makeInput({ dbs }));
+
+  const wal = find(out, 'sqlite-wal');
+  assert.ok(wal);
+  assert.ok(wal.detail.startsWith('shop.sqlite has a 41.0 MiB write-ahead log'));
+  assert.deepEqual(wal.evidence, [
+    'shop.sqlite \u2014 WAL 41.0 MiB, database 120 MiB',
+    'broken.sqlite \u2014 WAL 40.0 MiB, database 1.0 MiB',
+  ]);
+
+  const big = find(out, 'sqlite-big');
+  assert.ok(big.detail.startsWith('shop.sqlite.orders holds 1,400,000 rows.'));
+  assert.deepEqual(big.evidence, ['shop.sqlite.orders \u2014 1,400,000 rows']);
+
+  const broken = find(out, 'sqlite-error-broken.sqlite');
+  assert.equal(broken.title, 'Could not read broken.sqlite');
+  assert.equal(broken.detail, 'mothlight could not open C:\\data\\broken.sqlite read-only: File is not a database. Check the path and file permissions.');
+  assert.deepEqual(broken.evidence, ['C:\\data\\broken.sqlite']);
+
+  const fallback = find(out, 'sqlite-error-database');
+  assert.equal(fallback.title, 'Could not read database');
+  assert.ok(fallback.detail.includes('read-only: unreadable.'));
+  assert.deepEqual(fallback.evidence, ['database']);
+  assert.deepEqual(out.filter((i) => i.id.startsWith('sqlite-error-')).map((i) => i.id), [
+    'sqlite-error-broken.sqlite',
+    'sqlite-error-database',
+  ]);
 });
 
 // ------------------------------------------------------------------ recent-boot
@@ -985,6 +1095,87 @@ test('tolerates partial and malformed sections without throwing', () => {
   const port = find(fourth, 'port-open-80');
   assert.equal(port.severity, 'note');
   assert.equal(port.evidence[0], '0.0.0.0:80 \u2014 an unknown process');
+});
+
+test('tolerates deeply frozen input and never mutates it, even when every rule fires', () => {
+  const input = deepFreeze(makeInput({
+    system: {
+      cpu: { cores: 4, usagePct: 93 },
+      mem: { usedPct: 96, swapTotalBytes: 2 * GIB, swapUsedBytes: GIB, swapUsedPct: 70 },
+      load: [9.5, 6, 4],
+      uptimeSec: 120,
+      disks: [disk('/home', 86), disk('/var', 94), disk('/', 85)],
+    },
+    network: {
+      ports: [
+        { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 80, public: true, process: 'nginx', pid: 1 },
+        { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 5432, public: true, process: 'postgres', pid: 2 },
+        { proto: 'tcp', family: 'ipv6', addr: '[::]', port: 5432, public: true, process: 'postgres', pid: 2 },
+      ],
+    },
+    processes: [
+      { pid: 50, name: 'hot', cpuPct: 30, memPct: 50, rssBytes: 4 * GIB },
+      { pid: 51, name: 'warm', cpuPct: 10, memPct: 10, rssBytes: 500 * MIB },
+      { pid: 52, name: 'cool', cpuPct: 5, memPct: 5, rssBytes: 200 * MIB },
+      { pid: 53, name: 'idle', cpuPct: 1, memPct: 1, rssBytes: 100 * MIB },
+    ],
+    dbs: [
+      { name: 'shop.sqlite', ok: true, sizeBytes: 120 * MIB, walBytes: 64 * MIB, tables: [{ name: 'orders', rows: 1400000 }, { name: 'items', rows: 1200000 }] },
+      { name: 'shop.sqlite', ok: true, sizeBytes: 10 * MIB, walBytes: 40 * MIB, tables: [] },
+      { name: 'broken.sqlite', path: '/srv/app/data/broken.sqlite', ok: false, error: 'File not found' },
+    ],
+    logStats: { errors5m: 30, errorsPrev5m: 4, topErrorSource: 'app' },
+  }));
+  const before = JSON.stringify(input);
+  const out = evaluateChecked(input);
+  assert.deepEqual(out.map((i) => i.id), [
+    'disk-high',
+    'load-high',
+    'log-errors',
+    'mem-high',
+    'cpu-high',
+    'port-open-5432',
+    'sqlite-error-broken.sqlite',
+    'sqlite-wal',
+    'swap-high',
+    'port-open-80',
+    'recent-boot',
+    'sqlite-big',
+  ]);
+  assert.deepEqual(evaluate(input), out);
+  assert.equal(JSON.stringify(input), before);
+});
+
+test('numeric strings in snapshot fields are read as numbers at the thresholds', () => {
+  const out = evaluateChecked(makeInput({
+    system: {
+      cpu: { cores: '4', usagePct: '10' },
+      mem: { usedPct: '88', swapTotalBytes: '2147483648', swapUsedPct: '60' },
+      load: ['8.01', '4', '3'],
+      uptimeSec: '120',
+      disks: [disk('/', '92')],
+    },
+    logStats: { errors5m: '25', errorsPrev5m: '4', topErrorSource: 'app' },
+    dbs: [{
+      name: 'shop.sqlite',
+      ok: true,
+      sizeBytes: '125829120',
+      walBytes: String(32 * MIB),
+      tables: [{ name: 'orders', rows: '1000000' }],
+    }],
+  }));
+  assert.equal(find(out, 'disk-high').severity, 'warn');
+  assert.equal(find(out, 'mem-high').severity, 'notice');
+  assert.equal(find(out, 'swap-high').severity, 'notice');
+  assert.equal(find(out, 'load-high').severity, 'warn');
+  assert.equal(find(out, 'log-errors').severity, 'warn');
+  assert.equal(find(out, 'sqlite-wal').severity, 'notice');
+  assert.equal(find(out, 'sqlite-big').severity, 'note');
+  assert.equal(find(out, 'recent-boot').severity, 'note');
+  assert.equal(find(out, 'cpu-high'), undefined);
+  assert.equal(find(out, 'all-clear'), undefined);
+  assert.ok(find(out, 'log-errors').detail.includes('(the 5 minutes before had 4)'));
+  assert.deepEqual(find(out, 'sqlite-big').evidence, ['shop.sqlite.orders \u2014 1,000,000 rows']);
 });
 
 // ------------------------------------------------------------------ _format
