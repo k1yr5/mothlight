@@ -1252,3 +1252,151 @@ test("SSE: every connected client gets broadcasts; an abruptly aborted client ne
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// query, alias and runtime contract edge cases
+// ---------------------------------------------------------------------------
+
+test("GET /api/logs: q is a literal substring (regex metacharacters never act as a pattern), + decodes to a space", DEMO, async () => {
+  await withServer({}, async ({ base }) => {
+    const all = await httpGet(base + "/api/logs?limit=2000");
+    assert.equal(all.status, 200);
+    assert.ok(all.json.lines.length >= 10, "demo buffered a useful number of lines");
+
+    // Regex metacharacters must be matched literally. If any of these were compiled as a
+    // pattern they would match nearly every line in the buffer.
+    for (const needle of [".*", ".+", "[a-z]+", "\\d+", "^GET", "200$", "(?:)", "a|b"]) {
+      const r = await httpGet(base + "/api/logs?limit=2000&q=" + encodeURIComponent(needle));
+      assert.equal(r.status, 200, `q=${needle}: status`);
+      assert.ok(Array.isArray(r.json.lines), `q=${needle}: lines array`);
+      assert.equal(r.json.total, r.json.lines.length, `q=${needle}: total equals returned lines when under the limit`);
+      for (const line of r.json.lines) {
+        assertLineShape(line);
+        assert.ok(
+          line.text.toLowerCase().includes(needle.toLowerCase()),
+          `q=${needle}: matched line contains the literal needle (${JSON.stringify(line.text.slice(0, 80))})`
+        );
+      }
+      if (needle === ".*" || needle === "^GET" || needle === "200$") {
+        assert.equal(r.json.lines.length, 0, `q=${needle}: no demo line contains it literally, so nothing matches`);
+      }
+    }
+
+    // "+" in a query string is a space: "products+200" finds the app log line "GET /api/products 200".
+    const plus = await httpGet(base + "/api/logs?limit=2000&q=products+200");
+    assert.equal(plus.status, 200);
+    assert.ok(plus.json.lines.length >= 1, "q=products+200 matches at least the seeded app line");
+    for (const line of plus.json.lines) {
+      assert.ok(line.text.toLowerCase().includes("products 200"), "q=products+200 matched the spaced phrase");
+    }
+    const pct = await httpGet(base + "/api/logs?limit=2000&q=products%20200");
+    assert.ok(pct.json.lines.length >= 1, "percent-encoded space behaves the same as +");
+
+    // Case-insensitive match across sources.
+    const lower = await httpGet(base + "/api/logs?limit=2000&q=PRODUCTS");
+    const upper = await httpGet(base + "/api/logs?limit=2000&q=products");
+    assert.ok(lower.json.lines.length >= 1);
+    assert.ok(upper.json.lines.length >= lower.json.lines.length, "the buffer only grows between requests");
+    for (const line of lower.json.lines) assert.ok(line.text.toLowerCase().includes("products"));
+  });
+});
+
+test("GET /api/logs: empty filter values mean no filter; unknown level or source matches nothing", DEMO, async () => {
+  await withServer({}, async ({ base }) => {
+    const plain = await httpGet(base + "/api/logs?limit=2000");
+    assert.equal(plain.status, 200);
+    const empty = await httpGet(base + "/api/logs?limit=2000&level=&source=&q=");
+    assert.equal(empty.status, 200);
+    assert.ok(empty.json.lines.length >= plain.json.lines.length - 1, "empty level/source/q do not drop lines");
+    assert.ok(empty.json.total >= plain.json.lines.length, "empty filters keep the full total");
+    const levels = new Set(empty.json.lines.map((l) => l.level));
+    assert.ok(levels.size >= 3, `empty level= keeps every level (saw ${[...levels].join(",")})`);
+
+    for (const qs of ["level=fatal", "source=no-such-source", "level=ERROR", "source=NGINX-ACCESS"]) {
+      const r = await httpGet(base + "/api/logs?limit=2000&" + qs);
+      assert.equal(r.status, 200, `${qs}: status`);
+      assert.deepEqual(r.json.lines, [], `${qs}: no lines`);
+      assert.equal(r.json.total, 0, `${qs}: total 0 (filters are exact and case-sensitive)`);
+    }
+
+    // q is combined with the other filters (AND semantics).
+    const combo = await httpGet(base + "/api/logs?limit=2000&level=error&source=nginx-error&q=502");
+    assert.equal(combo.status, 200);
+    for (const line of combo.json.lines) {
+      assertLineShape(line);
+      assert.equal(line.level, "error");
+      assert.equal(line.source, "nginx-error");
+      assert.ok(line.text.includes("502"));
+    }
+  });
+});
+
+test("GET /index.html aliases /, /favicon.ico is 204, and bundled assets ignore query strings", BASE, async () => {
+  await withServer({}, async ({ base }) => {
+    const root = await httpGet(base + "/");
+    const alias = await httpGet(base + "/index.html");
+    assert.equal(alias.status, 200);
+    assert.equal(alias.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.equal(alias.text, root.text, "/index.html serves the same bundled HTML as /");
+    assertSecurityHeaders(alias.headers, "/index.html");
+    assertNoCors(alias.headers, "/index.html");
+
+    const rawFavicon = await rawRequest(base + "/favicon.ico");
+    assert.equal(rawFavicon.status, 204, "/favicon.ico is 204 No Content");
+    assert.equal(rawFavicon.text, "", "/favicon.ico body is empty");
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      assert.equal(rawFavicon.headers[name], value, `/favicon.ico: ${name} header`);
+    }
+
+    for (const [file, type] of [
+      ["app.css", /^text\/css/],
+      ["app.js", /^text\/javascript/],
+      ["icon.svg", /^image\/svg\+xml/],
+    ]) {
+      const bare = await httpGet(base + "/assets/" + file);
+      const versioned = await httpGet(base + "/assets/" + file + "?v=2&cache=bust");
+      assert.equal(bare.status, 200);
+      assert.equal(versioned.status, 200, `${file}: query string still resolves the bundled asset`);
+      assert.match(versioned.headers.get("content-type"), type);
+      assert.equal(versioned.headers.get("cache-control"), "no-cache");
+      assert.equal(versioned.text, bare.text, `${file}: same body with a cache-busting query`);
+      assertSecurityHeaders(versioned.headers, `/assets/${file}?v=2`);
+    }
+
+    // Directory listing and traversal-flavoured paths stay closed.
+    // (A dot-segment path like /assets/../index.html is normalised by URL parsing to /index.html,
+    // which only ever serves the bundled shell — same as the root, never a file from disk.)
+    for (const p of ["/assets/", "/assets", "/src/server.js", "/%2e%2e/package.json", "/..%2f..%2fpackage.json"]) {
+      const r = await httpGet(base + p);
+      assert.ok(r.status === 404 || r.status === 400 || r.status === 301 || r.status === 308, `${p}: not served (got ${r.status})`);
+      assert.ok(!r.text.includes("createMothlight"), `${p}: never leaks source files`);
+    }
+    const dotSegment = await httpGet(base + "/assets/../index.html");
+    assert.equal(dotSegment.status, 200);
+    assert.equal(dotSegment.text, root.text, "dot segments normalise to the bundled shell, nothing from disk");
+  });
+});
+
+test("start() resolves with { url, port, host } and createMothlight exposes the SPEC runtime surface", BASE, async () => {
+  const srv = await startServer({ history: 12, intervalMs: 250 });
+  try {
+    assert.equal(typeof srv.app.start, "function");
+    assert.equal(typeof srv.app.stop, "function");
+    assert.equal(typeof srv.app.snapshot, "function");
+    assert.equal(typeof srv.app.tickNow, "function");
+    assert.ok(srv.app.server && typeof srv.app.server.address === "function", "exposes the underlying http.Server");
+    assert.equal(srv.info.host, "127.0.0.1");
+    assert.equal(srv.info.port, srv.port);
+    assert.ok(Number.isInteger(srv.port) && srv.port > 0 && srv.port < 65536, `ephemeral port in range (got ${srv.port})`);
+    assert.equal(srv.info.url, `http://127.0.0.1:${srv.port}`, "url uses the bound host and actual port");
+    const addr = srv.app.server.address();
+    assert.equal(addr.port, srv.port, "http.Server is listening on the reported port");
+    assert.equal(addr.address, "127.0.0.1", "loopback only");
+    const snap = srv.app.snapshot();
+    assert.equal(snap.meta.intervalMs, 250);
+    assert.equal(snap.meta.historySize, 12);
+    assert.equal(snap.meta.readOnly, true);
+  } finally {
+    await srv.close();
+  }
+});
