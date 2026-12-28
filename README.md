@@ -117,11 +117,36 @@ Packaging is included in the repository:
 
   To watch host logs or databases from the container, mount them read-only and pass matching `--logs` / `--db` flags; [docs/USAGE.md](docs/USAGE.md#docker) has the details.
 
-### GitHub Packages
+### Packages & Containers
 
-Every release is published in two forms, built from the same commit as the release tag by [`.github/workflows/publish.yml`](.github/workflows/publish.yml):
+Every release is published by [`.github/workflows/publish.yml`](.github/workflows/publish.yml) from the same commit as the release tag:
 
-- **Container image** — `ghcr.io/k1yr5/mothlight`, built for `linux/amd64` and `linux/arm64`, tagged `0.1.0`, `0.1`, `latest` and `sha-<short>`:
+- **npm (npmjs.org)** — install directly without extra registry config:
+
+  ```bash
+  npm install -g @k1yr5/mothlight
+  mothlight --demo
+  ```
+
+  Or run once without installing: `npx @k1yr5/mothlight --demo`.
+
+- **npm (GitHub Packages)** — `@k1yr5/mothlight` is also mirrored on GitHub Packages. GitHub's npm registry asks for authentication even on public packages, so add a token with `read:packages` to `~/.npmrc` once:
+
+  ```ini
+  @k1yr5:registry=https://npm.pkg.github.com
+  //npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
+  ```
+
+  Then install:
+
+  ```bash
+  npm install -g @k1yr5/mothlight --registry=https://npm.pkg.github.com
+  mothlight --demo
+  ```
+
+  The tarball carries `mothlight.js` (as the `mothlight` binary), this README, the changelog and the screenshots it shows. There are still no dependencies. Package page: <https://github.com/k1yr5/mothlight/pkgs/npm/mothlight>.
+
+- **Container image (GHCR & Docker Hub)** — `ghcr.io/k1yr5/mothlight` (and `docker.io/k1yr5/mothlight` when Docker Hub credentials are configured), built for `linux/amd64` and `linux/arm64`, tagged `0.1.0`, `0.1`, `latest` and `sha-<short>`:
 
   ```bash
   TOKEN="$(openssl rand -hex 16)"
@@ -132,22 +157,6 @@ Every release is published in two forms, built from the same commit as the relea
   ```
 
   It is the same image the Dockerfile describes: `node:24-alpine`, the unprivileged `node` user, only `mothlight.js` and its paperwork inside. No `MOTHLIGHT_TOKEN`? The container creates one and prints the full URL in `docker logs`. Package page: <https://github.com/k1yr5/mothlight/pkgs/container/mothlight>.
-
-- **npm package** — `@k1yr5/mothlight` on GitHub Packages. GitHub's npm registry asks for authentication even on public packages, so add a token with `read:packages` to `~/.npmrc` once:
-
-  ```ini
-  @k1yr5:registry=https://npm.pkg.github.com
-  //npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
-  ```
-
-  Then install it globally and run `mothlight`:
-
-  ```bash
-  npm install -g @k1yr5/mothlight --registry=https://npm.pkg.github.com
-  mothlight --demo
-  ```
-
-  The tarball carries `mothlight.js` (as the `mothlight` binary), this README, the changelog and the screenshots it shows. There are still no dependencies. Package page: <https://github.com/k1yr5/mothlight/pkgs/npm/mothlight>.
 
 ## What it does not do
 

@@ -13,10 +13,10 @@
     "url": "https://github.com/k1yr5/mothlight/issues"
   },
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "access": "public"
   },
   "bin": {
-    "mothlight": "./mothlight.js"
+    "mothlight": "mothlight.js"
   },
   "files": [
     "mothlight.js",

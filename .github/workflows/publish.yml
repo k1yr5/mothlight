@@ -1,8 +1,10 @@
 name: Publish
 
-# Publishes the two GitHub Packages artefacts for a release:
-#   - @k1yr5/mothlight to GitHub Packages (npm)
-#   - ghcr.io/k1yr5/mothlight (container image, linux/amd64 + linux/arm64)
+# Publishes all package artefacts for a release:
+#   - @k1yr5/mothlight to GitHub Packages (npm.pkg.github.com)
+#   - @k1yr5/mothlight to npmjs.org (registry.npmjs.org, --access public --provenance)
+#   - ghcr.io/k1yr5/mothlight (and docker.io/<user>/mothlight when DOCKERHUB_TOKEN is set)
+#     as multi-arch container images (linux/amd64 + linux/arm64)
 # Runs when a GitHub Release is published, or manually from the Actions tab / `gh workflow run`
 # (a manual run publishes the version currently in package.json on the selected branch).
 on:
@@ -63,8 +65,8 @@ jobs:
       - name: Run tests
         run: npm test
 
-  npm:
-    name: Publish npm package
+  npm-github:
+    name: Publish npm (GitHub Packages)
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -94,16 +96,64 @@ jobs:
           set -euo pipefail
           if npm view "@k1yr5/mothlight@${VERSION}" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "@k1yr5/mothlight@${VERSION} is already on GitHub Packages; skipping npm publish"
+            echo "@k1yr5/mothlight@${VERSION} is already on GitHub Packages; skipping publish"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish @k1yr5/mothlight
+      - name: Publish @k1yr5/mothlight to GitHub Packages
         if: steps.published.outputs.exists != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm publish
+        run: npm publish --registry=https://npm.pkg.github.com --access public
+
+  npm-public:
+    name: Publish npm (npmjs.org)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24 with the public npm registry
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Check whether this version is already published on npmjs.org
+        id: published
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+          TRUSTED_PUBLISHER: ${{ vars.NPM_TRUSTED_PUBLISHER == 'true' }}
+        run: |
+          set -euo pipefail
+          if npm view "@k1yr5/mothlight@${VERSION}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "can_publish=false" >> "$GITHUB_OUTPUT"
+            echo "@k1yr5/mothlight@${VERSION} is already on registry.npmjs.org; skipping publish"
+          elif [ "$HAS_NPM_TOKEN" = "true" ] || [ "$TRUSTED_PUBLISHER" = "true" ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "can_publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "can_publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Set secret NPM_TOKEN (or repo variable NPM_TRUSTED_PUBLISHER=true for OIDC) to publish @k1yr5/mothlight to registry.npmjs.org."
+          fi
+
+      - name: Publish @k1yr5/mothlight to npmjs.org
+        if: steps.published.outputs.can_publish == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --registry=https://registry.npmjs.org --access public --provenance
 
   container:
     name: Publish container image
@@ -125,6 +175,29 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Resolve container registries
+        id: registries
+        shell: bash
+        env:
+          HAS_DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+          DH_USER: ${{ vars.DOCKERHUB_USERNAME || github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_DOCKERHUB_TOKEN" = "true" ]; then
+            echo "dockerhub=true" >> "$GITHUB_OUTPUT"
+            echo "dockerhub_user=$DH_USER" >> "$GITHUB_OUTPUT"
+            {
+              echo "images<<EOF"
+              echo "ghcr.io/${GITHUB_REPOSITORY}"
+              echo "docker.io/${DH_USER}/mothlight"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerhub=false" >> "$GITHUB_OUTPUT"
+            echo "images=ghcr.io/${GITHUB_REPOSITORY}" >> "$GITHUB_OUTPUT"
+            echo "::notice::Set secret DOCKERHUB_TOKEN (and optional repo variable DOCKERHUB_USERNAME) to also push to Docker Hub."
+          fi
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -132,11 +205,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Log in to Docker Hub
+        if: steps.registries.outputs.dockerhub == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ steps.registries.outputs.dockerhub_user }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Derive image tags and labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.registries.outputs.images }}
           tags: |
             type=raw,value=${{ needs.verify.outputs.version }}
             type=raw,value=${{ needs.verify.outputs.minor }}
