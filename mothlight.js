@@ -1157,7 +1157,13 @@ __modules["collectors/system.js"] = function (module, exports, require) {
  *
  * CPU usage comes from deltas of the per-core times between calls; the first
  * call (and any core whose counters did not advance or whose model changed)
- * uses busy/total since boot. Never throws: failing readers yield empty sections.
+ * uses busy/total since boot. `collect(prev)` accepts the previous snapshot
+ * (or a cpu times snapshot `{ model, speed, times }` / array of those, or
+ * `prev.cpu.times`) and prefers its counters as the delta baseline; the
+ * returned cpu carries the raw counters as a non-enumerable `times` array so
+ * a plain snapshot round-trip through the caller keeps working. Without a
+ * usable prev the collector falls back to its own last observed counters.
+ * Never throws: failing readers yield empty sections.
  */
 
 const os = require('node:os');
@@ -1237,6 +1243,55 @@ function timesTotals(times) {
   return { idle, total };
 }
 
+const TIME_KEYS = ['user', 'nice', 'sys', 'system', 'idle', 'iowait', 'irq', 'softirq', 'steal', 'guest', 'guestNice'];
+
+/** Normalise one os.cpus()-shaped entry to { model, speed, times }. */
+function cpuEntrySnapshot(item) {
+  const core = item && typeof item === 'object' ? item : {};
+  let times = {};
+  if (core.times && typeof core.times === 'object') {
+    times = { ...core.times };
+  } else if (TIME_KEYS.some((key) => key in core)) {
+    // A bare times object ({ user, idle, ... }) without the wrapper.
+    for (const key of TIME_KEYS) {
+      if (key in core) times[key] = core[key];
+    }
+  }
+  return {
+    model: core.model === undefined ? null : core.model,
+    speed: core.speed === undefined ? null : core.speed,
+    times,
+  };
+}
+
+/**
+ * Pull a per-core times baseline out of a previous snapshot. Accepts:
+ *   { cpu: { times: [{ model, speed, times }, ...] } }   (our own snapshot)
+ *   [{ model, speed, times }, ...]                       (raw cpus() shape)
+ *   { model, speed, times: { user, idle, ... } }         (single core)
+ *   { times: [...] } / { times: { ... } }
+ * Returns [{ model, speed, times }] or null when nothing usable is present.
+ */
+function prevCpuSnapshot(prev) {
+  if (!prev || typeof prev !== 'object') return null;
+  let list = null;
+  if (Array.isArray(prev)) list = prev;
+  else if (prev.cpu && typeof prev.cpu === 'object' && prev.cpu.times !== undefined) list = prev.cpu.times;
+  else if (prev.times !== undefined) list = prev.times;
+
+  if (Array.isArray(list)) {
+    if (list.length === 0) return null;
+    return list.map(cpuEntrySnapshot);
+  }
+  if (list && typeof list === 'object') {
+    return [{ model: prev.model === undefined ? null : prev.model, speed: prev.speed === undefined ? null : prev.speed, times: { ...list } }];
+  }
+  if (!Array.isArray(prev) && !prev.cpu && TIME_KEYS.some((key) => key in prev)) {
+    return [cpuEntrySnapshot(prev)];
+  }
+  return null;
+}
+
 /** Convert a statfsSync() result into a snapshot disk entry, or null. */
 function diskFromStatfs(mount, fsName, st) {
   if (!st || typeof st !== 'object') return null;
@@ -1283,19 +1338,18 @@ function createSystemCollector(opts = {}) {
   }
 
   // ---------- CPU ----------
-  function collectCpu() {
+  function collectCpu(prevArg) {
     const raw = attempt(() => cpusFn(), null);
     if (!Array.isArray(raw) || raw.length === 0) return emptyCpu();
-    const current = raw.map((item) => {
-      const core = item && typeof item === 'object' ? item : {};
-      return {
-        model: core.model === undefined ? null : core.model,
-        speed: core.speed === undefined ? null : core.speed,
-        times: core.times && typeof core.times === 'object' ? { ...core.times } : {},
-      };
-    });
+    const current = raw.map(cpuEntrySnapshot);
 
-    const prev = Array.isArray(lastCpus) && lastCpus.length === current.length ? lastCpus : null;
+    // An explicit prev with matching core count wins; otherwise the last
+    // observed counters serve as the baseline (and a core-count change
+    // restarts from since-boot, as before).
+    const fromPrev = prevCpuSnapshot(prevArg);
+    let prev = null;
+    if (Array.isArray(fromPrev) && fromPrev.length === current.length) prev = fromPrev;
+    else if (Array.isArray(lastCpus) && lastCpus.length === current.length) prev = lastCpus;
     const perCore = [];
     let sumBusy = 0;
     let sumTotal = 0;
@@ -1303,7 +1357,11 @@ function createSystemCollector(opts = {}) {
     for (let i = 0; i < current.length; i += 1) {
       const now = current[i];
       const nowTotals = timesTotals(now.times);
-      const before = prev && prev[i] && prev[i].model === now.model ? prev[i] : null;
+      // A baseline entry without a model (bare times object) cannot prove a
+      // mismatch; a named model that differs restarts the core from since-boot.
+      const prev0 = prev && prev[i];
+      const comparable = prev0 && (prev0.model === null || prev0.model === undefined || prev0.model === now.model);
+      const before = comparable ? prev0 : null;
       let busy;
       let total;
       if (before) {
@@ -1330,14 +1388,24 @@ function createSystemCollector(opts = {}) {
       perCore.push(total > 0 ? clampPct((busy / total) * 100) : 0);
     }
 
-    lastCpus = current.map((c) => ({ model: c.model, speed: c.speed, times: { ...c.times } }));
+    const snapshot = current.map((c) => ({ model: c.model, speed: c.speed, times: { ...c.times } }));
+    lastCpus = snapshot;
 
-    return {
+    const cpu = {
       model: current[0].model,
       cores: current.length,
       usagePct: sumTotal > 0 ? clampPct((sumBusy / sumTotal) * 100) : 0,
       perCore,
     };
+    // Raw counters for the next collect(prev) call. Non-enumerable so the §6
+    // shape, deepEquals and JSON serialization are unaffected.
+    Object.defineProperty(cpu, 'times', {
+      value: snapshot,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+    return cpu;
   }
 
   // ---------- memory ----------
@@ -1463,10 +1531,10 @@ function createSystemCollector(opts = {}) {
     return temps;
   }
 
-  function collect() {
+  function collect(prev) {
     try {
       return {
-        cpu: attempt(collectCpu, emptyCpu()),
+        cpu: attempt(() => collectCpu(prev), emptyCpu()),
         mem: attempt(collectMem, zeroMem()),
         load: attempt(collectLoad, null),
         uptimeSec: attempt(collectUptime, 0),
