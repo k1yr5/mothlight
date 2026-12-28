@@ -91,17 +91,22 @@ read-only data access. If you change the defaults, keep these in mind:
   case-sensitive).
 - **One token, all access:** anyone with the token (or the `ml_token` cookie, valid 30 days) sees
   every log line and process command line, which often include credentials. Rotate by restarting
-  with a new token; that invalidates all cookies. The cookie is scoped to the hostname, not the
-  port: any other web service on the same hostname in the same browser profile (for example
-  another app on `127.0.0.1` or `localhost` at a different port) is sent the `ml_token` cookie as
+  with a new token; that invalidates all cookies. Add `--cookie-secure` / `MOTHLIGHT_COOKIE_SECURE=1`
+  behind a TLS proxy so the cookie carries `Secure` as well as `HttpOnly` and `SameSite=Strict`.
+  The cookie is scoped to the hostname, not the port: any other web service on the same hostname
+  in the same browser profile (for example another app on `127.0.0.1` or `localhost` at a
+  different port) is sent the `ml_token` cookie as
   well, so keep untrusted local services out of that browser profile or call the API with
   `X-Mothlight-Token` / `Authorization: Bearer` instead.
 - **Reverse proxies:** a proxy in front of a loopback bind exposes mothlight to everyone who can
   reach the proxy. Always set a token when proxying, redact `?token=` from proxy access logs, and
   forward `X-Mothlight-Token` or rely on the cookie. Do not cache responses. The `ml_token` cookie
-  is HttpOnly and SameSite=Strict but has no `Secure` flag (mothlight does not know whether TLS
-  terminates in front of it), so keep the backend on loopback and terminate TLS at the proxy or
-  tunnel whenever the network is not trusted.
+  is HttpOnly and SameSite=Strict; add `--cookie-secure` (or set `MOTHLIGHT_COOKIE_SECURE=1` in an
+  environment file) when a TLS proxy terminates HTTPS in front of mothlight, so the cookie is also
+  marked `Secure` and is never sent over plain HTTP. The flag is off by default because plain-HTTP
+  loopback and SSH-tunnel use would lose the cookie; without it the cookie has no `Secure` flag, so
+  keep the backend on loopback and terminate TLS at the proxy or tunnel whenever the network is not
+  trusted. The cookie is scoped to the hostname, not the port (see above).
 - **DNS rebinding:** in no-token loopback mode the server only answers requests whose `Host` header
   names `localhost`, a `*.localhost` name, a `127.x.x.x` address, `[::1]`, the bind address or this
   machine's hostname; anything else (including a missing `Host`) gets `403`, which stops a page that
