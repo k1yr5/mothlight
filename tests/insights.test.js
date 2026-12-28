@@ -450,6 +450,47 @@ test('cpu-high: a process without a usable name reads "A process is taking ..." 
   assert.deepEqual(cmd.evidence, ['worker (pid 8) \u2014 97% CPU']);
 });
 
+test('cpu-high: missing overall CPU or core count reads "not reported" instead of inventing 0% or "?"', () => {
+  const noCores = find(evaluateChecked(makeInput({ system: { cpu: { usagePct: 95, cores: null } } })), 'cpu-high');
+  assert.ok(noCores);
+  assert.equal(noCores.title, 'CPU is busy');
+  assert.equal(noCores.detail, 'Overall CPU use is 95% (core count not reported).');
+
+  const hotNoUsage = find(evaluateChecked(makeInput({
+    system: { cpu: { usagePct: null, cores: 4 } },
+    processes: [{ pid: 3, name: 'node', cpuPct: 96, memPct: 5, rssBytes: 200 * MIB }],
+  })), 'cpu-high');
+  assert.ok(hotNoUsage);
+  assert.equal(hotNoUsage.title, 'node is taking 96% CPU');
+  assert.equal(hotNoUsage.detail, 'One process is taking most of a core (overall CPU not reported across 4 cores). If it stays there, check whether it is expected work or a loop.');
+
+  const hotNoCores = find(evaluateChecked(makeInput({
+    system: { cpu: { usagePct: 40, cores: 0 } },
+    processes: [{ pid: 3, name: 'node', cpuPct: 96, memPct: 5, rssBytes: 200 * MIB }],
+  })), 'cpu-high');
+  assert.ok(hotNoCores);
+  assert.equal(hotNoCores.detail, 'One process is taking most of a core (overall CPU 40%). If it stays there, check whether it is expected work or a loop.');
+
+  const singleCore = find(evaluateChecked(makeInput({
+    system: { cpu: { usagePct: 92, cores: 1 } },
+    processes: [{ pid: 3, name: 'node', cpuPct: 97, memPct: 5, rssBytes: 200 * MIB }],
+  })), 'cpu-high');
+  assert.ok(singleCore);
+  assert.equal(singleCore.detail, 'One process is taking most of a core (overall CPU 92% across 1 core). If it stays there, check whether it is expected work or a loop.');
+
+  // An explicit zero is real data and is still reported as 0%.
+  const zeroUsage = find(evaluateChecked(makeInput({
+    system: { cpu: { usagePct: 0, cores: 4 } },
+    processes: [{ pid: 3, name: 'node', cpuPct: 96, memPct: 5, rssBytes: 200 * MIB }],
+  })), 'cpu-high');
+  assert.ok(zeroUsage);
+  assert.ok(zeroUsage.detail.includes('overall CPU 0% across 4 cores'));
+  for (const ins of [noCores, hotNoUsage, hotNoCores, singleCore, zeroUsage]) {
+    assert.ok(!ins.detail.includes('?'), `no placeholder in: ${ins.detail}`);
+    assert.ok(!/undefined|NaN|Infinity/.test(ins.detail));
+  }
+});
+
 test('cpu-high and mem-high: an unnamed process with no pid keeps the plain "an unknown process" wording', () => {
   const out = evaluateChecked(makeInput({
     system: { cpu: { usagePct: 10 }, mem: { usedPct: 90 } },
@@ -1356,7 +1397,8 @@ test('symbol values in numeric fields are treated as missing instead of throwing
   const cpu = find(out, 'cpu-high');
   assert.equal(cpu.title, 'busy is taking 99% CPU');
   assert.deepEqual(cpu.evidence, ['busy \u2014 99% CPU']);
-  assert.ok(cpu.detail.includes('overall CPU 0%'));
+  assert.equal(cpu.detail, 'One process is taking most of a core (overall CPU not reported). If it stays there, check whether it is expected work or a loop.');
+  assert.ok(!cpu.detail.includes('?'));
   const port = find(out, 'port-open-8080');
   assert.deepEqual(port.evidence, ['0.0.0.0:8080 \u2014 node']);
   assert.ok(port.detail.startsWith('node is listening on 0.0.0.0:8080 '));

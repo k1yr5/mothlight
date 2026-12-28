@@ -227,7 +227,10 @@ function evaluate(input) {
   }
 
   // cpu-high
+  const usageReported = finiteNum(cpu.usagePct) !== null;
   const usagePct = num(cpu.usagePct);
+  const coreText = cores > 0 ? `${cores} core${cores === 1 ? "" : "s"}` : null;
+  const usageText = usageReported ? fmtPct(usagePct) : "not reported";
   const byCpu = processes.slice().sort((a, b) => num(b && b.cpuPct) - num(a && a.cpuPct));
   const topProc = byCpu[0] && num(byCpu[0].cpuPct) >= T.procNoticePct ? byCpu[0] : null;
   if (usagePct >= T.cpuNoticePct || topProc) {
@@ -237,9 +240,11 @@ function evaluate(input) {
     if (topProc) {
       const topName = nameOfProcess(topProc);
       title = topName === "unknown" ? `A process is taking ${fmtPct(topProc.cpuPct)} CPU` : `${topName} is taking ${fmtPct(topProc.cpuPct)} CPU`;
-      detail = `One process is taking most of a core (overall CPU ${fmtPct(usagePct)} across ${cores || "?"} core${cores === 1 ? "" : "s"}). If it stays there, check whether it is expected work or a loop.`;
+      // Never invent an overall CPU figure or core count the snapshot did not carry.
+      const scope = coreText ? `overall CPU ${usageText} across ${coreText}` : `overall CPU ${usageText}`;
+      detail = `One process is taking most of a core (${scope}). If it stays there, check whether it is expected work or a loop.`;
     } else {
-      detail = `Overall CPU use is ${fmtPct(usagePct)} across ${cores || "?"} core${cores === 1 ? "" : "s"}.`;
+      detail = `Overall CPU use is ${fmtPct(usagePct)}${coreText ? ` across ${coreText}` : " (core count not reported)"}.`;
     }
     out.push({ id: "cpu-high", severity: "notice", title, detail, evidence });
   }
