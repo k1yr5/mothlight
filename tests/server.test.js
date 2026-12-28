@@ -2289,3 +2289,196 @@ test("log ring: ticks totalling >2000 lines keep only the newest 2000, evict old
     assert.equal(demoMod.createDemo, realCreateDemo, "the demo factory is restored");
   }
 });
+
+// ---------------------------------------------------------------------------
+// log-errors 5-minute window (docs/SPEC.md §7 insights: log-errors)
+// ---------------------------------------------------------------------------
+
+test("runtime logStats: log-errors follows the 5-minute error window (notice → warn → clears) and reports the 5 minutes before", DEMO, async () => {
+  const demoMod = require("../src/demo.js");
+  const realCreateDemo = demoMod.createDemo;
+  const realDateNow = Date.now;
+  assert.equal(typeof realCreateDemo, "function", "src/demo.js exports createDemo");
+
+  const T0 = realDateNow();
+  let fakeNow = T0;
+  const base = new Date(T0).toISOString();
+  const MIN = 60 * 1000;
+  const makeLines = (n, source, level) =>
+    Array.from({ length: n }, (_, k) => ({
+      at: base,
+      source,
+      sourceName: source === "api" ? "api.log" : "web.log",
+      level,
+      text: `${level} line ${k + 1} from ${source}`,
+    }));
+  // One scripted batch per logs.collect() call; the runtime numbers the lines itself.
+  const batches = [
+    // tick 0 (start): 3 errors (below the notice threshold of 5) plus info/warn noise
+    [...makeLines(3, "api", "error"), ...makeLines(2, "api", "info"), ...makeLines(2, "web", "warn")],
+    // tick 1 (+1 s): 2 more errors → 5 inside the window → notice
+    [...makeLines(2, "api", "error"), ...makeLines(1, "api", "info")],
+    // tick 2 (+2 s): no new errors, the 5 stay in the window
+    [...makeLines(1, "web", "info")],
+    // tick 3 (+5 min 5 s): the first 5 errors slide into the previous 5 minutes; 5 fresh errors → notice with prev 5
+    [...makeLines(5, "web", "error"), ...makeLines(2, "web", "info")],
+    // tick 4 (+10 min 10 s): the first 5 errors age out entirely; 25 fresh errors + 10 warns → warn, prev 5
+    [...makeLines(25, "web", "error"), ...makeLines(10, "web", "warn")],
+    // tick 5 (+15 min 20 s): no new errors → the insight clears
+    [...makeLines(1, "api", "info")],
+  ];
+  let calls = 0;
+  const sources = [
+    { id: "api", name: "api.log", kind: "file", path: "/srv/app/api.log", lineCount: 9, errorCount: 5, warnCount: 0, lastAt: base },
+    { id: "web", name: "web.log", kind: "file", path: "/srv/app/web.log", lineCount: 55, errorCount: 30, warnCount: 12, lastAt: base },
+    { id: "worker", name: "worker.log", kind: "file", path: "/srv/app/worker.log", lineCount: 0, errorCount: 0, warnCount: 0, lastAt: null },
+  ];
+  demoMod.createDemo = (opts) => {
+    const d = realCreateDemo(opts);
+    d.logs = {
+      collect() {
+        const newLines = batches[Math.min(calls, batches.length - 1)];
+        calls += 1;
+        return { sources, newLines };
+      },
+    };
+    return d;
+  };
+  Date.now = () => fakeNow;
+
+  let srv = null;
+  try {
+    srv = await startServer({ intervalMs: 60000, history: 30 });
+    assert.equal(calls, 1, "start() ran the scripted logs collect once");
+    const logErrors = (snap) => snap.insights.find((i) => i.id === "log-errors") || null;
+
+    // ---- tick 0: 3 errors are under the threshold of 5 → no insight
+    const t0 = srv.app.snapshot();
+    assertSnapshotShape(t0, { demo: true, intervalMs: 60000, history: 30 });
+    assert.equal(t0.meta.now, new Date(T0).toISOString(), "meta.now follows the tick clock");
+    assert.equal(logErrors(t0), null, "3 errors in 5 minutes do not raise log-errors");
+    assert.deepEqual(t0.errors, []);
+
+    // ---- tick 1 (+1 s): 3 + 2 = 5 errors → notice, no previous window yet
+    fakeNow = T0 + 1000;
+    const t1 = await srv.app.tickNow();
+    assertSnapshotShape(t1, { demo: true, intervalMs: 60000, history: 30 });
+    const i1 = logErrors(t1);
+    assert.ok(i1, "5 errors in 5 minutes raise log-errors");
+    assert.equal(i1.severity, "notice", "5 errors is a notice");
+    assert.equal(i1.title, "Error lines are appearing in the logs");
+    assert.ok(i1.evidence.includes("error lines in the last 5 minutes: 5"), `evidence counts only error lines (got ${JSON.stringify(i1.evidence)})`);
+    assert.ok(i1.evidence.includes("top source: api"), "top source is the one with most errors in the window");
+    assert.ok(!i1.evidence.some((e) => e.includes("before")), "no previous-window evidence while nothing is older than 5 minutes");
+    assert.ok(i1.detail.includes("5 error lines in the last 5 minutes, most of them from api"), `detail names count and top source (got ${i1.detail})`);
+    assert.ok(!i1.detail.includes("the 5 minutes before"), "detail omits the previous window when it is empty");
+
+    // ---- tick 2 (+2 s): no new errors; window unchanged, warn/info never count
+    fakeNow = T0 + 2000;
+    const t2 = await srv.app.tickNow();
+    const i2 = logErrors(t2);
+    assert.ok(i2, "log-errors stays while the errors are inside 5 minutes");
+    assert.equal(i2.severity, "notice");
+    assert.ok(i2.evidence.includes("error lines in the last 5 minutes: 5"), "info and warn lines are not counted as errors");
+    assert.ok(i2.evidence.includes("top source: api"));
+    assert.ok(!i2.evidence.some((e) => e.includes("before")));
+
+    // ---- tick 3 (+5 min 5 s): the first 5 errors move to the previous 5 minutes
+    fakeNow = T0 + 5 * MIN + 5000;
+    const t3 = await srv.app.tickNow();
+    assertSnapshotShape(t3, { demo: true, intervalMs: 60000, history: 30 });
+    const i3 = logErrors(t3);
+    assert.ok(i3, "5 fresh errors keep log-errors up after the first batch aged out");
+    assert.equal(i3.severity, "notice");
+    assert.ok(i3.evidence.includes("error lines in the last 5 minutes: 5"), "only the fresh errors are in the current window");
+    assert.ok(i3.evidence.includes("error lines in the 5 minutes before: 5"), `aged errors are reported as the previous window (got ${JSON.stringify(i3.evidence)})`);
+    assert.ok(i3.evidence.includes("top source: web"), "top source follows the fresh errors");
+    assert.ok(i3.detail.includes("(the 5 minutes before had 5)"), `detail compares with the previous window (got ${i3.detail})`);
+    const apiOverHttp = await httpGet(srv.base + "/api/insights");
+    assert.equal(apiOverHttp.status, 200);
+    const httpI3 = apiOverHttp.json.insights.find((i) => i.id === "log-errors");
+    assert.deepEqual(httpI3, i3, "/api/insights serves the same log-errors insight");
+
+    // ---- tick 4 (+10 min 10 s): first 5 errors are evicted, 25 fresh errors → warn
+    fakeNow = T0 + 10 * MIN + 10000;
+    const t4 = await srv.app.tickNow();
+    assertSnapshotShape(t4, { demo: true, intervalMs: 60000, history: 30 });
+    const i4 = logErrors(t4);
+    assert.ok(i4, "25 errors in 5 minutes raise log-errors");
+    assert.equal(i4.severity, "warn", "25 errors escalates to warn");
+    assert.equal(i4.title, "Error lines are piling up in the logs");
+    assert.ok(i4.evidence.includes("error lines in the last 5 minutes: 25"), `exactly the 25 error lines are counted, not the 10 warn lines (got ${JSON.stringify(i4.evidence)})`);
+    assert.ok(i4.evidence.includes("error lines in the 5 minutes before: 5"), "previous window holds only the tick-3 errors; the first batch was evicted past 10 minutes");
+    assert.ok(i4.evidence.includes("top source: web"));
+    assert.ok(i4.detail.includes("25 error lines in the last 5 minutes, most of them from web"), `detail names the warned count (got ${i4.detail})`);
+    assert.ok(i4.detail.includes("(the 5 minutes before had 5)"), "detail compares with the previous window");
+
+    // ---- tick 5 (+15 min 20 s): a quiet tick ages the errors out → insight disappears
+    fakeNow = T0 + 15 * MIN + 20000;
+    const t5 = await srv.app.tickNow();
+    assertSnapshotShape(t5, { demo: true, intervalMs: 60000, history: 30 });
+    assert.equal(logErrors(t5), null, "log-errors clears once 5 minutes pass without errors");
+    assert.ok(t5.insights.length >= 1, "other demo insights remain after log-errors clears");
+    assert.ok(t5.insights.every((i) => i.id !== "all-clear"), "demo never falls back to all-clear");
+    assert.equal(calls, 6, "one scripted logs collect per tick");
+
+    // The log ring itself does not forget: every error line is still queryable.
+    const errors = await httpGet(srv.base + "/api/logs?limit=2000&level=error");
+    assert.equal(errors.status, 200);
+    assert.equal(errors.json.total, 3 + 2 + 5 + 25, "all 35 error lines stay buffered");
+    assert.equal(errors.json.lines.length, 35);
+    for (const line of errors.json.lines) assertLineShape(line);
+  } finally {
+    Date.now = realDateNow;
+    demoMod.createDemo = realCreateDemo;
+    if (srv) await srv.close();
+    assert.equal(Date.now, realDateNow, "Date.now is restored");
+    assert.equal(demoMod.createDemo, realCreateDemo, "the demo factory is restored");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// token mode: malformed cookies (docs/SPEC.md §8 tokens)
+// ---------------------------------------------------------------------------
+
+test("token mode: malformed percent-encoding in cookies never errors (401) and does not mask a valid ml_token", DEMO, async () => {
+  await withServer({ token: SECRET }, async ({ base }) => {
+    const malformed = [
+      "ml_token=%E0%A4%A",
+      "ml_token=%",
+      "ml_token=%ZZ" + SECRET,
+      "ml_token=%E0%A4%A; other=1",
+      "bad=%E0%A4%A; ml_token=wrong",
+      "novalue; ml_token",
+    ];
+    for (const cookie of malformed) {
+      const r = await httpGet(base + "/api/snapshot", { headers: { Cookie: cookie } });
+      assert.equal(r.status, 401, `${cookie}: 401`);
+      assert.match(r.headers.get("content-type"), /^application\/json/);
+      assert.deepEqual(r.json, { error: "A token is required." });
+      assert.equal(r.headers.get("set-cookie"), null, `${cookie}: no cookie`);
+      assert.ok(!r.text.includes(SECRET));
+      assertSecurityHeaders(r.headers, cookie);
+    }
+
+    // Well-formed percent-encoding in the cookie value is still decoded before comparison.
+    const encoded = await httpGet(base + "/api/healthz", { headers: { Cookie: "ml_token=%73%33cret-token" } });
+    assert.equal(encoded.status, 200, "a percent-encoded valid token authenticates");
+    assert.deepEqual(encoded.json, { ok: true, name: "mothlight", version: PKG.version });
+
+    const exchange = await httpGet(base + "/api/healthz?token=" + SECRET);
+    assert.equal(exchange.status, 303);
+    const pair = exchange.headers.get("set-cookie").split(";")[0];
+
+    // Malformed sibling cookies neither crash the parser nor hide a valid ml_token.
+    const mixed = await httpGet(base + "/api/snapshot", { headers: { Cookie: `bad=%E0%A4%A; %=1; ${pair}; worse=%` } });
+    assert.equal(mixed.status, 200, "a valid ml_token among malformed cookies authenticates");
+    assert.equal(mixed.json.meta.remote, true);
+    assert.equal(mixed.json.meta.hostname, "kestrel-vps");
+    assertSecurityHeaders(mixed.headers, "malformed siblings /api/snapshot");
+
+    const root = await httpGet(base + "/", { headers: { Cookie: `bad=%E0%A4%A; ${pair}` } });
+    assert.equal(root.status, 200, "the app shell is served with a valid cookie beside a malformed one");
+    assert.equal(root.headers.get("content-type"), "text/html; charset=utf-8");
+  });
+});
