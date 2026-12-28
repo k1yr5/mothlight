@@ -60,10 +60,39 @@ jobs:
             || echo "note: main still serves an earlier bundle than $GITHUB_SHA"
           "$dest_main/mothlight.js" --version
 
-      - name: Validate docker-compose.yml
+      - name: Validate docker-compose.yml and its hardening
         env:
           MOTHLIGHT_TOKEN: ci-placeholder-not-a-secret
-        run: docker compose -f docker-compose.yml config --quiet
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.yml config --format json >compose.json
+          node - <<'NODE'
+          const assert = require("node:assert/strict");
+          const fs = require("node:fs");
+          const svc = JSON.parse(fs.readFileSync("compose.json", "utf8")).services.mothlight;
+          assert.ok(svc, "compose must define the mothlight service");
+          assert.equal(svc.read_only, true, "read_only: true");
+          assert.deepEqual(svc.cap_drop, ["ALL"], "cap_drop: ALL");
+          assert.ok(
+            (svc.security_opt || []).some((v) => /^no-new-privileges[:=]true$/i.test(String(v))),
+            "security_opt: no-new-privileges:true",
+          );
+          assert.ok(
+            (svc.tmpfs || []).some((v) => /^\/tmp(:|$)/.test(String(v))),
+            "tmpfs: /tmp",
+          );
+          assert.equal(svc.restart, "unless-stopped", "restart: unless-stopped");
+          assert.equal(
+            svc.environment.MOTHLIGHT_TOKEN,
+            "ci-placeholder-not-a-secret",
+            "token is passed in from the environment",
+          );
+          assert.equal(svc.ports.length, 1, "exactly one published port");
+          assert.equal(svc.ports[0].host_ip, "127.0.0.1", "published on loopback only");
+          assert.equal(String(svc.ports[0].target), "4280");
+          assert.equal(String(svc.ports[0].published), "4280");
+          console.log("compose: loopback-only 4280, read-only rootfs, tmpfs /tmp, cap_drop ALL, no-new-privileges, token from env");
+          NODE
 
       - name: Compose refuses to start without a token
         run: |
@@ -72,6 +101,39 @@ jobs:
             exit 1
           fi
           echo "compose: fails closed when MOTHLIGHT_TOKEN is unset"
+
+      - name: Check systemd unit hardening
+        run: |
+          node - <<'NODE'
+          const assert = require("node:assert/strict");
+          const fs = require("node:fs");
+          const unit = fs.readFileSync("packaging/mothlight.service", "utf8");
+          const value = (section, key) => {
+            const body = unit.split(/^\[/m).find((part) => part.startsWith(section + "]"));
+            assert.ok(body, `missing [${section}] section`);
+            const line = body.split(/\r?\n/).find((l) => l.startsWith(key + "="));
+            assert.ok(line !== undefined, `missing ${key}= in [${section}]`);
+            return line.slice(key.length + 1).trim();
+          };
+          assert.equal(value("Service", "User"), "mothlight");
+          assert.equal(value("Service", "Type"), "simple");
+          assert.equal(value("Service", "Restart"), "on-failure");
+          assert.equal(value("Service", "Environment"), "NODE_ENV=production");
+          assert.equal(value("Service", "NoNewPrivileges"), "yes");
+          assert.equal(value("Service", "ProtectSystem"), "strict");
+          assert.equal(value("Service", "ProtectHome"), "read-only");
+          assert.equal(value("Service", "PrivateTmp"), "yes");
+          assert.equal(value("Service", "AmbientCapabilities"), "", "no ambient capabilities");
+          assert.equal(value("Service", "CapabilityBoundingSet"), "", "no capabilities");
+          assert.ok(value("Service", "ReadOnlyPaths").split(/\s+/).includes("/opt/mothlight"));
+          const exec = value("Service", "ExecStart");
+          assert.ok(exec.startsWith("/usr/bin/node /opt/mothlight/mothlight.js "), "ExecStart runs the bundle");
+          assert.ok(exec.endsWith(" --no-open"), "ExecStart never opens a browser");
+          assert.ok(exec.includes(" --logs ") && exec.includes(" --db "), "ExecStart names logs and databases");
+          assert.ok(!exec.includes("--token"), "no token on ExecStart (use /etc/mothlight/mothlight.env)");
+          assert.equal(value("Install", "WantedBy"), "multi-user.target");
+          console.log("systemd unit: unprivileged user, loopback-friendly ExecStart, read-only sandbox, no capabilities");
+          NODE
 
       - name: Run tests
         run: npm test
