@@ -30,6 +30,15 @@ const SECURITY_HEADERS = {
     "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 };
 
+// The 401 token page is the one response with an inline style block. Allow exactly that block
+// by its sha256 hash on the token-page response only; every other response keeps the strict CSP.
+const TOKEN_PAGE_STYLE =
+  'body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0E1116;color:#ECE6DA;font:16px/1.5 ui-sans-serif,system-ui,"Segoe UI",Roboto,Arial,sans-serif}main{max-width:420px;padding:32px;background:#151A21;border:1px solid #232B36;border-radius:12px}h1{font:600 1.7rem/1.2 "Iowan Old Style",Palatino,Georgia,serif;margin:0 0 8px}p{color:#98A1AE;margin:0 0 16px}input{width:100%;box-sizing:border-box;padding:11px 12px;border-radius:8px;border:1px solid #2E3846;background:#0E1116;color:#ECE6DA;font:inherit;min-height:44px}button{margin-top:12px;width:100%;padding:11px 16px;border:0;border-radius:8px;background:#F2B13C;color:#1B1405;font-weight:700;font-size:1rem;min-height:44px;cursor:pointer}.err{color:#E2725B}';
+const TOKEN_PAGE_CSP = SECURITY_HEADERS["Content-Security-Policy"].replace(
+  "style-src 'self'",
+  `style-src 'self' 'sha256-${crypto.createHash("sha256").update(TOKEN_PAGE_STYLE, "utf8").digest("base64")}'`
+);
+
 const POSIX_DEFAULT_LOGS = [
   "/var/log/syslog",
   "/var/log/messages",
@@ -141,7 +150,7 @@ function tokenPage(errorMessage) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mothlight — token required</title>
-<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0E1116;color:#ECE6DA;font:16px/1.5 ui-sans-serif,system-ui,"Segoe UI",Roboto,Arial,sans-serif}main{max-width:420px;padding:32px;background:#151A21;border:1px solid #232B36;border-radius:12px}h1{font:600 1.7rem/1.2 "Iowan Old Style",Palatino,Georgia,serif;margin:0 0 8px}p{color:#98A1AE;margin:0 0 16px}input{width:100%;box-sizing:border-box;padding:11px 12px;border-radius:8px;border:1px solid #2E3846;background:#0E1116;color:#ECE6DA;font:inherit;min-height:44px}button{margin-top:12px;width:100%;padding:11px 16px;border:0;border-radius:8px;background:#F2B13C;color:#1B1405;font-weight:700;font-size:1rem;min-height:44px;cursor:pointer}.err{color:#E2725B}</style>
+<style>${TOKEN_PAGE_STYLE}</style>
 </head><body><main><h1>mothlight</h1><p>This instance is protected by a token. Paste the token from the startup banner or the URL you were given.</p>${err}
 <form method="GET" action="/"><label for="token">Token</label><br><input id="token" name="token" type="password" autocomplete="off" autofocus required><button type="submit">Open the watch</button></form>
 </main></body></html>`;
@@ -664,6 +673,7 @@ function createMothlight(config = {}) {
       return send(res, 401, tokenPage(auth.hadQueryToken ? "That token is not right." : null), {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
+        "Content-Security-Policy": TOKEN_PAGE_CSP,
       });
     }
     if (auth.viaQuery) {

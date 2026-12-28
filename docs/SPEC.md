@@ -258,6 +258,9 @@ factory returning `{ collect(prevData) }`. Parsers live in `src/parse/*.js` as p
   `X-Frame-Options: DENY`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`,
   `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`.
   No CORS headers. No directory listing, no file serving from disk beyond the four bundled assets.
+  The 401 `/` token form is the one exception to the exact CSP: its inline `<style>` block is
+  allowed by adding that block's sha256 hash to `style-src` on the 401 `/` response only;
+  `script-src 'self'` and every other directive stay as shown.
 - DNS-rebinding guard (token-less mode, i.e. loopback default): requests whose `Host` header
   names anything other than `localhost`, a `*.localhost` name, a `127.x.x.x` address, `[::1]`,
   the bound loopback host or this machine's hostname get 403 (JSON for `/api/*`, text otherwise).

@@ -5,6 +5,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const os = require("node:os");
 const {
   PKG,
@@ -33,10 +34,17 @@ const DEMO = { timeout: 30000, skip: DEMO_SKIP };
 const BASE = { timeout: 60000 };
 const SECRET = "s3cret-token";
 
-function assertSecurityHeaders(headers, label) {
+function assertSecurityHeaders(headers, label, { csp = CSP } = {}) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
-    assert.equal(headers.get(name), value, `${label}: ${name} header`);
+    assert.equal(headers.get(name), name === "content-security-policy" ? csp : value, `${label}: ${name} header`);
   }
+}
+
+function tokenPageCsp(html) {
+  const match = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(match, "token page carries its inline style block");
+  const hash = crypto.createHash("sha256").update(match[1], "utf8").digest("base64");
+  return CSP.replace("style-src 'self'", `style-src 'self' 'sha256-${hash}'`);
 }
 
 function assertNoCors(headers, label) {
@@ -636,13 +644,14 @@ test("token mode: browser flow – / shows a token form, ?token= sets the cookie
     assert.match(root.text, /<form[\s>]/i, "token form is present");
     assert.match(root.text, /name="token"/, "token input is present");
     assert.ok(!root.text.includes(SECRET), "token page does not reveal the token");
-    assertSecurityHeaders(root.headers, "401 /");
+    assertSecurityHeaders(root.headers, "401 /", { csp: tokenPageCsp(root.text) });
 
     const wrong = await httpGet(base + "/?token=nope");
     assert.equal(wrong.status, 401);
     assert.match(wrong.text, /<form[\s>]/i, "wrong token re-renders the form");
     assert.ok(!wrong.text.includes(SECRET), "wrong-token page does not reveal the token");
     assert.equal(wrong.headers.get("set-cookie"), null, "wrong token sets no cookie");
+    assertSecurityHeaders(wrong.headers, "401 /?token=nope", { csp: tokenPageCsp(wrong.text) });
 
     const good = await httpGet(base + "/?token=" + SECRET);
     assert.equal(good.status, 303);
@@ -889,7 +898,7 @@ test("token mode: every /api route and asset needs the token; crafted ?token= re
       assert.ok(!r.text.includes(TOKEN), `${path}: 401 body never echoes the raw token`);
       assert.ok(!r.text.includes(enc), `${path}: 401 body never echoes the encoded token`);
       assert.equal(r.headers.get("set-cookie"), null, `${path}: no cookie without a token`);
-      assertSecurityHeaders(r.headers, path);
+      assertSecurityHeaders(r.headers, path, path.startsWith("/api/") ? {} : { csp: tokenPageCsp(r.text) });
       assertNoCors(r.headers, path);
       if (path.startsWith("/api/")) {
         assert.match(r.headers.get("content-type"), /^application\/json/, `${path}: API 401 is JSON`);

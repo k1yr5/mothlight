@@ -8,6 +8,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const net = require('node:net');
@@ -175,7 +176,7 @@ const isNumOrNull = (v) => v === null || isNum(v);
 const isIntOrNull = (v) => v === null || isInt(v);
 const isStrOrNull = (v) => v === null || isStr(v);
 
-function assertSecurityHeaders(res, label) {
+function assertSecurityHeaders(res, label, csp = CSP) {
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${label}: X-Content-Type-Options`);
   assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${label}: Referrer-Policy`);
   assert.equal(res.headers.get('x-frame-options'), 'DENY', `${label}: X-Frame-Options`);
@@ -184,7 +185,7 @@ function assertSecurityHeaders(res, label) {
     'camera=(), microphone=(), geolocation=()',
     `${label}: Permissions-Policy`
   );
-  assert.equal(res.headers.get('content-security-policy'), CSP, `${label}: Content-Security-Policy`);
+  assert.equal(res.headers.get('content-security-policy'), csp, `${label}: Content-Security-Policy`);
   assert.equal(res.headers.get('access-control-allow-origin'), null, `${label}: no CORS headers`);
 }
 
@@ -858,8 +859,12 @@ test('token mode: 401 without token, header/Bearer/cookie accepted, ?token= sets
       const res = await get(srv.base, '/');
       assert.equal(res.status, 401);
       assert.match(res.headers.get('content-type') || '', /^text\/html/);
-      assertSecurityHeaders(res, '401 /');
       const html = await res.text();
+      const style = (html.match(/<style>([\s\S]*?)<\/style>/) || [])[1];
+      assert.ok(style, 'token page carries its inline style block');
+      const styleHash = crypto.createHash('sha256').update(style, 'utf8').digest('base64');
+      const tokenCsp = CSP.replace("style-src 'self'", `style-src 'self' 'sha256-${styleHash}'`);
+      assertSecurityHeaders(res, '401 /', tokenCsp);
       assert.ok(/<form/i.test(html), 'token form present');
       assert.ok(!html.includes('<script>alert'), 'no app shell leak');
     });
