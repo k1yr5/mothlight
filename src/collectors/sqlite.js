@@ -1,0 +1,287 @@
+"use strict";
+
+// Read-only SQLite inspection for the `dbs` section of the snapshot (docs/SPEC.md §6, §7).
+//
+// Every path is resolved and de-duplicated, then opened with `node:sqlite` in read-only mode.
+// A file that is missing (or is not a regular file) is never created or opened: it is reported
+// as ok:false with error "File not found". Any open or read failure is reported per file and
+// never thrown, so one unreadable database cannot take down a collection cycle.
+
+const fs = require("node:fs");
+const path = require("node:path");
+
+const MAX_TABLES = 60;
+const MAX_ERROR_LENGTH = 200;
+const TABLE_LIST_SQL =
+  "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 60";
+
+// Loaded lazily so requiring this module never fails on a runtime without node:sqlite;
+// collect() turns a missing module into a per-file error instead.
+let DatabaseSyncCtor = null;
+function getDatabaseSync() {
+  if (!DatabaseSyncCtor) {
+    ({ DatabaseSync: DatabaseSyncCtor } = require("node:sqlite"));
+  }
+  return DatabaseSyncCtor;
+}
+
+// Whether `new DatabaseSync(path, { readOnly: true })` is honoured on this runtime.
+// Probed once against an in-memory database: a read-only connection refuses CREATE TABLE.
+let readOnlyOptionSupported = null;
+function supportsReadOnlyOption() {
+  if (readOnlyOptionSupported !== null) return readOnlyOptionSupported;
+  const DatabaseSync = getDatabaseSync();
+  let probe = null;
+  try {
+    probe = new DatabaseSync(":memory:", { readOnly: true });
+    try {
+      probe.exec("CREATE TABLE probe_should_fail (x)");
+      // The option was accepted but not enforced.
+      readOnlyOptionSupported = false;
+    } catch {
+      readOnlyOptionSupported = true;
+    }
+  } catch {
+    // The runtime rejected the option itself.
+    readOnlyOptionSupported = false;
+  } finally {
+    if (probe) {
+      try {
+        probe.close();
+      } catch {
+        // Nothing useful to do with a failed close of the probe handle.
+      }
+    }
+  }
+  return readOnlyOptionSupported;
+}
+
+function openForInspection(DatabaseSync, file) {
+  if (supportsReadOnlyOption()) {
+    return new DatabaseSync(file, { readOnly: true });
+  }
+  // Older runtime without the readOnly option: open, then immediately switch the connection
+  // to query_only before reading anything. The caller has already verified the file exists.
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA query_only = ON");
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Ignore: the original error is the one worth reporting.
+    }
+    throw err;
+  }
+  return db;
+}
+
+function safeFileSize(file) {
+  try {
+    const st = fs.statSync(file);
+    return st.isFile() ? st.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function quoteIdent(name) {
+  return '"' + String(name).replace(/"/g, '""') + '"';
+}
+
+function readNumericPragma(db, name) {
+  const row = db.prepare(`PRAGMA ${name}`).get();
+  if (!row) return null;
+  const value = row[name];
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "bigint") return Number(value);
+  return null;
+}
+
+function toCount(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "bigint") {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+// Keep error text short and free of machine-specific paths: the database path is replaced by
+// its base name, whitespace is collapsed and the result is capped at MAX_ERROR_LENGTH chars.
+function shortError(err, file) {
+  let message = err && typeof err.message === "string" ? err.message : String(err == null ? "" : err);
+  if (file) {
+    const base = path.basename(file);
+    message = message.split(file).join(base);
+    const posix = file.split(path.sep).join("/");
+    if (posix !== file) message = message.split(posix).join(base);
+  }
+  message = message.replace(/\s+/g, " ").trim();
+  if (!message) message = "Could not read database";
+  if (message.length > MAX_ERROR_LENGTH) message = message.slice(0, MAX_ERROR_LENGTH - 3) + "...";
+  return message;
+}
+
+function missingRecord(file) {
+  return {
+    id: "db:" + file,
+    name: path.basename(file),
+    path: file,
+    sizeBytes: 0,
+    walBytes: 0,
+    shmBytes: 0,
+    pageSize: null,
+    pageCount: null,
+    freelistCount: null,
+    tableCount: 0,
+    tables: [],
+    ok: false,
+    error: "File not found",
+  };
+}
+
+function inspectTable(db, name) {
+  const quoted = quoteIdent(name);
+
+  let columns = 0;
+  try {
+    const info = db.prepare(`PRAGMA table_info(${quoted})`).all();
+    columns = Array.isArray(info) ? info.length : 0;
+  } catch {
+    columns = 0;
+  }
+
+  let rows = null;
+  try {
+    const row = db.prepare(`SELECT COUNT(*) AS n FROM ${quoted}`).get();
+    rows = row ? toCount(row.n) : null;
+  } catch {
+    rows = null;
+  }
+
+  return { name, rows, columns };
+}
+
+function inspectFile(file) {
+  let stat = null;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    stat = null;
+  }
+  if (!stat || !stat.isFile()) return missingRecord(file);
+
+  const sizeBytes = stat.size;
+  const walBytes = safeFileSize(file + "-wal");
+  const shmBytes = safeFileSize(file + "-shm");
+
+  let db = null;
+  try {
+    const DatabaseSync = getDatabaseSync();
+    db = openForInspection(DatabaseSync, file);
+
+    const pageSize = readNumericPragma(db, "page_size");
+    const pageCount = readNumericPragma(db, "page_count");
+    const freelistCount = readNumericPragma(db, "freelist_count");
+
+    const tableRows = db.prepare(TABLE_LIST_SQL).all();
+    const tables = [];
+    for (const row of Array.isArray(tableRows) ? tableRows : []) {
+      const name = row ? row.name : null;
+      if (typeof name !== "string") continue;
+      if (tables.length >= MAX_TABLES) break;
+      tables.push(inspectTable(db, name));
+    }
+
+    return {
+      id: "db:" + file,
+      name: path.basename(file),
+      path: file,
+      sizeBytes,
+      walBytes,
+      shmBytes,
+      pageSize,
+      pageCount,
+      freelistCount,
+      tableCount: tables.length,
+      tables,
+      ok: true,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      id: "db:" + file,
+      name: path.basename(file),
+      path: file,
+      sizeBytes,
+      walBytes,
+      shmBytes,
+      pageSize: null,
+      pageCount: null,
+      freelistCount: null,
+      tableCount: 0,
+      tables: [],
+      ok: false,
+      error: shortError(err, file),
+    };
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // Closing is best-effort; the handle is gone once this function returns either way.
+      }
+    }
+  }
+}
+
+function normalizeFiles(files) {
+  const input = typeof files === "string" ? [files] : Array.isArray(files) ? files : [];
+  const seen = new Set();
+  const resolved = [];
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  for (const entry of input) {
+    if (typeof entry !== "string" || entry.length === 0) continue;
+    const abs = path.resolve(entry);
+    const key = caseInsensitive ? abs.toLowerCase() : abs;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    resolved.push(abs);
+  }
+  return resolved;
+}
+
+// Sorted by name: case-insensitive first, then exact name, then path, so the order is total
+// and stable regardless of the order paths were passed in.
+function compareDbs(a, b) {
+  const an = a.name.toLowerCase();
+  const bn = b.name.toLowerCase();
+  if (an < bn) return -1;
+  if (an > bn) return 1;
+  if (a.name < b.name) return -1;
+  if (a.name > b.name) return 1;
+  if (a.path < b.path) return -1;
+  if (a.path > b.path) return 1;
+  return 0;
+}
+
+/**
+ * Create a collector for SQLite database files.
+ *
+ * @param {{ files?: string[] }} [options]
+ * @returns {{ collect(): { dbs: object[] } }}
+ */
+function createSqliteCollector({ files = [] } = {}) {
+  const resolvedFiles = normalizeFiles(files);
+
+  return {
+    collect() {
+      const dbs = resolvedFiles.map(inspectFile);
+      dbs.sort(compareDbs);
+      return { dbs };
+    },
+  };
+}
+
+module.exports = { createSqliteCollector };

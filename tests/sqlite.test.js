@@ -1,0 +1,610 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
+
+const { createSqliteCollector } = require("../src/collectors/sqlite.js");
+
+const RECORD_KEYS = [
+  "id",
+  "name",
+  "path",
+  "sizeBytes",
+  "walBytes",
+  "shmBytes",
+  "pageSize",
+  "pageCount",
+  "freelistCount",
+  "tableCount",
+  "tables",
+  "ok",
+  "error",
+];
+
+function tempDir(t, prefix = "mothlight-sqlite-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  return dir;
+}
+
+// Creates (or reopens) a database file, runs optional SQL and closes it again. The SQL runs
+// inside one transaction by default so fixtures with many statements stay fast on slow disks;
+// pass { transaction: false } for statements that cannot run inside one (journal_mode switches).
+function createDb(file, sql, { transaction = true } = {}) {
+  const db = new DatabaseSync(file);
+  try {
+    if (!sql) return file;
+    if (!transaction) {
+      db.exec(sql);
+      return file;
+    }
+    db.exec("BEGIN");
+    try {
+      db.exec(sql);
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+  return file;
+}
+
+function openReadOnly(file) {
+  return new DatabaseSync(file, { readOnly: true });
+}
+
+function snapshotFile(file) {
+  const data = fs.readFileSync(file);
+  const st = fs.statSync(file);
+  return {
+    hash: crypto.createHash("sha256").update(data).digest("hex"),
+    bytes: data.length,
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+  };
+}
+
+function listDir(dir) {
+  return fs.readdirSync(dir).sort();
+}
+
+function collectAll(files) {
+  const result = createSqliteCollector({ files }).collect();
+  assert.deepEqual(Object.keys(result), ["dbs"]);
+  assert.ok(Array.isArray(result.dbs));
+  return result.dbs;
+}
+
+function collectOne(file, extraFiles = []) {
+  const abs = path.resolve(file);
+  const dbs = collectAll([abs, ...extraFiles]);
+  const record = dbs.find((d) => d.path === abs);
+  assert.ok(record, `expected a record for ${file}`);
+  return record;
+}
+
+function directPragmas(file) {
+  const db = openReadOnly(file);
+  try {
+    return {
+      pageSize: db.prepare("PRAGMA page_size").get().page_size,
+      pageCount: db.prepare("PRAGMA page_count").get().page_count,
+      freelistCount: db.prepare("PRAGMA freelist_count").get().freelist_count,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+test("returns an empty dbs list when no files are configured", () => {
+  assert.deepEqual(createSqliteCollector().collect(), { dbs: [] });
+  assert.deepEqual(createSqliteCollector({}).collect(), { dbs: [] });
+  assert.deepEqual(createSqliteCollector({ files: [] }).collect(), { dbs: [] });
+  assert.deepEqual(createSqliteCollector({ files: null }).collect(), { dbs: [] });
+  assert.deepEqual(createSqliteCollector({ files: [null, 42, "", undefined] }).collect(), { dbs: [] });
+});
+
+test("inspects a SQLite database: header fields, PRAGMAs and table details", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "shop.sqlite");
+  createDb(
+    file,
+    `CREATE TABLE orders (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       customer TEXT NOT NULL,
+       total_cents INTEGER,
+       note TEXT
+     );
+     INSERT INTO orders (customer, total_cents, note) VALUES
+       ('ada', 1299, 'gift wrap'),
+       ('grace', 450, NULL),
+       ('linus', 7800, 'express');
+     CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT);
+     INSERT INTO users (email) VALUES ('ada@example.test'), ('grace@example.test');
+     CREATE VIEW big_orders AS SELECT * FROM orders WHERE total_cents > 1000;`
+  );
+
+  const before = snapshotFile(file);
+  const dirBefore = listDir(dir);
+
+  const record = collectOne(file);
+
+  // Every field of the contract is present, in order.
+  assert.deepEqual(Object.keys(record), RECORD_KEYS);
+  assert.equal(record.id, "db:" + file);
+  assert.equal(record.name, "shop.sqlite");
+  assert.equal(record.path, file);
+  assert.equal(record.ok, true);
+  assert.equal(record.error, null);
+  assert.equal(record.sizeBytes, fs.statSync(file).size);
+  assert.equal(record.walBytes, 0);
+  assert.equal(record.shmBytes, 0);
+  assert.equal(record.pageSize, 4096);
+  assert.equal(record.freelistCount, 0);
+  assert.ok(Number.isInteger(record.pageCount) && record.pageCount > 0);
+  assert.equal(record.tableCount, 2);
+  // sqlite_sequence (from AUTOINCREMENT) and the view are not listed; tables are sorted by name.
+  assert.deepEqual(record.tables, [
+    { name: "orders", rows: 3, columns: 4 },
+    { name: "users", rows: 2, columns: 2 },
+  ]);
+
+  // PRAGMA values agree with a direct read of the same fixture; COUNT agrees with SQL.
+  assert.deepEqual(
+    { pageSize: record.pageSize, pageCount: record.pageCount, freelistCount: record.freelistCount },
+    directPragmas(file)
+  );
+  const direct = openReadOnly(file);
+  try {
+    assert.equal(direct.prepare('SELECT COUNT(*) AS n FROM "orders"').get().n, 3);
+    assert.equal(direct.prepare('SELECT COUNT(*) AS n FROM "users"').get().n, 2);
+    const columns = direct.prepare('PRAGMA table_info("orders")').all().length;
+    assert.equal(columns, 4);
+  } finally {
+    direct.close();
+  }
+
+  // Read-only: the file and its directory are untouched by collect().
+  assert.deepEqual(snapshotFile(file), before);
+  assert.deepEqual(listDir(dir), dirBefore);
+  assert.deepEqual(dirBefore, ["shop.sqlite"]);
+});
+
+test("reports a non-zero freelist count matching PRAGMA freelist_count", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "freelist.sqlite");
+  const db = new DatabaseSync(file);
+  try {
+    const blob = Buffer.alloc(4096, 7);
+    db.exec("BEGIN");
+    try {
+      db.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)");
+      const insert = db.prepare("INSERT INTO blobs (data) VALUES (?)");
+      for (let i = 0; i < 150; i += 1) insert.run(blob);
+      db.exec("DELETE FROM blobs");
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+
+  const expected = directPragmas(file);
+  assert.ok(expected.freelistCount > 0, "fixture should have free pages");
+  assert.ok(expected.pageCount > expected.freelistCount);
+
+  const record = collectOne(file);
+  assert.equal(record.ok, true);
+  assert.deepEqual(
+    { pageSize: record.pageSize, pageCount: record.pageCount, freelistCount: record.freelistCount },
+    expected
+  );
+  assert.deepEqual(record.tables, [{ name: "blobs", rows: 0, columns: 2 }]);
+});
+
+test("reports an empty database file without error", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "empty.sqlite");
+  createDb(file);
+  const before = snapshotFile(file);
+  const dirBefore = listDir(dir);
+
+  const record = collectOne(file);
+
+  assert.deepEqual(Object.keys(record), RECORD_KEYS);
+  assert.equal(record.ok, true);
+  assert.equal(record.error, null);
+  assert.equal(record.sizeBytes, fs.statSync(file).size);
+  assert.equal(record.pageSize, 4096);
+  assert.equal(record.pageCount, 0);
+  assert.equal(record.freelistCount, 0);
+  assert.equal(record.tableCount, 0);
+  assert.deepEqual(record.tables, []);
+  assert.deepEqual(snapshotFile(file), before);
+  assert.deepEqual(listDir(dir), dirBefore);
+});
+
+test("reports a WAL-mode database with uncheckpointed writes", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "sessions.sqlite");
+  const wal = file + "-wal";
+  const shm = file + "-shm";
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec(
+      "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT);"
+    );
+    assert.equal(writer.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
+    const insert = writer.prepare("INSERT INTO events (kind) VALUES (?)");
+    for (const kind of ["login", "view", "login", "logout", "purchase"]) insert.run(kind);
+
+    // The writer is still open, so its committed rows sit in the -wal file, not in the main file.
+    assert.ok(fs.existsSync(wal), "expected a -wal file while the writer is open");
+    assert.ok(fs.existsSync(shm), "expected a -shm file while the writer is open");
+    assert.ok(fs.statSync(wal).size > 0, "expected uncheckpointed frames in the -wal file");
+    const walSize = fs.statSync(wal).size;
+    const shmSize = fs.statSync(shm).size;
+    const mainBefore = snapshotFile(file);
+    const dirBefore = listDir(dir);
+    const walBefore = snapshotFile(wal);
+
+    const record = collectOne(file);
+
+    assert.deepEqual(Object.keys(record), RECORD_KEYS);
+    assert.equal(record.ok, true);
+    assert.equal(record.error, null);
+    assert.equal(record.sizeBytes, mainBefore.size);
+    assert.equal(record.walBytes, walSize);
+    assert.ok(record.walBytes > 0);
+    assert.equal(record.shmBytes, shmSize);
+    assert.ok(record.shmBytes > 0);
+    assert.deepEqual(record.tables, [{ name: "events", rows: 5, columns: 2 }]);
+    assert.equal(record.tableCount, 1);
+    // Page count reflects committed rows from the WAL, not just the main file.
+    assert.deepEqual(
+      { pageSize: record.pageSize, pageCount: record.pageCount, freelistCount: record.freelistCount },
+      directPragmas(file)
+    );
+
+    // The collector left the main file, the WAL and the directory exactly as they were.
+    assert.deepEqual(snapshotFile(file), mainBefore);
+    assert.deepEqual(snapshotFile(wal), walBefore);
+    assert.deepEqual(listDir(dir), dirBefore);
+  } finally {
+    writer.close();
+  }
+});
+
+test("collecting a cleanly closed WAL-mode file leaves the main file untouched", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "walclean.sqlite");
+  createDb(
+    file,
+    "PRAGMA journal_mode = WAL; CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes (body) VALUES ('a'), ('b');",
+    { transaction: false }
+  );
+  // Closing the only connection checkpoints and removes -wal / -shm, leaving a WAL-mode header.
+  const before = snapshotFile(file);
+  const dirBefore = listDir(dir);
+
+  const record = collectOne(file);
+
+  assert.equal(record.ok, true);
+  assert.equal(record.error, null);
+  assert.deepEqual(record.tables, [{ name: "notes", rows: 2, columns: 2 }]);
+  // The sidecar sizes reported are those on disk when collect() started.
+  assert.equal(record.walBytes, 0);
+  assert.equal(record.shmBytes, 0);
+  assert.equal(record.sizeBytes, before.size);
+
+  // The database bytes and mtime are unchanged. SQLite itself may create empty -wal/-shm
+  // sidecars when a WAL-mode file is opened read-only in a writable directory; nothing else.
+  assert.deepEqual(snapshotFile(file), before);
+  const allowedSidecars = new Set([path.basename(file) + "-wal", path.basename(file) + "-shm"]);
+  const added = listDir(dir).filter((name) => !dirBefore.includes(name));
+  for (const name of added) assert.ok(allowedSidecars.has(name), `unexpected new file: ${name}`);
+  assert.ok(!fs.existsSync(file + "-journal"), "a rollback journal must never be created");
+  for (const name of dirBefore) assert.ok(listDir(dir).includes(name), `file disappeared: ${name}`);
+});
+
+test("reports a non-SQLite text file as an error without modifying it", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "notes.txt");
+  const content = "This is plain text, not a SQLite database.\n".repeat(120);
+  fs.writeFileSync(file, content);
+  const before = snapshotFile(file);
+  const dirBefore = listDir(dir);
+
+  const record = collectOne(path.join(dir, ".", "notes.txt"));
+
+  assert.deepEqual(Object.keys(record), RECORD_KEYS);
+  assert.equal(record.id, "db:" + file);
+  assert.equal(record.name, "notes.txt");
+  assert.equal(record.path, file);
+  assert.equal(record.ok, false);
+  assert.match(record.error, /not a database/i);
+  assert.ok(record.error.length > 0 && record.error.length <= 200);
+  assert.ok(!record.error.includes(dir), "error text should not leak the directory path");
+  assert.equal(record.sizeBytes, Buffer.byteLength(content));
+  assert.equal(record.walBytes, 0);
+  assert.equal(record.shmBytes, 0);
+  assert.equal(record.pageSize, null);
+  assert.equal(record.pageCount, null);
+  assert.equal(record.freelistCount, null);
+  assert.equal(record.tableCount, 0);
+  assert.deepEqual(record.tables, []);
+
+  assert.equal(fs.readFileSync(file, "utf8"), content);
+  assert.deepEqual(snapshotFile(file), before);
+  assert.deepEqual(listDir(dir), dirBefore);
+});
+
+test("reports a missing path as File not found and never creates it", (t) => {
+  const dir = tempDir(t);
+  const missing = path.join(dir, "nope.sqlite");
+
+  const record = collectOne(missing);
+
+  assert.deepEqual(record, {
+    id: "db:" + missing,
+    name: "nope.sqlite",
+    path: missing,
+    sizeBytes: 0,
+    walBytes: 0,
+    shmBytes: 0,
+    pageSize: null,
+    pageCount: null,
+    freelistCount: null,
+    tableCount: 0,
+    tables: [],
+    ok: false,
+    error: "File not found",
+  });
+  assert.equal(fs.existsSync(missing), false);
+  assert.equal(fs.existsSync(missing + "-wal"), false);
+  assert.equal(fs.existsSync(missing + "-shm"), false);
+  assert.equal(fs.existsSync(missing + "-journal"), false);
+  assert.deepEqual(listDir(dir), []);
+});
+
+test("reports a directory path as File not found without touching it", (t) => {
+  const dir = tempDir(t);
+  const sub = path.join(dir, "subdir");
+  fs.mkdirSync(sub);
+
+  const record = collectOne(sub);
+
+  assert.equal(record.ok, false);
+  assert.equal(record.error, "File not found");
+  assert.equal(record.name, "subdir");
+  assert.equal(record.path, sub);
+  assert.equal(record.sizeBytes, 0);
+  assert.equal(record.walBytes, 0);
+  assert.equal(record.shmBytes, 0);
+  assert.equal(record.pageSize, null);
+  assert.equal(record.pageCount, null);
+  assert.equal(record.freelistCount, null);
+  assert.equal(record.tableCount, 0);
+  assert.deepEqual(record.tables, []);
+  assert.deepEqual(listDir(dir), ["subdir"]);
+  assert.deepEqual(listDir(sub), []);
+});
+
+test("reports existing -wal and -shm sidecar sizes in bytes", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "sidecars.sqlite");
+  createDb(file, "CREATE TABLE t (a); INSERT INTO t VALUES (1);");
+  // Sidecar sizes come straight from the files on disk when collect() starts, whether or not
+  // the database is currently in WAL mode. SQLite may rebuild the -shm when it sees a
+  // non-empty -wal next to a database, so the -wal bytes are what this test pins down.
+  const walContent = Buffer.alloc(1234, 1);
+  const shmContent = Buffer.alloc(56, 2);
+  fs.writeFileSync(file + "-wal", walContent);
+  fs.writeFileSync(file + "-shm", shmContent);
+  const dirBefore = listDir(dir);
+  const mainBefore = snapshotFile(file);
+
+  const record = collectOne(file);
+
+  assert.equal(record.ok, true);
+  assert.equal(record.sizeBytes, mainBefore.size);
+  assert.equal(record.walBytes, 1234);
+  assert.equal(record.shmBytes, 56);
+  assert.deepEqual(record.tables, [{ name: "t", rows: 1, columns: 1 }]);
+  // The main database file and the -wal bytes are untouched; no file was added or removed.
+  assert.deepEqual(snapshotFile(file), mainBefore);
+  assert.deepEqual(fs.readFileSync(file + "-wal"), walContent);
+  assert.deepEqual(listDir(dir), dirBefore);
+});
+
+test("de-duplicates paths and resolves them to absolute paths", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "alpha.sqlite");
+  createDb(file, "CREATE TABLE t (a, b); INSERT INTO t VALUES (1, 2);");
+
+  const relative = path.relative(process.cwd(), file);
+  const dotted = path.join(dir, ".", "sub", "..", "alpha.sqlite");
+  const files = [relative, file, dotted, file, relative];
+  if (process.platform === "win32") files.push(file.toUpperCase());
+
+  const dbs = collectAll(files);
+
+  assert.equal(dbs.length, 1);
+  assert.equal(dbs[0].path, file);
+  assert.ok(path.isAbsolute(dbs[0].path));
+  assert.equal(dbs[0].id, "db:" + file);
+  assert.equal(dbs[0].ok, true);
+  assert.deepEqual(dbs[0].tables, [{ name: "t", rows: 1, columns: 2 }]);
+});
+
+test("sorts multiple databases by name", (t) => {
+  const dir = tempDir(t);
+  const zeta = path.join(dir, "zeta.sqlite");
+  const alpha = path.join(dir, "alpha.sqlite");
+  const beta = path.join(dir, "Beta.sqlite");
+  const missing = path.join(dir, "missing.sqlite");
+  createDb(zeta, "CREATE TABLE z1 (a); CREATE TABLE z2 (a, b);");
+  createDb(alpha, "CREATE TABLE a1 (a, b, c);");
+  createDb(beta);
+
+  const dbs = collectAll([zeta, missing, alpha, beta]);
+
+  assert.deepEqual(
+    dbs.map((d) => d.name),
+    ["alpha.sqlite", "Beta.sqlite", "missing.sqlite", "zeta.sqlite"]
+  );
+  const byName = Object.fromEntries(dbs.map((d) => [d.name, d]));
+  assert.equal(byName["alpha.sqlite"].tableCount, 1);
+  assert.equal(byName["Beta.sqlite"].tableCount, 0);
+  assert.equal(byName["missing.sqlite"].ok, false);
+  assert.equal(byName["missing.sqlite"].error, "File not found");
+  assert.equal(byName["zeta.sqlite"].tableCount, 2);
+  assert.deepEqual(byName["zeta.sqlite"].tables, [
+    { name: "z1", rows: 0, columns: 1 },
+    { name: "z2", rows: 0, columns: 2 },
+  ]);
+});
+
+test("caps the table list at 60 tables sorted by name", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "many.sqlite");
+  const statements = [];
+  for (let i = 0; i < 64; i += 1) {
+    const name = "t_" + String(i).padStart(2, "0");
+    statements.push(`CREATE TABLE "${name}" (a INTEGER); INSERT INTO "${name}" (a) VALUES (${i});`);
+  }
+  statements.push(`CREATE TABLE "aaa" (a, b); INSERT INTO "aaa" VALUES (1, 2), (3, 4);`);
+  statements.push(`CREATE TABLE "zzz" (a);`);
+  createDb(file, statements.join("\n"));
+
+  const direct = openReadOnly(file);
+  let totalTables = 0;
+  try {
+    totalTables = direct.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get().n;
+  } finally {
+    direct.close();
+  }
+  assert.equal(totalTables, 66);
+
+  const record = collectOne(file);
+
+  assert.equal(record.ok, true);
+  assert.equal(record.error, null);
+  assert.equal(record.tableCount, 60);
+  assert.equal(record.tables.length, 60);
+  // Sorted first, limited second: "aaa" and t_00..t_58 make the cut; t_59..t_63 and "zzz" do not.
+  assert.equal(record.tables[0].name, "aaa");
+  assert.deepEqual(record.tables[0], { name: "aaa", rows: 2, columns: 2 });
+  assert.equal(record.tables[1].name, "t_00");
+  assert.deepEqual(record.tables[1], { name: "t_00", rows: 1, columns: 1 });
+  assert.equal(record.tables[59].name, "t_58");
+  const names = record.tables.map((tbl) => tbl.name);
+  assert.deepEqual(names, [...names].sort());
+  assert.equal(new Set(names).size, 60);
+  for (const excluded of ["t_59", "t_60", "t_61", "t_62", "t_63", "zzz"]) {
+    assert.ok(!names.includes(excluded), `${excluded} should be past the cap`);
+  }
+});
+
+test("handles table names with double quotes, apostrophes, spaces and keywords", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "quoted.sqlite");
+  createDb(
+    file,
+    `CREATE TABLE "we""ird 'name'" (a, b, c);
+     INSERT INTO "we""ird 'name'" VALUES (1, 2, 3), (4, 5, 6);
+     CREATE TABLE "odd table name" (only_col);
+     INSERT INTO "odd table name" VALUES ('x');
+     CREATE TABLE "select" (k TEXT, v INTEGER);
+     INSERT INTO "select" VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 4);
+     CREATE TABLE "empty one" (p, q);
+     CREATE VIEW "quoted view" AS SELECT a FROM "we""ird 'name'";
+     CREATE TABLE "auto" (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT);
+     INSERT INTO "auto" (label) VALUES ('first');`
+  );
+  const before = snapshotFile(file);
+
+  const record = collectOne(file);
+
+  assert.equal(record.ok, true);
+  assert.equal(record.error, null);
+  assert.equal(record.tableCount, 5);
+  assert.deepEqual(record.tables, [
+    { name: "auto", rows: 1, columns: 2 },
+    { name: "empty one", rows: 0, columns: 2 },
+    { name: "odd table name", rows: 1, columns: 1 },
+    { name: "select", rows: 4, columns: 2 },
+    { name: "we\"ird 'name'", rows: 2, columns: 3 },
+  ]);
+  // Neither the view nor sqlite_sequence is listed.
+  const names = record.tables.map((tbl) => tbl.name);
+  assert.ok(!names.includes("quoted view"));
+  assert.ok(!names.includes("sqlite_sequence"));
+  assert.deepEqual(snapshotFile(file), before);
+});
+
+test("keeps reporting when one table cannot be counted", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "fts.sqlite");
+  createDb(
+    file,
+    `CREATE TABLE plain (a, b);
+     INSERT INTO plain VALUES (1, 2), (3, 4);
+     CREATE VIRTUAL TABLE docs USING fts5(body, content='missing_content');`
+  );
+
+  const record = collectOne(file);
+
+  assert.equal(record.ok, true);
+  assert.equal(record.error, null);
+  const byName = Object.fromEntries(record.tables.map((tbl) => [tbl.name, tbl]));
+  assert.deepEqual(Object.keys(byName).sort(), ["docs", "docs_config", "docs_data", "docs_docsize", "docs_idx", "plain"]);
+  assert.equal(record.tableCount, 6);
+  // "docs" points at an external content table that does not exist: COUNT fails, columns still read.
+  assert.deepEqual(byName.docs, { name: "docs", rows: null, columns: 1 });
+  // The remaining tables, including the FTS shadow tables, are still counted.
+  assert.deepEqual(byName.plain, { name: "plain", rows: 2, columns: 2 });
+  assert.equal(byName.docs_config.rows, 1);
+  assert.equal(byName.docs_data.rows, 2);
+  assert.equal(typeof byName.docs_idx.rows, "number");
+  assert.equal(typeof byName.docs_docsize.rows, "number");
+});
+
+test("re-reads each file on every collect() call", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "live.sqlite");
+  createDb(file, "CREATE TABLE first (a); INSERT INTO first VALUES (1);");
+  const collector = createSqliteCollector({ files: [file] });
+
+  const first = collector.collect();
+  assert.equal(first.dbs[0].ok, true);
+  assert.deepEqual(first.dbs[0].tables, [{ name: "first", rows: 1, columns: 1 }]);
+
+  createDb(file, "CREATE TABLE second (x, y); INSERT INTO second VALUES (1, 2), (3, 4), (5, 6);");
+  const second = collector.collect();
+  assert.equal(second.dbs[0].ok, true);
+  assert.deepEqual(second.dbs[0].tables, [
+    { name: "first", rows: 1, columns: 1 },
+    { name: "second", rows: 3, columns: 2 },
+  ]);
+  assert.notEqual(first.dbs[0], second.dbs[0], "each collect() returns fresh records");
+
+  // A file that disappears later is reported as missing, not as stale data.
+  fs.rmSync(file);
+  const third = collector.collect();
+  assert.equal(third.dbs[0].ok, false);
+  assert.equal(third.dbs[0].error, "File not found");
+  assert.equal(third.dbs[0].tableCount, 0);
+  assert.deepEqual(third.dbs[0].tables, []);
+  assert.equal(fs.existsSync(file), false);
+});
