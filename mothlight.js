@@ -800,6 +800,9 @@ __modules["collectors/network.js"] = function (module, exports, require) {
  *   exec        (file, args, options) -> stdout       (default child_process.execFileSync)
  *   interfaces  () -> os.networkInterfaces() shape    (default os.networkInterfaces)
  *   now         () -> epoch milliseconds              (default Date.now)
+ *   readdir     (path) -> names[]                     (default fs.readdirSync; used for /proc/<pid>/fd)
+ *   readlink    (path) -> target                      (default fs.readlinkSync)
+ *   procDir     procfs mount point                    (default '/proc')
  *
  * Traffic totals come from /proc/net/dev on Linux and are merged per interface
  * name with os.networkInterfaces(). Rates are delta bytes / delta wall seconds
@@ -811,7 +814,10 @@ __modules["collectors/network.js"] = function (module, exports, require) {
  * missing or prints nothing, and then to the /proc/net/{tcp,tcp6,udp,udp6}
  * tables when netstat is missing or sees no inet sockets) plus
  * `ss -H -tn state established` for connections; other unix platforms use
- * `netstat -an`; Windows uses `netstat -ano`.
+ * `netstat -an`; Windows uses `netstat -ano`. In the /proc/net fallback the
+ * listener's socket inode is matched against /proc/<pid>/fd/* readlink
+ * targets ("socket:[123]") and the process name read from /proc/<pid>/comm,
+ * so listeners keep their process/pid even without ss or netstat.
  *
  * Nothing here throws: a failing command or unreadable file yields empty
  * arrays, null byte counts and null connection counts.
@@ -826,6 +832,7 @@ const {
   parseNetstat,
   parseProcNetDev,
   parseProcNetSockets,
+  parseSocketInode,
   finalizePorts,
   summarizeConnections,
   emptyConnections,
@@ -838,8 +845,7 @@ const NETSTAT_WINDOWS_ARGS = ['-ano'];
 const SS_TIMEOUT_MS = 1500;
 const NETSTAT_TIMEOUT_MS = 2000;
 const MAX_BUFFER = 4 * 1024 * 1024;
-const PROC_NET_DEV = '/proc/net/dev';
-const PROC_NET_DIR = '/proc/net/';
+const PROC_DIR = '/proc';
 const PROC_NET_FILES = ['tcp', 'tcp6', 'udp', 'udp6'];
 
 function defaultExec(file, args, options) {
@@ -848,6 +854,14 @@ function defaultExec(file, args, options) {
 
 function defaultReadFile(file, encoding) {
   return fs.readFileSync(file, encoding);
+}
+
+function defaultReaddir(dir) {
+  return fs.readdirSync(dir);
+}
+
+function defaultReadlink(path) {
+  return fs.readlinkSync(path);
 }
 
 function execOptions(timeout) {
@@ -922,6 +936,11 @@ function createNetworkCollector(opts = {}) {
   const exec = typeof o.exec === 'function' ? o.exec : defaultExec;
   const interfaces = typeof o.interfaces === 'function' ? o.interfaces : os.networkInterfaces;
   const now = typeof o.now === 'function' ? o.now : Date.now;
+  const readdir = typeof o.readdir === 'function' ? o.readdir : defaultReaddir;
+  const readlink = typeof o.readlink === 'function' ? o.readlink : defaultReadlink;
+  const procBase =
+    String(o.procDir === undefined || o.procDir === null || o.procDir === '' ? PROC_DIR : o.procDir).replace(/[\\/]+$/, '') ||
+    PROC_DIR;
 
   // Last sample kept in the closure so rates still work when the server only
   // passes back the previous snapshot.network (which has no bookkeeping keys).
@@ -934,7 +953,7 @@ function createNetworkCollector(opts = {}) {
 
   function readProcNetDev() {
     try {
-      return parseProcNetDev(toText(readFile(PROC_NET_DEV, 'utf8')));
+      return parseProcNetDev(toText(readFile(`${procBase}/net/dev`, 'utf8')));
     } catch {
       return null;
     }
@@ -1066,20 +1085,70 @@ function createNetworkCollector(opts = {}) {
     }
   }
 
+  // Map socket inode -> { process, pid } from /proc/<pid>/fd/* readlink
+  // targets. Only readable processes are seen (the same limit `ss -p` has
+  // without root); every failure is skipped. First pid wins for shared inodes
+  // (forked workers inherit the listening socket).
+  function collectSocketOwners() {
+    const owners = new Map();
+    let pids;
+    try {
+      pids = readdir(procBase);
+    } catch {
+      return owners;
+    }
+    if (!Array.isArray(pids)) return owners;
+    for (const entry of pids) {
+      const name = String(entry);
+      if (!/^[1-9]\d*$/.test(name)) continue;
+      const pid = Number(name);
+      if (!Number.isSafeInteger(pid)) continue;
+      let fds;
+      try {
+        fds = readdir(`${procBase}/${name}/fd`);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(fds)) continue;
+      let comm = null;
+      let commLoaded = false;
+      for (const fd of fds) {
+        let inode;
+        try {
+          inode = parseSocketInode(readlink(`${procBase}/${name}/fd/${fd}`));
+        } catch {
+          continue;
+        }
+        if (inode === null || inode === '0' || owners.has(inode)) continue;
+        if (!commLoaded) {
+          commLoaded = true;
+          try {
+            comm = toText(readFile(`${procBase}/${name}/comm`, 'utf8')).trim() || null;
+          } catch {
+            comm = null;
+          }
+        }
+        owners.set(inode, { process: comm, pid });
+      }
+    }
+    return owners;
+  }
+
   function collectProcNetSockets() {
     try {
       const files = {};
       let any = false;
       for (const key of PROC_NET_FILES) {
         try {
-          files[key] = toText(readFile(`${PROC_NET_DIR}${key}`, 'utf8'));
+          files[key] = toText(readFile(`${procBase}/net/${key}`, 'utf8'));
           any = true;
         } catch {
           files[key] = '';
         }
       }
       if (!any) return { ports: [], connections: emptyConnections() };
-      const parsed = parseProcNetSockets(files);
+      const owners = collectSocketOwners();
+      const parsed = parseProcNetSockets(files, { owners });
       return { ports: parsed.ports, connections: sanitizeConnections(parsed.connections) };
     } catch {
       return { ports: [], connections: emptyConnections() };
@@ -4809,9 +4878,11 @@ __modules["parse/sockets.js"] = function (module, exports, require) {
  *   parseProcNetDev(text)            -> { [iface]: { rxBytes, txBytes } }
  *   parseProcNetFile(text, { proto, family })
  *                                    -> rows from /proc/net/{tcp,tcp6,udp,udp6}
- *   parseProcNetSockets({ tcp, tcp6, udp, udp6 })
+ *   parseProcNetSockets({ tcp, tcp6, udp, udp6 }, { owners })
  *                                    -> { ports, connections } when ss/netstat
- *                                       are unavailable on Linux
+ *                                       are unavailable on Linux; owners maps
+ *                                       socket inode -> { process, pid }
+ *   parseSocketInode(readlinkTarget) -> inode string from "socket:[123]" or null
  *   isPublicAddr(addr)               -> boolean
  *   splitAddrPort(str)               -> { addr, port }
  *   finalizePorts(ports)             -> deduped, sorted copy (port asc, addr asc)
@@ -5555,11 +5626,13 @@ function decodeProcAddr(hex, family) {
  *   sl  local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ...
  * Returns rows shaped like parseSsRows: { proto, family, state, localAddr,
  * localPort, remoteAddr, remotePort, process: null, pid: null }. The tables
- * carry no process information, so process/pid stay null.
+ * carry no process information; pass { withInode: true } to also get the
+ * socket inode string on each row (used to look up /proc/<pid>/fd owners).
  */
 function parseProcNetFile(text, opts = {}) {
   const proto = opts && opts.proto === 'udp' ? 'udp' : 'tcp';
   const family = opts && opts.family === 'ipv6' ? 'ipv6' : 'ipv4';
+  const withInode = Boolean(opts && opts.withInode);
   const rows = [];
   if (typeof text !== 'string' || text === '') return rows;
   for (const rawLine of text.split(/\r?\n/)) {
@@ -5586,7 +5659,7 @@ function parseProcNetFile(text, opts = {}) {
     } else {
       state = PROC_TCP_STATES[code] || null;
     }
-    rows.push({
+    const row = {
       proto,
       family,
       state,
@@ -5596,9 +5669,31 @@ function parseProcNetFile(text, opts = {}) {
       remotePort,
       process: null,
       pid: null,
-    });
+    };
+    if (withInode) row.inode = /^\d+$/.test(tok[9] || '') ? tok[9] : null;
+    rows.push(row);
   }
   return rows;
+}
+
+/**
+ * Socket inode from a /proc/<pid>/fd readlink target ("socket:[12345]").
+ * Returns the inode as a string, or null for files, pipes, anon_inode, etc.
+ */
+function parseSocketInode(target) {
+  if (target === null || target === undefined) return null;
+  const s = Buffer.isBuffer(target) ? target.toString('utf8') : String(target);
+  const m = /^socket:\[(\d+)\]$/.exec(s.trim());
+  return m ? m[1] : null;
+}
+
+function lookupOwner(owners, inode) {
+  if (!owners || inode === null || inode === undefined) return null;
+  if (owners instanceof Map) return owners.get(inode) || null;
+  if (typeof owners === 'object' && Object.prototype.hasOwnProperty.call(owners, inode)) {
+    return owners[inode] || null;
+  }
+  return null;
 }
 
 const PROC_NET_TABLES = [
@@ -5615,15 +5710,18 @@ const PROC_NET_TABLES = [
  * listeners, every other TCP row is a connection; a UDP row with a wildcard
  * peer is a bound listener and a connected UDP socket counts as a connection.
  * Counts mirror the netstat path: tcp/udp/total count every socket row.
+ * `opts.owners` (Map or plain object: inode -> { process, pid }) fills the
+ * process/pid of listeners whose inode is found in /proc/<pid>/fd.
  */
-function parseProcNetSockets(files = {}) {
+function parseProcNetSockets(files = {}, opts = {}) {
   const src = files && typeof files === 'object' ? files : {};
+  const owners = opts && typeof opts === 'object' ? opts.owners : null;
   const ports = [];
   const connRows = [];
   let tcpAll = 0;
   let udpAll = 0;
   for (const [key, proto, family] of PROC_NET_TABLES) {
-    const rows = parseProcNetFile(src[key], { proto, family });
+    const rows = parseProcNetFile(src[key], { proto, family, withInode: true });
     for (const r of rows) {
       if (r.proto === 'tcp') tcpAll += 1;
       else udpAll += 1;
@@ -5634,14 +5732,17 @@ function parseProcNetSockets(files = {}) {
       else listening = remoteIsWild && r.state !== 'ESTABLISHED' && r.state !== 'ESTAB';
       if (listening) {
         if (localPortOk) {
+          const owner = lookupOwner(owners, r.inode);
+          const ownerPid = owner && Number.isInteger(owner.pid) && owner.pid > 0 ? owner.pid : null;
+          const ownerName = owner && owner.process != null && owner.process !== '' ? String(owner.process) : null;
           ports.push({
             proto: r.proto,
             family: r.family,
             addr: r.localAddr,
             port: r.localPort,
             public: isPublicAddr(r.localAddr),
-            process: null,
-            pid: null,
+            process: ownerPid === null && ownerName === null ? null : ownerName,
+            pid: ownerPid,
           });
         }
       } else if (r.remoteAddr !== '' || r.remotePort !== null) {
@@ -5684,6 +5785,7 @@ module.exports = {
   parseProcNetDev,
   parseProcNetFile,
   parseProcNetSockets,
+  parseSocketInode,
   decodeProcAddr,
   expandIpv6,
   isPublicAddr,

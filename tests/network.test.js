@@ -10,6 +10,7 @@ const {
   parseProcNetDev,
   parseProcNetFile,
   parseProcNetSockets,
+  parseSocketInode,
   decodeProcAddr,
   isPublicAddr,
   isWildcardAddr,
@@ -1615,4 +1616,230 @@ test('splitAddrPort + parseNetstat: unbracketed IPv6 zone ids with a port', () =
   assert.deepEqual(connections.top, [
     { remoteAddr: 'fe80::9', remotePort: 51234, state: 'ESTABLISHED', count: 1 },
   ]);
+});
+
+// ---------------------------------------------------------------------------
+// /proc/net inode -> pid/process lookup (ss/netstat-less fallback)
+// ---------------------------------------------------------------------------
+
+test('parseSocketInode: readlink targets of socket fds only', () => {
+  assert.equal(parseSocketInode('socket:[12345]'), '12345');
+  assert.equal(parseSocketInode(Buffer.from('socket:[42]', 'utf8')), '42');
+  assert.equal(parseSocketInode(' socket:[7]\n'), '7');
+  for (const bad of ['/dev/null', 'pipe:[999]', 'anon_inode:[eventpoll]', 'socket:[]', 'socket:[abc]',
+    'socket:[12]x', '', null, undefined]) {
+    assert.equal(parseSocketInode(bad), null, JSON.stringify(bad));
+  }
+});
+
+test('parseProcNetFile: inode is opt-in; parseProcNetSockets fills listener owners from an inode map', () => {
+  // default rows keep the exact snapshot shape (no inode key)
+  const plain = parseProcNetFile(PROC_NET_TCP, { proto: 'tcp', family: 'ipv4' });
+  assert.equal(Object.prototype.hasOwnProperty.call(plain[0], 'inode'), false);
+  // column 10 of /proc/net/tcp is the socket inode
+  const withInode = parseProcNetFile(PROC_NET_TCP6, { proto: 'tcp', family: 'ipv6', withInode: true });
+  assert.deepEqual(withInode.map((r) => [r.localPort, r.inode]), [[443, '22345'], [8080, '22346'], [22, '22347']]);
+  const noInode = parseProcNetFile('   0: 0100007F:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 -\n',
+    { proto: 'tcp', family: 'ipv4', withInode: true });
+  assert.equal(noInode[0].inode, null);
+
+  const files = { tcp: PROC_NET_TCP, tcp6: PROC_NET_TCP6, udp: PROC_NET_UDP, udp6: PROC_NET_UDP6 };
+  const owners = new Map([
+    ['12346', { process: 'nginx', pid: 1337 }],
+    ['22345', { process: 'nginx', pid: 1400 }],
+    ['32345', { process: 'dhclient', pid: 900 }],
+    ['42345', { process: null, pid: 551 }], // comm unreadable: pid still known
+    ['32346', { process: 'wrong', pid: 1 }], // inode of a connected UDP socket, not a listener
+    ['99999', { process: 'nobody', pid: 2 }], // inode not in any table
+  ]);
+  const { ports, connections } = parseProcNetSockets(files, { owners });
+  const by = (addr, port) => ports.find((p) => p.addr === addr && p.port === port);
+  assert.deepEqual(by('0.0.0.0', 80), {
+    proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 80, public: true, process: 'nginx', pid: 1337,
+  });
+  assert.deepEqual(by('[::]', 443), {
+    proto: 'tcp', family: 'ipv6', addr: '[::]', port: 443, public: true, process: 'nginx', pid: 1400,
+  });
+  assert.deepEqual(by('0.0.0.0', 68), {
+    proto: 'udp', family: 'ipv4', addr: '0.0.0.0', port: 68, public: true, process: 'dhclient', pid: 900,
+  });
+  assert.deepEqual(by('[::]', 5353), {
+    proto: 'udp', family: 'ipv6', addr: '[::]', port: 5353, public: true, process: null, pid: 551,
+  });
+  // listeners without a known inode keep null owner
+  assert.deepEqual(by('127.0.0.1', 5432), {
+    proto: 'tcp', family: 'ipv4', addr: '127.0.0.1', port: 5432, public: false, process: null, pid: null,
+  });
+  assert.deepEqual(by('127.0.0.1', 53), {
+    proto: 'udp', family: 'ipv4', addr: '127.0.0.1', port: 53, public: false, process: null, pid: null,
+  });
+  // counts are untouched by owner lookup
+  assert.equal(connections.tcp, 11);
+  assert.equal(connections.udp, 6);
+  assert.equal(connections.established, 5);
+  assert.equal(connections.total, 17);
+
+  // a plain object map works too; non-integer / missing pids degrade to null/null
+  const asObject = parseProcNetSockets({ tcp: PROC_NET_TCP }, {
+    owners: { 12347: { process: 'sshd', pid: 812 }, 12345: { process: 'bad', pid: 'x' } },
+  });
+  const ssh = asObject.ports.find((p) => p.port === 22);
+  assert.equal(ssh.process, 'sshd');
+  assert.equal(ssh.pid, 812);
+  const pg = asObject.ports.find((p) => p.port === 5432);
+  assert.equal(pg.process, 'bad'); // name kept even though the pid is unusable
+  assert.equal(pg.pid, null);
+});
+
+test('collector (linux): /proc/net fallback resolves listener process and pid via /proc/<pid>/fd + comm', () => {
+  const tables = {
+    '/proc/net/tcp': PROC_NET_TCP,
+    '/proc/net/tcp6': PROC_NET_TCP6,
+    '/proc/net/udp': PROC_NET_UDP,
+    '/proc/net/udp6': PROC_NET_UDP6,
+  };
+  const reads = [];
+  const readFile = (file) => {
+    reads.push(file);
+    if (file === '/proc/net/dev') return PROC_NET_DEV_T0;
+    if (Object.prototype.hasOwnProperty.call(tables, file)) return tables[file];
+    if (file === '/proc/1/comm') return 'nginx\n';
+    if (file === '/proc/812/comm') return Buffer.from('systemd-resolve\n', 'utf8');
+    if (file === '/proc/99999/comm') return 'caddy\n';
+    throw new Error(`unexpected read ${file}`);
+  };
+  const readdir = (dir) => {
+    if (dir === '/proc') return ['self', 'net', '1', '812', '2048', '99999', 'notapid'];
+    if (dir === '/proc/1/fd') return ['0', '3', '4', '9'];
+    if (dir === '/proc/812/fd') return ['0', '13'];
+    if (dir === '/proc/2048/fd') throw new Error('EACCES');
+    if (dir === '/proc/99999/fd') return ['7'];
+    throw new Error(`unexpected readdir ${dir}`);
+  };
+  const readlink = (path) => {
+    switch (path) {
+      case '/proc/1/fd/0': return '/dev/null';
+      case '/proc/1/fd/3': return 'socket:[12346]'; // 0.0.0.0:80
+      case '/proc/1/fd/4': return 'socket:[12345]'; // 127.0.0.1:5432
+      case '/proc/1/fd/9': throw new Error('ENOENT');
+      case '/proc/812/fd/0': return 'socket:[32347]'; // bound 127.0.0.1:53 (first socket fd)
+      case '/proc/812/fd/13': return Buffer.from('socket:[32345]'); // 0.0.0.0:68
+      case '/proc/99999/fd/7': return 'pipe:[5]';
+      default: throw new Error(`unexpected readlink ${path}`);
+    }
+  };
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile,
+    readdir,
+    readlink,
+    exec: fakeLinuxExec([], { ssThrows: true, netstatThrows: true }),
+    now: () => 5000,
+  });
+  const res = collector.collect();
+  const owner = (port, addr) => {
+    const p = res.ports.find((x) => x.port === port && x.addr === addr);
+    return `${p.process}/${p.pid}`;
+  };
+  assert.equal(owner(80, '0.0.0.0'), 'nginx/1');
+  assert.equal(owner(5432, '127.0.0.1'), 'nginx/1');
+  assert.equal(owner(53, '127.0.0.1'), 'systemd-resolve/812');
+  assert.equal(owner(68, '0.0.0.0'), 'systemd-resolve/812');
+  // pid 99999 only holds a pipe, pid 2048 fds are unreadable, non-numeric entries skipped
+  assert.equal(owner(443, '[::]'), 'null/null');
+  assert.equal(owner(8080, '[::1]'), 'null/null');
+  // comm is read once per pid, and only for pids that actually own a socket inode
+  assert.deepEqual(reads.filter((f) => f.endsWith('/comm')).sort(), ['/proc/1/comm', '/proc/812/comm']);
+  assert.equal(reads.some((f) => f.includes('2048') || f.includes('99999') || f.includes('self')), false);
+  // interface + connection accounting unaffected
+  assert.equal(res.connections.tcp, 11);
+  assert.equal(res.connections.udp, 6);
+  assert.equal(res.connections.established, 5);
+  assert.equal(res.connections.total, 17);
+});
+
+test('collector (linux): owner lookup failures are tolerated and never drop ports', () => {
+  const readFile = (file) => {
+    if (file === '/proc/net/dev') return PROC_NET_DEV_T0;
+    if (file === '/proc/net/tcp') return PROC_NET_TCP;
+    if (file === '/proc/net/tcp6') return PROC_NET_TCP6;
+    if (file.startsWith('/proc/') && file.endsWith('/comm')) return 'node\n';
+    throw new Error(`unreadable ${file}`);
+  };
+  const mk = (extra) => createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile,
+    exec: () => {
+      throw new Error('command not found');
+    },
+    now: () => 5000,
+    ...extra,
+  });
+
+  // readdir('/proc') throws -> plain ports, no owner info
+  const noProc = mk({ readdir: () => { throw new Error('EACCES'); }, readlink: () => { throw new Error('nope'); } }).collect();
+  // only the tcp + tcp6 tables are readable in this fixture: 6 listeners
+  assert.equal(noProc.ports.length, 6);
+  assert.ok(noProc.ports.every((p) => p.process === null && p.pid === null));
+  assert.equal(noProc.connections.tcp, 11);
+
+  // every readlink throws -> same
+  const noLinks = mk({
+    readdir: (dir) => (dir === '/proc' ? ['77'] : dir === '/proc/77/fd' ? ['3'] : (() => { throw new Error('x'); })()),
+    readlink: () => { throw new Error('EACCES'); },
+  }).collect();
+  assert.equal(noLinks.ports.length, 6);
+  assert.ok(noLinks.ports.every((p) => p.process === null && p.pid === null));
+
+  // comm unreadable -> pid is still reported, process null
+  const noComm = mk({
+    readFile: (file) => {
+      if (file.endsWith('/comm')) throw new Error('EACCES');
+      return readFile(file);
+    },
+    readdir: (dir) => (dir === '/proc' ? ['77'] : dir === '/proc/77/fd' ? ['4'] : (() => { throw new Error('x'); })()),
+    readlink: () => 'socket:[12346]',
+  }).collect();
+  const p80 = noComm.ports.find((p) => p.port === 80);
+  assert.equal(p80.pid, 77);
+  assert.equal(p80.process, null);
+  assert.equal(noComm.ports.length, 6);
+});
+
+test('collector (linux): custom procDir points both /proc/net/dev and the inode lookup at it', () => {
+  const seen = [];
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    procDir: '/host/proc/',
+    readFile: (file) => {
+      seen.push(file);
+      if (file === '/host/proc/net/dev') return PROC_NET_DEV_T0;
+      if (file === '/host/proc/net/tcp') return PROC_NET_TCP;
+      if (file === '/host/proc/123/comm') return 'sshd\n';
+      throw new Error(`unexpected read ${file}`);
+    },
+    readdir: (dir) => {
+      if (dir === '/host/proc') return ['123'];
+      if (dir === '/host/proc/123/fd') return ['5'];
+      throw new Error(`unexpected readdir ${dir}`);
+    },
+    readlink: (path) => {
+      assert.equal(path, '/host/proc/123/fd/5');
+      return 'socket:[12347]';
+    },
+    exec: () => {
+      throw new Error('no tools');
+    },
+    now: () => 5000,
+  });
+  const res = collector.collect();
+  const ssh = res.ports.find((p) => p.port === 22 && p.addr === '0.0.0.0');
+  assert.equal(ssh.process, 'sshd');
+  assert.equal(ssh.pid, 123);
+  assert.equal(res.ports.length, 3);
+  assert.ok(seen.includes('/host/proc/net/dev'));
+  assert.ok(seen.every((f) => f.startsWith('/host/proc/')));
 });
