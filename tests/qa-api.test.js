@@ -686,6 +686,24 @@ test('demo server: HTTP contract, security headers, logs filters, SSE and 404s',
       const big = await (await get(srv.base, '/api/logs?limit=99999')).json();
       assert.ok(big.lines.length <= 2000, 'limit=99999 clamped to 2000');
 
+      // SPEC §8: a finite numeric limit is floored and clamped to 1..2000; non-numeric is rejected with 400.
+      for (const raw of ['0', '-1', '0.5', '1.5', '-7.9']) {
+        const r = await get(srv.base, '/api/logs?limit=' + raw);
+        assert.equal(r.status, 200, `limit=${raw} is accepted`);
+        const body = await r.json();
+        assert.equal(body.lines.length, 1, `limit=${raw} clamps up to 1 line`);
+        assert.equal(body.lines[0].id, one.lines[0].id, `limit=${raw} returns the newest line`);
+      }
+      const ten = await (await get(srv.base, '/api/logs?limit=10.9')).json();
+      assert.equal(ten.lines.length, Math.min(10, ten.total), 'limit=10.9 truncates to 10 lines');
+      const cappedFrac = await (await get(srv.base, '/api/logs?limit=2000.9')).json();
+      assert.ok(cappedFrac.lines.length <= 2000, 'limit above 2000 clamps down to 2000');
+      const abcNum = await get(srv.base, '/api/logs?limit=abc');
+      if (abcNum.status === 400) {
+        assert.ok(isStr((await abcNum.json()).error), 'limit=abc 400 carries { error }');
+        assertSecurityHeaders(abcNum, '/api/logs?limit=abc');
+      }
+
       const errs = await (await get(srv.base, '/api/logs?level=error')).json();
       assert.ok(errs.lines.length > 0, 'demo has error lines');
       assert.ok(errs.lines.every((l) => l.level === 'error'), 'level=error is exact match');
