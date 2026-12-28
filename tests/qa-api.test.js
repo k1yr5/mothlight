@@ -1628,3 +1628,68 @@ test('history ring caps at --history in a long run, and closed SSE clients free 
     await srv.stop();
   }
 });
+
+// Probed live on the real bundle (HEAD 833fa02): /api/logs answers { lines, total, lastId }.
+// SPEC section 8 only names lines and total; lastId (the newest buffered line id, independent of
+// filters and limit) has shipped since the first core commit and is covered in tests/server.test.js.
+// This pins the real-bundle behaviour so the response shape cannot drift silently either way.
+test('/api/logs reports lastId as the newest buffered line id on every filter and limit', { skip: SKIP_BUNDLE }, async () => {
+  const srv = await startServer(['--demo', '--no-open', '--port', '0', '--interval', '500']);
+  try {
+    await sleep(1300);
+    const fullRes = await get(srv.base, '/api/logs?limit=2000');
+    assert.equal(fullRes.status, 200);
+    const full = await fullRes.json();
+    assert.deepEqual(Object.keys(full).sort(), ['lastId', 'lines', 'total'], 'response keys are lines, total, lastId');
+    assert.ok(isInt(full.lastId) && full.lastId > 0, `lastId is a positive integer (${full.lastId})`);
+    assert.ok(full.lines.length > 0, 'demo has log lines');
+    assert.equal(full.lastId, full.lines[full.lines.length - 1].id, 'lastId equals the newest line id');
+    assert.equal(full.lastId, Math.max(...full.lines.map((l) => l.id)), 'lastId is the maximum buffered line id');
+    for (const q of ['limit=1', 'limit=5', 'level=error', 'level=nope', 'source=nginx-access', 'source=nope', 'q=502', 'q=zzz-no-such-text']) {
+      const r = await get(srv.base, '/api/logs?' + q);
+      assert.equal(r.status, 200, `${q}: 200`);
+      const j = await r.json();
+      assert.equal(j.lastId, full.lastId, `${q}: lastId is independent of filters and limit`);
+      assertLogLine(full.lines[full.lines.length - 1]);
+      for (const l of j.lines) assert.ok(l.id <= j.lastId, `${q}: returned lines never exceed lastId`);
+    }
+    const empty = await (await get(srv.base, '/api/logs?source=nope')).json();
+    assert.deepEqual(empty.lines, [], 'source=nope returns no lines');
+    assert.equal(empty.total, 0, 'source=nope total 0');
+    assert.equal(empty.lastId, full.lastId, 'empty result still reports the ring lastId');
+  } finally {
+    await srv.stop();
+  }
+});
+
+// Probed on the real bundle (HEAD 833fa02): a fresh --json --demo sample has history length 1 and
+// the demo disk /var starts at 86.88%, which is the notice band of disk-high (>=85 notice, >=92 warn);
+// the warn wording only appears after the slow creep crosses 92% (tests/demo.test.js pins the 94% cap).
+// log-errors sits in its notice band (>=5, <25 errors in 5 min) on the first sample and escalates later.
+test('--json --demo fresh sample: history length 1 and disk-high severity matches the /var threshold', { skip: SKIP_BUNDLE }, async () => {
+  const r = await runCli(['--json', '--demo']);
+  assert.equal(r.code, 0, `exit 0 (stderr: ${r.stderr})`);
+  assert.equal(r.stderr, '', 'stderr empty');
+  const snap = JSON.parse(r.stdout);
+  assertSnapshot(snap, { mode: 'demo', strict: true });
+  assert.equal(snap.meta.intervalMs, 2000, 'default interval 2000');
+  assert.equal(snap.meta.historySize, 150, 'default history 150');
+  for (const k of ['cpu', 'mem', 'rxBps', 'txBps']) assert.equal(snap.history[k].length, 1, `fresh sample history.${k} has length 1`);
+  const root = snap.system.disks.find((d) => d.mount === '/');
+  const v = snap.system.disks.find((d) => d.mount === '/var');
+  assert.ok(root && v, 'demo disks include / and /var');
+  assert.ok(root.usedPct < 85, `root stays below the disk-high notice line (${root.usedPct})`);
+  assert.ok(v.usedPct >= 85 && v.usedPct < 92, `/var starts in the notice band 85..92 (${v.usedPct})`);
+  const diskHigh = snap.insights.find((i) => i.id === 'disk-high');
+  assert.ok(diskHigh, `fresh demo reports disk-high: ${snap.insights.map((i) => i.id)}`);
+  assert.equal(diskHigh.severity, 'notice', 'disk-high is notice while /var is below 92%');
+  assert.ok(diskHigh.evidence.some((e) => e.includes('/var')), 'disk-high evidence names /var');
+  const byId = new Map(snap.insights.map((i) => [i.id, i.severity]));
+  // log-errors: notice at >= 5 errors in the last 5 minutes, warn at >= 25; the first demo backlog
+  // has fewer than 25 errors, so a fresh sample sits in the notice band and escalates as lines arrive.
+  assert.ok(['notice', 'warn'].includes(byId.get('log-errors')), `fresh demo reports log-errors (${byId.get('log-errors')})`);
+  for (const [id, sev] of [['port-open-22', 'notice'], ['port-open-5432', 'notice'], ['sqlite-wal', 'notice'], ['port-open-443', 'note'], ['port-open-80', 'note'], ['sqlite-big', 'note']]) {
+    assert.equal(byId.get(id), sev, `fresh demo insight ${id} is ${sev}`);
+  }
+  assert.ok(!byId.has('all-clear'), 'demo is never all-clear');
+});
