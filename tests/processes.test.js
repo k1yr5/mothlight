@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 
 const {
   parsePs,
+  parsePsBasic,
   parseWindowsProcesses,
   parseTasklist,
   processNameFromCommand,
@@ -14,6 +15,8 @@ const {
   TOP_N,
   WINDOWS_COMMAND,
   UNIX_ARGS,
+  UNIX_ARGS_NO_SORT,
+  UNIX_ARGS_BASIC,
   WINDOWS_TIMEOUT_MS,
   UNIX_TIMEOUT_MS,
   TASKLIST_ARGS,
@@ -699,7 +702,11 @@ test('collector (linux): failures yield [], and a later successful call recovers
   assert.deepEqual(createProcessCollector({ platform: 'linux', exec: makeExec(null) }).collect(), []);
 
   const flaky = makeExec((file, args, options, n) => {
-    if (n === 1) throw new Error('timed out');
+    if (n === 1) {
+      const timeout = new Error('timed out');
+      timeout.code = 'ETIMEDOUT';
+      throw timeout;
+    }
     return [PS_HEADER, psRow({ pid: 42, cpu: 5.5, command: '/usr/bin/node app.js' })].join('\n');
   });
   const collector = createProcessCollector({ platform: 'linux', exec: flaky });
@@ -1082,4 +1089,181 @@ test('parsePs: BSD-style header and concatenated listings with different column 
   assert.equal(list[2].command, '/opt/app/bin/api --serve --workers 4');
   assert.equal(list[2].name, 'api');
   assert.equal(list[0].command, '/usr/sbin/cron -f');
+});
+
+test('parsePsBasic: BusyBox reduced ps columns map rows with null cpuPct and memPct', () => {
+  const text = [
+    '\uFEFF  PID  PPID USER       RSS     ELAPSED COMMAND',
+    '    1     0 root      1680       12:34 /sbin/init splash',
+    '  101     2 root         0       9h35 [kworker/0:1-events]',
+    ' 1337     1 www-data  9876      2d04 nginx: worker process',
+    ' 2048  1900 postgres 331776    03:15:09 /usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/16/main',
+    '  501     1 app      4096       00:05 /bin/sh -c sleep 10',
+    'junk line that is not a process row',
+    '',
+  ].join('\r\n');
+  const list = parsePsBasic(text);
+  assert.deepEqual(list.map((p) => [p.pid, p.ppid, p.user, p.name]), [
+    [1, 0, 'root', 'init'],
+    [101, 2, 'root', 'kworker/0:1-events'],
+    [1337, 1, 'www-data', 'nginx'],
+    [2048, 1900, 'postgres', 'postgres'],
+    [501, 1, 'app', 'sh'],
+  ]);
+  assert.deepEqual(list[0], {
+    pid: 1,
+    ppid: 0,
+    user: 'root',
+    name: 'init',
+    command: '/sbin/init splash',
+    cpuPct: null,
+    memPct: null,
+    rssBytes: 1680 * 1024,
+    elapsed: '12:34',
+  });
+  assert.ok(list.every((p) => p.cpuPct === null && p.memPct === null));
+  assert.equal(list[1].rssBytes, 0);
+  assert.equal(list[1].elapsed, '9h35');
+  assert.equal(list[1].command, '[kworker/0:1-events]');
+  assert.equal(list[2].command, 'nginx: worker process');
+  assert.equal(list[2].elapsed, '2d04');
+  assert.equal(list[3].rssBytes, 331776 * 1024);
+  assert.equal(list[3].elapsed, '03:15:09');
+  assert.equal(list[4].command, '/bin/sh -c sleep 10');
+
+  assert.deepEqual(parsePsBasic(''), []);
+  assert.deepEqual(parsePsBasic(null), []);
+  assert.deepEqual(parsePsBasic('PID PPID USER RSS ELAPSED COMMAND'), []);
+  assert.deepEqual(parsePsBasic('not a row\nfoo'), []);
+  assert.deepEqual(parsePsBasic(Buffer.from(text, 'utf8')).length, 5);
+});
+
+test('collector (linux): ps without -r is tried when the sort flag is rejected', () => {
+  const text = [
+    PS_HEADER,
+    psRow({ pid: 10, cpu: 1.5, command: '/usr/sbin/cron -f' }),
+    psRow({ pid: 11, cpu: 44, command: '/opt/bin/api --serve' }),
+    psRow({ pid: 12, cpu: 7.25, command: 'node /srv/app/server.js' }),
+  ].join('\n');
+  const exec = makeExec((file, args) => {
+    if (file !== 'ps') throw new Error(`unexpected ${file}`);
+    if (args.includes('-r')) throw new Error('ps: illegal option -- r');
+    return text;
+  });
+  const list = createProcessCollector({ platform: 'linux', exec }).collect();
+  assert.equal(exec.calls.length, 2);
+  assert.deepEqual(exec.calls[0].args, UNIX_ARGS);
+  assert.deepEqual(exec.calls[1].args, UNIX_ARGS_NO_SORT);
+  assert.deepEqual(exec.calls[1].args, ['-eo', 'pid,ppid,user,pcpu,pmem,rss,etime,args']);
+  for (const call of exec.calls) assert.equal(call.options.timeout, 2000);
+  // Without -r the rows are still sorted by cpuPct desc and capped at 15.
+  assert.deepEqual(list.map((p) => p.pid), [11, 12, 10]);
+  assert.deepEqual(list.map((p) => p.cpuPct), [44, 7.25, 1.5]);
+  assert.equal(list[0].name, 'api');
+});
+
+function busyboxFixture(count) {
+  const lines = ['  PID  PPID USER       RSS     ELAPSED COMMAND'];
+  for (let i = 0; i < count; i += 1) {
+    const rss = i === 5 ? 900000 : (i + 1) * 4096;
+    const user = i % 2 === 0 ? 'root' : 'k1yr5';
+    lines.push(
+      `${String(2000 + i).padStart(5)}     1 ${user.padEnd(8)} ${String(rss).padStart(7)}      9h${String(i).padStart(2, '0')} /usr/bin/worker-${i} --flag ${i}`
+    );
+  }
+  return lines.join('\n');
+}
+
+test('collector (linux): BusyBox reduced ps fallback orders by rss, keeps cpuPct null and derives memPct', () => {
+  const total = 8 * 1024 * 1024 * 1024;
+  const exec = makeExec((file, args) => {
+    if (file !== 'ps') throw new Error(`unexpected ${file}`);
+    if (args.includes('-eo')) throw new Error('ps: unrecognized option');
+    return busyboxFixture(18);
+  });
+  const collector = createProcessCollector({ platform: 'linux', exec, totalmem: () => total });
+  const list = collector.collect();
+
+  assert.equal(exec.calls.length, 3);
+  assert.deepEqual(exec.calls[0].args, UNIX_ARGS);
+  assert.deepEqual(exec.calls[1].args, UNIX_ARGS_NO_SORT);
+  assert.deepEqual(exec.calls[2].args, UNIX_ARGS_BASIC);
+  assert.deepEqual(exec.calls[2].args, ['-o', 'pid,ppid,user,rss,etime,args']);
+  for (const call of exec.calls) {
+    assert.equal(call.file, 'ps');
+    assert.equal(call.options.timeout, 2000);
+    assert.equal(call.options.encoding, 'utf8');
+  }
+
+  assert.equal(list.length, 15);
+  assert.equal(list[0].pid, 2005);
+  assert.equal(list[0].user, 'k1yr5');
+  assert.equal(list[0].name, 'worker-5');
+  assert.equal(list[0].command, '/usr/bin/worker-5 --flag 5');
+  assert.equal(list[0].rssBytes, 900000 * 1024);
+  assert.equal(list[0].cpuPct, null);
+  assert.equal(list[0].elapsed, '9h05');
+  assert.equal(list[0].memPct, Math.round((900000 / 1024 / 8 / 1024) * 100 * 100) / 100);
+  for (let i = 1; i < list.length; i += 1) {
+    assert.ok(list[i - 1].rssBytes >= list[i].rssBytes, 'expected rssBytes descending');
+  }
+  assert.deepEqual(list.map((p) => p.pid), [
+    2005, 2017, 2016, 2015, 2014, 2013, 2012, 2011, 2010, 2009, 2008, 2007, 2006, 2004, 2003,
+  ]);
+  assert.equal(list[1].name, 'worker-17');
+  assert.equal(list[1].elapsed, '9h17');
+  assert.equal(list[1].memPct, Math.round((18 * 4096 / 1024 / 8 / 1024) * 100 * 100) / 100);
+  assert.ok(list.every((p) => p.cpuPct === null));
+
+  // Without a known total memory the rows keep memPct null.
+  const noTotal = createProcessCollector({ platform: 'linux', exec, totalmem: () => 0 }).collect();
+  assert.equal(noTotal.length, 15);
+  assert.equal(noTotal[0].pid, 2005);
+  assert.equal(noTotal[0].memPct, null);
+});
+
+test('collector (linux): empty or unreadable full-width output falls through to the reduced fallback', () => {
+  for (const fullOut of ['', '   ', 'garbage output', null]) {
+    const exec = makeExec((file, args) => {
+      if (args.includes('-eo')) return fullOut;
+      return '  42     1 app  2048  00:05 /usr/bin/app --serve';
+    });
+    const list = createProcessCollector({ platform: 'linux', exec, totalmem: () => 0 }).collect();
+    assert.equal(exec.calls.length, 3, `expected all three tiers after ${JSON.stringify(fullOut)}`);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].pid, 42);
+    assert.equal(list[0].ppid, 1);
+    assert.equal(list[0].user, 'app');
+    assert.equal(list[0].name, 'app');
+    assert.equal(list[0].command, '/usr/bin/app --serve');
+    assert.equal(list[0].cpuPct, null);
+    assert.equal(list[0].memPct, null);
+    assert.equal(list[0].rssBytes, 2048 * 1024);
+    assert.equal(list[0].elapsed, '00:05');
+  }
+});
+
+test('collector (linux): a ps timeout returns [] without trying the fallback invocations', () => {
+  const timeout = new Error('ps timed out');
+  timeout.code = 'ETIMEDOUT';
+  const exec = makeExec(timeout);
+  assert.deepEqual(createProcessCollector({ platform: 'linux', exec }).collect(), []);
+  assert.equal(exec.calls.length, 1);
+  assert.deepEqual(exec.calls[0].args, UNIX_ARGS);
+
+  // Killed or signalled calls are treated the same way.
+  const signalled = new Error('killed');
+  signalled.signal = 'SIGTERM';
+  const exec2 = makeExec(signalled);
+  assert.deepEqual(createProcessCollector({ platform: 'darwin', exec: exec2 }).collect(), []);
+  assert.equal(exec2.calls.length, 1);
+});
+
+test('collector (linux): all three ps invocations failing yields []', () => {
+  const exec = makeExec((file, args) => {
+    throw new Error(`ps rejected ${args.join(' ')}`);
+  });
+  assert.deepEqual(createProcessCollector({ platform: 'linux', exec }).collect(), []);
+  assert.equal(exec.calls.length, 3);
+  assert.deepEqual(exec.calls.map((c) => c.args), [UNIX_ARGS, UNIX_ARGS_NO_SORT, UNIX_ARGS_BASIC]);
 });

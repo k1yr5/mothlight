@@ -154,6 +154,47 @@ function parsePs(text) {
   return out;
 }
 
+// BusyBox `ps -o pid,ppid,user,rss,etime,args`: the reduced column set small
+// BusyBox builds support (no pcpu/pmem columns exist there). pid, ppid, user,
+// rss (KiB), elapsed, args; elapsed uses BusyBox's own spellings ("9h35",
+// "2d04") which are kept verbatim.
+const PS_BASIC_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/;
+
+/**
+ * Parse BusyBox `ps -o pid,ppid,user,rss,etime,args` output. CPU and memory
+ * percentages are not available from this column set and stay null.
+ *
+ * @param {string|Buffer} text
+ * @returns {Array<object>}
+ */
+function parsePsBasic(text) {
+  const raw = toText(text);
+  if (!raw.trim()) return [];
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (isPsHeader(line)) continue;
+    const m = PS_BASIC_ROW.exec(line);
+    if (!m) continue;
+    const pid = toFiniteNumber(m[1], 0);
+    const ppid = toFiniteNumber(m[2], 0);
+    const command = (m[6] || '').trim();
+    const rssKiB = toFiniteNumber(m[4], 0);
+    out.push({
+      pid: Number.isFinite(pid) ? pid : 0,
+      ppid: Number.isFinite(ppid) ? ppid : 0,
+      user: m[3],
+      name: processNameFromCommand(command),
+      command,
+      cpuPct: null,
+      memPct: null,
+      rssBytes: (Number.isFinite(rssKiB) && rssKiB > 0 ? rssKiB : 0) * 1024,
+      elapsed: m[5],
+    });
+  }
+  return out;
+}
+
 function pickField(obj, names) {
   if (!obj || typeof obj !== 'object') return undefined;
   for (const name of names) {
@@ -377,6 +418,7 @@ function parseTasklist(text) {
 
 module.exports = {
   parsePs,
+  parsePsBasic,
   parseWindowsProcesses,
   parseTasklist,
   processNameFromCommand,

@@ -1164,12 +1164,18 @@ __modules["collectors/processes.js"] = function (module, exports, require) {
  * usable rows, `tasklist /NH` is used as a memory-ordered fallback (no CPU or
  * elapsed values are available there, so those stay null).
  *
+ * On unix the full `ps -eo ... -r` query is tried first. When that fails for
+ * a reason other than a timeout (an unsupported `-r`, or a BusyBox `ps` that
+ * lacks the pcpu/pmem columns), the collector retries without `-r` and then
+ * with BusyBox's reduced `-o` column set; those rows carry cpuPct null and
+ * are ordered by rssBytes like the Windows tasklist fallback.
+ *
  * Never throws: any failure (missing ps, timeout, unreadable output) yields [].
  */
 
 const os = require('node:os');
 const { execFileSync } = require('node:child_process');
-const { parsePs, parseWindowsProcesses, parseTasklist } = require('../parse/processes.js');
+const { parsePs, parsePsBasic, parseWindowsProcesses, parseTasklist } = require('../parse/processes.js');
 
 const TOP_N = 15;
 const WINDOWS_TIMEOUT_MS = 2500;
@@ -1181,7 +1187,13 @@ const WINDOWS_COMMAND =
   'Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 Id,ProcessName,CPU,WorkingSet64 | ConvertTo-Json -Compress';
 const WINDOWS_ARGS = ['-NoProfile', '-Command', WINDOWS_COMMAND];
 const TASKLIST_ARGS = ['/NH'];
-const UNIX_ARGS = ['-eo', 'pid,ppid,user,pcpu,pmem,rss,etime,args', '-r'];
+const UNIX_FIELDS = 'pid,ppid,user,pcpu,pmem,rss,etime,args';
+const UNIX_ARGS = ['-eo', UNIX_FIELDS, '-r'];
+// Same full column set without the -r sort flag (ps builds that reject -r).
+const UNIX_ARGS_NO_SORT = ['-eo', UNIX_FIELDS];
+// BusyBox ps has no pcpu/pmem columns; this reduced set always exists there.
+const UNIX_BASIC_FIELDS = 'pid,ppid,user,rss,etime,args';
+const UNIX_ARGS_BASIC = ['-o', UNIX_BASIC_FIELDS];
 
 function defaultExec(file, args, options) {
   return execFileSync(file, args, options);
@@ -1193,20 +1205,7 @@ function createProcessCollector(opts = {}) {
   const exec = typeof options.exec === 'function' ? options.exec : defaultExec;
   const totalmem = options.totalmem !== undefined ? options.totalmem : os.totalmem;
 
-  function collectUnix() {
-    const stdout = exec('ps', UNIX_ARGS.slice(), {
-      timeout: UNIX_TIMEOUT_MS,
-      encoding: 'utf8',
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: MAX_BUFFER,
-    });
-    // Already roughly sorted by ps -r; sort explicitly so the contract holds
-    // regardless of ps flavour or ps output changes.
-    return parsePs(stdout)
-      .sort((a, b) => (Number(b.cpuPct) || 0) - (Number(a.cpuPct) || 0))
-      .slice(0, TOP_N);
-  }
+  const EXEC_OPTIONS = { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: MAX_BUFFER };
 
   function resolveTotalBytes() {
     try {
@@ -1218,7 +1217,72 @@ function createProcessCollector(opts = {}) {
     }
   }
 
-  const EXEC_OPTIONS = { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: MAX_BUFFER };
+  // Get-Process/tasklist/BusyBox ps have no memory percentage column; derive
+  // the share of physical RAM here when the total is known. Rows without a
+  // CPU figure still get memPct. Snapshot percentages are capped at 100 so a
+  // report larger than totalmem can never produce an out-of-range value
+  // (SPEC §6: percentages are numbers 0..100).
+  function applyMemPct(list) {
+    const totalBytes = resolveTotalBytes();
+    if (!(totalBytes > 0)) return list;
+    return list.map((p) => {
+      const pct = (p.rssBytes / totalBytes) * 100;
+      const bounded = Math.min(100, Math.max(0, pct));
+      return { ...p, memPct: Math.round(bounded * 100) / 100 };
+    });
+  }
+
+  function byCpuDesc(a, b) {
+    return (Number(b.cpuPct) || 0) - (Number(a.cpuPct) || 0);
+  }
+
+  function byRssDesc(a, b) {
+    return (Number(b.rssBytes) || 0) - (Number(a.rssBytes) || 0);
+  }
+
+  // A ps call that ran out of time is not retried with other flags: that
+  // would multiply the tick's stall instead of reporting [] promptly.
+  function timedOut(error) {
+    return Boolean(error && (error.code === 'ETIMEDOUT' || error.killed || error.signal));
+  }
+
+  function collectUnix() {
+    const fullTiers = [
+      { args: UNIX_ARGS, parse: parsePs },
+      { args: UNIX_ARGS_NO_SORT, parse: parsePs },
+    ];
+    for (const tier of fullTiers) {
+      let stdout;
+      try {
+        stdout = exec('ps', tier.args.slice(), {
+          ...EXEC_OPTIONS,
+          timeout: UNIX_TIMEOUT_MS,
+        });
+      } catch (error) {
+        if (timedOut(error)) throw error;
+        continue;
+      }
+      // Sort explicitly so the contract holds regardless of ps flavour or
+      // whether the listing arrived pre-sorted by `-r`.
+      const rows = tier.parse(stdout);
+      if (rows.length > 0) return rows.sort(byCpuDesc).slice(0, TOP_N);
+    }
+    // Reduced BusyBox column set: no CPU or memory percentages, so surface
+    // the largest resident sets instead (stable sort keeps ps order on ties).
+    let stdout;
+    try {
+      stdout = exec('ps', UNIX_ARGS_BASIC.slice(), {
+        ...EXEC_OPTIONS,
+        timeout: UNIX_TIMEOUT_MS,
+      });
+    } catch (error) {
+      if (timedOut(error)) throw error;
+      return [];
+    }
+    const rows = parsePsBasic(stdout);
+    if (rows.length === 0) return [];
+    return applyMemPct(rows.sort(byRssDesc).slice(0, TOP_N));
+  }
 
   function runPowerShell() {
     try {
@@ -1255,18 +1319,7 @@ function createProcessCollector(opts = {}) {
   function collectWindows() {
     const list = runPowerShell();
     if (list.length === 0) return [];
-    const totalBytes = resolveTotalBytes();
-    if (!(totalBytes > 0)) return list;
-    // Get-Process has no percentage columns; memory share of physical RAM is
-    // derived here when the total is known. Rows without a CPU figure
-    // (tasklist fallback) still get memPct. Snapshot percentages are capped at
-    // 100 so a report larger than totalmem can never produce an out-of-range
-    // value (SPEC §6: percentages are numbers 0..100).
-    return list.map((p) => {
-      const pct = (p.rssBytes / totalBytes) * 100;
-      const bounded = Math.min(100, Math.max(0, pct));
-      return { ...p, memPct: Math.round(bounded * 100) / 100 };
-    });
+    return applyMemPct(list);
   }
 
   function collect() {
@@ -1290,6 +1343,8 @@ module.exports = {
   TASKLIST_ARGS,
   TASKLIST_TIMEOUT_MS,
   UNIX_ARGS,
+  UNIX_ARGS_NO_SORT,
+  UNIX_ARGS_BASIC,
   UNIX_TIMEOUT_MS,
 };
 
@@ -4282,6 +4337,47 @@ function parsePs(text) {
   return out;
 }
 
+// BusyBox `ps -o pid,ppid,user,rss,etime,args`: the reduced column set small
+// BusyBox builds support (no pcpu/pmem columns exist there). pid, ppid, user,
+// rss (KiB), elapsed, args; elapsed uses BusyBox's own spellings ("9h35",
+// "2d04") which are kept verbatim.
+const PS_BASIC_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/;
+
+/**
+ * Parse BusyBox `ps -o pid,ppid,user,rss,etime,args` output. CPU and memory
+ * percentages are not available from this column set and stay null.
+ *
+ * @param {string|Buffer} text
+ * @returns {Array<object>}
+ */
+function parsePsBasic(text) {
+  const raw = toText(text);
+  if (!raw.trim()) return [];
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (isPsHeader(line)) continue;
+    const m = PS_BASIC_ROW.exec(line);
+    if (!m) continue;
+    const pid = toFiniteNumber(m[1], 0);
+    const ppid = toFiniteNumber(m[2], 0);
+    const command = (m[6] || '').trim();
+    const rssKiB = toFiniteNumber(m[4], 0);
+    out.push({
+      pid: Number.isFinite(pid) ? pid : 0,
+      ppid: Number.isFinite(ppid) ? ppid : 0,
+      user: m[3],
+      name: processNameFromCommand(command),
+      command,
+      cpuPct: null,
+      memPct: null,
+      rssBytes: (Number.isFinite(rssKiB) && rssKiB > 0 ? rssKiB : 0) * 1024,
+      elapsed: m[5],
+    });
+  }
+  return out;
+}
+
 function pickField(obj, names) {
   if (!obj || typeof obj !== 'object') return undefined;
   for (const name of names) {
@@ -4505,6 +4601,7 @@ function parseTasklist(text) {
 
 module.exports = {
   parsePs,
+  parsePsBasic,
   parseWindowsProcesses,
   parseTasklist,
   processNameFromCommand,
