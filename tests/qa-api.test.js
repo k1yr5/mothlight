@@ -540,7 +540,9 @@ test('--json --demo prints pure JSON snapshot on stdout and exits 0', { skip: SK
   assert.ok(snap.insights.length > 0, 'demo produces insights');
   assert.ok(!snap.insights.some((i) => i.id === 'all-clear'), 'demo is never all-clear');
   const ids = snap.insights.map((i) => i.id);
-  for (const want of ['port-open', 'sqlite-wal']) assert.ok(ids.includes(want), `demo insight ${want} present (${ids.join(',')})`);
+  // Rules may emit one insight per entity with a suffixed id (e.g. port-open-5432), see tests/helpers.js hasInsight.
+  const hasRule = (list, rule) => list.some((id) => id === rule || new RegExp('^' + rule + '[-:.#/]').test(id));
+  for (const want of ['port-open', 'sqlite-wal']) assert.ok(hasRule(ids, want), `demo insight ${want} present (${ids.join(',')})`);
 });
 
 test('--json (live mode) prints pure JSON snapshot and exits 0', { skip: SKIP_BUNDLE }, async () => {
@@ -578,7 +580,7 @@ test('demo server: HTTP contract, security headers, logs filters, SSE and 404s',
       assert.equal(snap.meta.intervalMs, 500);
       assert.equal(snap.meta.hostname, 'kestrel-vps');
       assert.ok(snap.history.cpu.length >= 2, 'history accumulates samples');
-      assert.ok(snap.insights.some((i) => i.id === 'port-open'), 'port-open insight present after warmup');
+      assert.ok(snap.insights.some((i) => /^port-open([-:.#/]|$)/.test(i.id)), 'port-open insight present after warmup');
       assert.ok(!snap.insights.some((i) => i.id === 'all-clear'), 'demo never shows all-clear');
     });
 
