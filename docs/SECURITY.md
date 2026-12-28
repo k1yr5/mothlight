@@ -1,0 +1,103 @@
+# Security policy
+
+mothlight holds a light up to a server: it shows live logs, processes, sockets and database
+metadata, so its page is as sensitive as the machine it watches. We take reports seriously and
+we would rather hear about a problem early than read about it later.
+
+## Report a vulnerability
+
+Please report privately through GitHub Security Advisories on this repository:
+
+1. Open **https://github.com/k1yr5/mothlight/security/advisories/new** (or the repository's
+   **Security** tab → **Report a vulnerability**).
+2. Describe the issue, the affected version or commit, the steps to reproduce, and what an
+   attacker could do with it.
+3. Do **not** open a public issue, pull request, discussion or social post for a suspected
+   vulnerability before a fix has shipped and this document has been updated.
+
+If GitHub Advisories is unavailable to you, open a minimal public issue asking for a private
+contact channel without including any vulnerability details.
+
+## Scope
+
+In scope — security problems in mothlight's own code (the single-file `mothlight.js` bundle and
+`src/`):
+
+- bypassing the token gate, cookie handling or the loopback/remote bind rule;
+- cross-site scripting, HTML injection, open redirect, header injection or clickjacking in the
+  page or the 401 token page;
+- command injection or path traversal triggered through HTTP requests;
+- unintended writes to logs or SQLite databases;
+- outbound network requests the server should not make;
+- leaking the token, log contents or database contents to someone who does not have the token;
+- denial of service that is cheap to trigger remotely and takes the server down hard.
+
+Out of scope:
+
+- **Only test your own instance.** Do not probe servers, tunnels, demos or containers run by
+  someone else, and do not touch machines or accounts you do not own.
+- No denial-of-service testing against shared infrastructure, and no high-volume traffic floods.
+  A single-request demonstration is enough; describe the rest.
+- No public disclosure before a fix is released (see below).
+- No social engineering, physical access, spam, or dependency/typosquatting reports unrelated to
+  mothlight.
+- Findings that require the attacker to already have local shell access as the operator, control
+  of the operator's browser extensions, or the ability to edit the operator's own command-line
+  arguments (for example `--logs`, `--db`, `--host`, `--token`), since those are trusted local
+  inputs.
+- Deliberately documented behaviour: one shared token grants full read access to everything the
+  page shows; there are no per-user accounts, no audit log, no TLS termination and no log
+  redaction. See [docs/THREAT-MODEL.md](THREAT-MODEL.md).
+- The 401 page being served in your own browser or proxy logs because you pasted a token into a
+  URL — we still welcome a note, but it is a deployment concern; the operational notes below cover
+  it.
+
+## What to expect
+
+- **Acknowledgement within 72 hours** on business days (usually sooner).
+- An assessment with severity and next steps, and a fix or mitigation plan in the advisory thread.
+- Credit in the advisory and changelog if you would like it; tell us how to name you.
+- We aim to ship a fix for confirmed issues in the next `0.1.x` patch release and to publish the
+  advisory once a patched version is available. We will coordinate the disclosure date with you.
+- Please give us a reasonable window before any public write-up (normally up to 90 days, shorter
+  if a fix has shipped).
+
+## Supported versions
+
+| Version | Supported |
+| --- | --- |
+| `0.1.x` | yes — fixes land on `main` and in the next patch release |
+| older / unversioned snapshots | no — please reproduce on the latest `main` or release |
+
+mothlight is pre-1.0. Security fixes target the `0.1.x` line; there are no backports to older
+commits.
+
+## Running mothlight safely
+
+The defaults are chosen to be safe: bind to `127.0.0.1`, no token needed, no outbound traffic,
+read-only data access. If you change the defaults, keep these in mind:
+
+- **Remote access:** prefer an SSH tunnel (`ssh -L 4280:127.0.0.1:4280 you@server`) over binding a
+  non-loopback address. If you bind remotely, use a token and put TLS in front (a reverse proxy or
+  a private network such as WireGuard/Tailscale). mothlight itself speaks plain HTTP.
+- **Tokens:** let mothlight create the random token when you bind remotely (it is printed in the
+  banner), or pass `MOTHLIGHT_TOKEN` from a file only your service user can read (mode `0600`).
+  Avoid `--token` on the command line: other local users can see it in `ps`. The banner includes
+  the full URL, so it also lands in terminal scrollback and in the systemd journal — treat those as
+  secret, or read the token from the environment file and skip the journal.
+- **One token, all access:** anyone with the token (or the `ml_token` cookie, valid 30 days) sees
+  every log line and process command line, which often include credentials. Rotate by restarting
+  with a new token; that invalidates all cookies.
+- **Reverse proxies:** a proxy in front of a loopback bind exposes mothlight to everyone who can
+  reach the proxy. Always set a token when proxying, redact `?token=` from proxy access logs, and
+  forward `X-Mothlight-Token` or rely on the cookie. Do not cache responses.
+- **DNS rebinding:** in no-token loopback mode, a malicious web page can sometimes reach
+  `127.0.0.1` through the browser by rebinding its own hostname. Set a token on shared machines or
+  browsers you do not fully trust.
+- **What not to expose:** mothlight shows log lines and process arguments as-is. Do not point it
+  at logs or processes whose contents you would not show to every viewer of the page.
+- **Container images / packages:** never bake a token into an image or unit file; pass it at run
+  time through the environment.
+
+The full model — assets, actors, controls, non-goals and residual risks — is in
+[docs/THREAT-MODEL.md](THREAT-MODEL.md).
