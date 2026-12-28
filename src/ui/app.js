@@ -162,7 +162,11 @@
   }
   function setText(id, value) {
     var node = byId(id);
-    if (node) node.textContent = value;
+    if (!node) return;
+    var next = value === undefined || value === null ? "" : String(value);
+    // Change-guarded: repeated snapshots with the same headline must not churn the DOM,
+    // so these nodes can safely sit inside live regions.
+    if (node.textContent !== next) node.textContent = next;
   }
   function setHidden(node, hidden) {
     if (node) node.hidden = Boolean(hidden);
@@ -829,6 +833,18 @@
     list.textContent = "";
     list.appendChild(frag);
     logsRendered = true;
+    // The count pills are whole-buffer totals; when a filter narrows the rows, say so in
+    // plain sight next to them so filtered rows and pill numbers never look inconsistent.
+    var hint = document.querySelector("#view-logs .log-hint");
+    if (hint) {
+      var hintText = "Newest lines stay at the bottom.";
+      if (level || source || query) {
+        hintText = paused
+          ? "Showing " + fmtInt(visible.length) + " of " + fmtInt(base.length) + " paused " + plural(base.length, "line", "lines") + "."
+          : "Showing " + fmtInt(visible.length) + " of " + fmtInt(base.length) + " buffered " + plural(base.length, "line", "lines") + ".";
+      }
+      if (hint.textContent !== hintText) hint.textContent = hintText;
+    }
     var empty = byId("log-empty");
     if (empty) {
       var none = visible.length === 0;
@@ -1455,6 +1471,8 @@
     if (note) procNoteText = note.textContent || "";
     var totalCount = byId("count-total");
     if (totalCount) totalCount.title = "All buffered lines, including debug and plain";
+    var countBox = byId("log-counts");
+    if (countBox) countBox.title = "Counts cover every buffered line, not just the rows a filter shows.";
     initPause();
     initLogsControls();
     initSparkObserver();
