@@ -18,12 +18,12 @@ const LEVEL_ALIASES = new Map(Object.entries({
 
 const SEVERITY = { plain: 0, debug: 1, info: 2, warn: 3, error: 4 };
 
-const ERROR_RE = /\b(?:err|errors?|fatal|panic(?:ked|s)?|exception|traceback|stack\s*trace|refused|failed|failure|fail|critical|crit|emerg|uncaught|unhandled|segfault|econnrefused|econnreset|timeout|timed\s+out)\b/i;
+const ERROR_RE = /\b(?:err|errors?|fatal|panic(?:ked|s)?|exceptions?|tracebacks?|stack\s*traces?|refused|fail(?:s|ed|ing|ures?)?|critical|crit|emerg|uncaught|unhandled|segfaults?|econnrefused|econnreset|timeouts?|timed\s+out)\b/i;
 const WARN_RE = /\b(?:warn(?:ing)?s?|deprecated)\b/i;
 const DEBUG_RE = /\b(?:debug|trace|verbose)\b/i;
 const INFO_RE = /\b(?:info|notice)\b/i;
-// "no errors", "0 warnings", ... should not trip the keyword rules.
-const NEGATED_RE = /\b(?:no|zero|0|without)\s+(?:errors?|warnings?|failures?|problems?|issues?)\b/gi;
+// "no errors", "0 warnings", "no exceptions", ... should not trip the keyword rules.
+const NEGATED_RE = /\b(?:no|zero|0|without)\s+(?:errors?|warnings?|failures?|exceptions?|tracebacks?|timeouts?|problems?|issues?)\b/gi;
 
 const TIME_KEYS = ["time", "ts", "timestamp", "@timestamp"];
 const LEVEL_KEYS = ["level", "severity", "lvl", "levelname", "log.level", "priority"];
@@ -40,7 +40,7 @@ const NGINX_ERROR_RE = /^(\d{4}[\/-]\d{2}[\/-]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+
 
 // 1.2.3.4 - - [28/Dec/2026:04:12:03 +0000] "GET /x HTTP/1.1" 502 157 "-" "curl/8.0"
 // Also accepts a vhost prefix (Apache vhost_combined): shop.example:443 1.2.3.4 - - [...]
-const ACCESS_RE = /^(?:\S+\s+)?\S+\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"([^"]*)"\s+(\d{3})(?:\s|$)/;
+const ACCESS_RE = /^(?:\S+\s+)?\S+\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"((?:[^"\\]|\\.)*)"\s+(\d{3})(?:\s|$)/;
 const ACCESS_TIME_RE = /^(\d{1,2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}:\d{2}:\d{2})(?:\s+([+-]\d{4}))?$/;
 
 // Dec 28 04:12:03 host unit[pid]: msg   (optional <PRI> prefix is stripped first)
@@ -50,7 +50,8 @@ const RFC5424_RE = /^\d{1,2}\s+(\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+\S+\s+\S+\s+\S+\s
 // [Mon Dec 28 04:12:03.123456 2026] [core:error] [pid 1234] msg   (Apache error log, UTC assumed)
 const APACHE_ERROR_RE = /^\[(?:[A-Z][a-z]{2}) ([A-Z][a-z]{2}) +(\d{1,2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3})\d*)? (\d{4})\]/;
 
-const LEADING_ISO_RE = /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/;
+const LEADING_ISO_STAMP = "\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}(?:[.,]\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})?";
+const LEADING_ISO_RE = new RegExp(`^(?:\\[\\s*(${LEADING_ISO_STAMP})\\s*\\]|(${LEADING_ISO_STAMP}))`);
 
 /* ------------------------------------------------------------------ levels */
 
@@ -563,7 +564,7 @@ function parseLogLine(raw, options) {
             level = logfmt.level || keywordLevel(t) || mapLevelToken(hint) || "plain";
           } else {
             const lead = LEADING_ISO_RE.exec(t);
-            if (lead) at = toIso(lead[1].replace(",", "."));
+            if (lead) at = toIso((lead[1] || lead[2]).replace(",", "."));
             level = detectLevel(t, hint);
           }
           text = t;

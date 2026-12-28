@@ -135,6 +135,26 @@ test("detectLevel: word boundaries and negations", () => {
   assert.equal(detectLevel("no warnings, but fatal crash"), "error");
 });
 
+test("detectLevel: inflected error words are recognised and negations still win", () => {
+  for (const text of [
+    "two failures detected",
+    "the upstream request fails",
+    "worker failing to flush",
+    "two exceptions occurred",
+    "stack tracebacks attached",
+    "3 timeouts in upstream",
+    "segfaults in worker process",
+  ]) {
+    assert.equal(detectLevel(text), "error", text);
+  }
+  assert.equal(detectLevel("failover completed"), "plain");
+  assert.equal(detectLevel("failsafe engaged"), "plain");
+  assert.equal(detectLevel("no failures detected"), "plain");
+  assert.equal(detectLevel("no exceptions were thrown"), "plain");
+  assert.equal(detectLevel("0 timeouts, zero exceptions"), "plain");
+  assert.equal(detectLevel("no exceptions but one failure"), "error");
+});
+
 test("detectLevel: hint only applies when text has no signal", () => {
   assert.equal(detectLevel("all good", "info"), "info");
   assert.equal(detectLevel("all good", "debug"), "debug");
@@ -555,6 +575,22 @@ test("parseLogLine: access log with a vhost prefix still reads time and status",
   assert.ok(sys.text.startsWith("Dec 28 04:12:03 kestrel-vps"));
 });
 
+test("parseLogLine: access log with escaped quotes in the request still reads time and status", () => {
+  const base = '10.0.0.5 - - [28/Dec/2026:04:12:03 +0000] "GET /x\\"y HTTP/1.1" ';
+  const cases = [
+    [502, "error"], [404, "warn"], [200, "info"],
+  ];
+  for (const [status, expected] of cases) {
+    const raw = `${base}${status} 157 "-" "curl/8.5.0"`;
+    const out = parseLogLine(raw);
+    assert.deepEqual(out, { at: "2026-12-28T04:12:03.000Z", level: expected, text: raw }, `status ${status}`);
+  }
+  // A literal backslash at the end of the request target does not swallow the closing quote.
+  const trailing = '10.0.0.5 - - [28/Dec/2026:04:12:03 +0000] "GET /a\\\\ HTTP/1.1" 503 0';
+  assert.equal(parseLogLine(trailing).level, "error");
+  assert.equal(parseLogLine(trailing).at, "2026-12-28T04:12:03.000Z");
+});
+
 test("parseLogLine: access log with unicode in request text is preserved", () => {
   const raw = '10.0.0.5 - - [28/Dec/2026:04:12:03 +0000] "GET /caf%C3%A9?q=🦋 HTTP/1.1" 200 512 "-" "curl/8.5.0"';
   const out = parseLogLine(raw);
@@ -651,6 +687,30 @@ test("parseLogLine: generic leading timestamp is extracted best effort", () => {
   assert.equal(offset.level, "debug");
   const garbage = parseLogLine("9999-99-99T99:99:99Z broken stamp");
   assert.equal(garbage.at, null);
+});
+
+test("parseLogLine: bracketed leading ISO timestamps are extracted best effort", () => {
+  const warn = parseLogLine("[2026-12-28T04:12:03.500Z] WARN slow handler");
+  assert.deepEqual(warn, {
+    at: "2026-12-28T04:12:03.500Z",
+    level: "warn",
+    text: "[2026-12-28T04:12:03.500Z] WARN slow handler",
+  });
+  const offset = parseLogLine("[2026-12-28 06:12:03+02:00] error boom");
+  assert.equal(offset.at, "2026-12-28T04:12:03.000Z");
+  assert.equal(offset.level, "error");
+  const comma = parseLogLine("[ 2026-12-28 04:12:03,123 ] debug tick");
+  assert.equal(comma.at, "2026-12-28T04:12:03.123Z");
+  assert.equal(comma.level, "debug");
+  const plain = parseLogLine("[2026-12-28T04:12:03Z] everything is fine");
+  assert.equal(plain.at, "2026-12-28T04:12:03.000Z");
+  assert.equal(plain.level, "plain");
+
+  // Unbalanced brackets, non-ISO bracket contents and impossible dates do not produce a time.
+  assert.equal(parseLogLine("[2026-12-28T04:12:03Z broken stamp").at, null);
+  assert.equal(parseLogLine("[28/Dec/2026:04:12:03 +0000] not an access line").at, null);
+  assert.equal(parseLogLine("[2026-02-30T04:12:03Z] WARN impossible").at, null);
+  assert.equal(parseLogLine("[2026-02-30T04:12:03Z] WARN impossible").level, "warn");
 });
 
 test("parseLogLine: leading logfmt timestamps and level fields", () => {
