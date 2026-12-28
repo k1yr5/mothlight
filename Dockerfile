@@ -45,4 +45,8 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:4280/api/healthz 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true' \
       || wget -S -O /dev/null http://127.0.0.1:4280/api/healthz 2>&1 | grep -q 'HTTP/1\.[01] 401'
 
+# The base image ships a docker-entrypoint wrapper meant for root-to-node privilege dropping.
+# This image is already USER node, so drop the wrapper and exec the bundle directly as PID 1.
+ENTRYPOINT []
+
 CMD ["node", "mothlight.js", "--host", "0.0.0.0", "--port", "4280", "--no-open"]
