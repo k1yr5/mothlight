@@ -192,6 +192,7 @@ function createMothlight(config = {}) {
     host: config.host || config.bindHost || "127.0.0.1",
     token: config.token || null,
     demo: Boolean(config.demo),
+    cookieSecure: Boolean(config.cookieSecure),
     logs: Array.isArray(config.logs) ? config.logs : [],
     dbs: Array.isArray(config.dbs) ? config.dbs : [],
     intervalMs: Math.min(60000, Math.max(100, Number(config.intervalMs) || 2000)),
@@ -686,7 +687,7 @@ function createMothlight(config = {}) {
       const location = safePath + (clean.search ? clean.search : "");
       return send(res, 303, "", {
         Location: location,
-        "Set-Cookie": `${COOKIE_NAME}=${encodeURIComponent(cfg.token)}; Path=/; Max-Age=${COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict`,
+        "Set-Cookie": `${COOKIE_NAME}=${encodeURIComponent(cfg.token)}; Path=/; Max-Age=${COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict${cfg.cookieSecure ? "; Secure" : ""}`,
         "Cache-Control": "no-store",
       });
     }

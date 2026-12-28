@@ -91,6 +91,7 @@ code. Auto-run only when `require.main === module`.
 | `--interval <ms>` | | `2000` | Sampling interval, clamped to 500..60000 |
 | `--history <n>` | | `150` | Number of samples kept for sparklines, clamped 10..2000 |
 | `--open` / `--no-open` | | auto | Open the browser on start. Auto: only when loopback, interactive TTY, not CI |
+| `--cookie-secure` | `MOTHLIGHT_COOKIE_SECURE=1` | off | Append `; Secure` to the `ml_token` cookie set by the `?token=` exchange. Off by default so plain-HTTP loopback keeps working; turn it on when mothlight sits behind a TLS reverse proxy (`1`/`true`/`yes`/`on` enable the env form) |
 | `--json` | | off | Collect one snapshot, print JSON to stdout, exit 0 (no server, no browser) |
 | `--version`, `-v` | | | Print `mothlight <version>` and exit 0 |
 | `--help`, `-h` | | | Print help text (all flags, examples, security note) and exit 0 |
@@ -271,7 +272,9 @@ factory returning `{ collect(prevData) }`. Parsers live in `src/parse/*.js` as p
   that), `server.maxConnections = 256`, `headersTimeout = 20 s`, `requestTimeout = 30 s`.
 - Tokens (only when `config.token` is set): accept `?token=<secret>` (sets HttpOnly,
   SameSite=Strict cookie `ml_token` for 30 days and redirects 303 to the same URL without the
-  query), `X-Mothlight-Token` header, `Authorization: Bearer <secret>`, or the cookie. Missing or
+  query), `X-Mothlight-Token` header, `Authorization: Bearer <secret>`, or the cookie. The cookie is
+  always `Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict` and gains `; Secure` only when
+  `--cookie-secure` or `MOTHLIGHT_COOKIE_SECURE=1` is set (TLS reverse proxy deployments). Missing or
   wrong token → 401 (JSON `{ error: "A token is required." }` for `/api/*`, tiny HTML page with a
   token form for `/`). Compare with `crypto.timingSafeEqual` on equal-length buffers. 404 pages
   never reveal config.

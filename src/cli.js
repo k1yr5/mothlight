@@ -45,6 +45,8 @@ Options
   --history <n>       Samples kept for sparklines, ${MIN_HISTORY}..${MAX_HISTORY}          (default ${DEFAULT_HISTORY})
   --open              Open the browser on start
   --no-open           Never open the browser
+  --cookie-secure     Add "; Secure" to the token cookie (behind a TLS proxy;
+                      env MOTHLIGHT_COOKIE_SECURE=1)
   --json              Print one snapshot as JSON and exit (no server, no browser)
   -v, --version       Print the version and exit
   -h, --help          Show this help and exit
@@ -103,6 +105,7 @@ function parseArgs(argv, env = process.env) {
     help: false,
     version: false,
     tokenGenerated: false,
+    cookieSecure: false,
   };
 
   if (env && env.MOTHLIGHT_PORT !== undefined && env.MOTHLIGHT_PORT !== "") {
@@ -118,6 +121,7 @@ function parseArgs(argv, env = process.env) {
     if (envHost) cfg.host = envHost;
   }
   if (env && env.MOTHLIGHT_TOKEN) cfg.token = String(env.MOTHLIGHT_TOKEN);
+  if (env && /^(1|true|yes|on)$/i.test(String(env.MOTHLIGHT_COOKIE_SECURE || "").trim())) cfg.cookieSecure = true;
 
   const takeValue = (flag, i, allowNegativeNumber = false) => {
     if (i + 1 >= args.length) throw new UsageError(`${flag} needs a value.`);
@@ -142,7 +146,7 @@ function parseArgs(argv, env = process.env) {
       inline = arg.slice(eq + 1);
       arg = arg.slice(0, eq);
     }
-    const boolFlag = ["--demo", "--open", "--no-open", "--json", "--help", "--version", "-h", "-v"].includes(arg);
+    const boolFlag = ["--demo", "--open", "--no-open", "--cookie-secure", "--json", "--help", "--version", "-h", "-v"].includes(arg);
     if (inline !== null && boolFlag) throw new UsageError(`${arg} does not take a value.`);
     switch (arg) {
       case "--port": {
@@ -201,6 +205,9 @@ function parseArgs(argv, env = process.env) {
         break;
       case "--no-open":
         cfg.open = false;
+        break;
+      case "--cookie-secure":
+        cfg.cookieSecure = true;
         break;
       case "--json":
         cfg.json = true;

@@ -80,6 +80,8 @@ Options
   --history <n>       Samples kept for sparklines, ${MIN_HISTORY}..${MAX_HISTORY}          (default ${DEFAULT_HISTORY})
   --open              Open the browser on start
   --no-open           Never open the browser
+  --cookie-secure     Add "; Secure" to the token cookie (behind a TLS proxy;
+                      env MOTHLIGHT_COOKIE_SECURE=1)
   --json              Print one snapshot as JSON and exit (no server, no browser)
   -v, --version       Print the version and exit
   -h, --help          Show this help and exit
@@ -138,6 +140,7 @@ function parseArgs(argv, env = process.env) {
     help: false,
     version: false,
     tokenGenerated: false,
+    cookieSecure: false,
   };
 
   if (env && env.MOTHLIGHT_PORT !== undefined && env.MOTHLIGHT_PORT !== "") {
@@ -153,6 +156,7 @@ function parseArgs(argv, env = process.env) {
     if (envHost) cfg.host = envHost;
   }
   if (env && env.MOTHLIGHT_TOKEN) cfg.token = String(env.MOTHLIGHT_TOKEN);
+  if (env && /^(1|true|yes|on)$/i.test(String(env.MOTHLIGHT_COOKIE_SECURE || "").trim())) cfg.cookieSecure = true;
 
   const takeValue = (flag, i, allowNegativeNumber = false) => {
     if (i + 1 >= args.length) throw new UsageError(`${flag} needs a value.`);
@@ -177,7 +181,7 @@ function parseArgs(argv, env = process.env) {
       inline = arg.slice(eq + 1);
       arg = arg.slice(0, eq);
     }
-    const boolFlag = ["--demo", "--open", "--no-open", "--json", "--help", "--version", "-h", "-v"].includes(arg);
+    const boolFlag = ["--demo", "--open", "--no-open", "--cookie-secure", "--json", "--help", "--version", "-h", "-v"].includes(arg);
     if (inline !== null && boolFlag) throw new UsageError(`${arg} does not take a value.`);
     switch (arg) {
       case "--port": {
@@ -236,6 +240,9 @@ function parseArgs(argv, env = process.env) {
         break;
       case "--no-open":
         cfg.open = false;
+        break;
+      case "--cookie-secure":
+        cfg.cookieSecure = true;
         break;
       case "--json":
         cfg.json = true;
@@ -5914,6 +5921,7 @@ function createMothlight(config = {}) {
     host: config.host || config.bindHost || "127.0.0.1",
     token: config.token || null,
     demo: Boolean(config.demo),
+    cookieSecure: Boolean(config.cookieSecure),
     logs: Array.isArray(config.logs) ? config.logs : [],
     dbs: Array.isArray(config.dbs) ? config.dbs : [],
     intervalMs: Math.min(60000, Math.max(100, Number(config.intervalMs) || 2000)),
@@ -6408,7 +6416,7 @@ function createMothlight(config = {}) {
       const location = safePath + (clean.search ? clean.search : "");
       return send(res, 303, "", {
         Location: location,
-        "Set-Cookie": `${COOKIE_NAME}=${encodeURIComponent(cfg.token)}; Path=/; Max-Age=${COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict`,
+        "Set-Cookie": `${COOKIE_NAME}=${encodeURIComponent(cfg.token)}; Path=/; Max-Age=${COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict${cfg.cookieSecure ? "; Secure" : ""}`,
         "Cache-Control": "no-store",
       });
     }
