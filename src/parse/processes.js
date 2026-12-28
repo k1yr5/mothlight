@@ -203,6 +203,61 @@ function parsePsBasic(text) {
   return out;
 }
 
+// Minimal `ps -o pid,ppid,user,args` output (BusyBox builds without the extra
+// rss/etime columns): only pid, ppid, user and the command are present.
+const PS_MIN_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/;
+
+/**
+ * Parse minimal `ps -o pid,ppid,user,args` output. CPU, memory percentage,
+ * RSS and elapsed time are not available from this column set: cpuPct,
+ * memPct and elapsed stay null and rssBytes is 0. Columns are matched on the
+ * PID/PPID edges of the first row (header rows reset them) so a wrapped
+ * command line that happens to start with numbers stays part of the previous
+ * command.
+ *
+ * @param {string|Buffer} text
+ * @returns {Array<object>}
+ */
+function parsePsMinimal(text) {
+  const raw = toText(text);
+  if (!raw.trim()) return [];
+  const out = [];
+  let edges = null;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (isPsHeader(line)) {
+      edges = null;
+      continue;
+    }
+    const m = PS_MIN_ROW.exec(line);
+    const candEdges = m ? columnEdges(line) : null;
+    if (m && (edges === null || candEdges === edges)) {
+      edges = candEdges;
+      const command = (m[4] || '').trim();
+      out.push({
+        pid: toFiniteNumber(m[1], 0),
+        ppid: toFiniteNumber(m[2], 0),
+        user: m[3],
+        name: processNameFromCommand(command),
+        command,
+        cpuPct: null,
+        memPct: null,
+        rssBytes: 0,
+        elapsed: null,
+      });
+      continue;
+    }
+    if (out.length > 0) {
+      const prev = out[out.length - 1];
+      const extra = line.trim();
+      if (!extra) continue;
+      prev.command = prev.command ? `${prev.command} ${extra}` : extra;
+      if (!prev.name) prev.name = processNameFromCommand(prev.command);
+    }
+  }
+  return out;
+}
+
 function pickField(obj, names) {
   if (!obj || typeof obj !== 'object') return undefined;
   for (const name of names) {
@@ -427,6 +482,7 @@ function parseTasklist(text) {
 module.exports = {
   parsePs,
   parsePsBasic,
+  parsePsMinimal,
   parseWindowsProcesses,
   parseTasklist,
   processNameFromCommand,

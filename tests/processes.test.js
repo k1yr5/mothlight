@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const {
   parsePs,
   parsePsBasic,
+  parsePsMinimal,
   parseWindowsProcesses,
   parseTasklist,
   processNameFromCommand,
@@ -19,6 +20,7 @@ const {
   UNIX_ARGS,
   UNIX_ARGS_NO_SORT,
   UNIX_ARGS_BASIC,
+  UNIX_ARGS_MIN,
   WINDOWS_TIMEOUT_MS,
   UNIX_TIMEOUT_MS,
   TASKLIST_ARGS,
@@ -1271,13 +1273,129 @@ test('collector (linux): a ps timeout returns [] without trying the fallback inv
   assert.equal(exec2.calls.length, 1);
 });
 
-test('collector (linux): all three ps invocations failing yields []', () => {
+test('collector (linux): all four ps invocations failing yields []', () => {
   const exec = makeExec((file, args) => {
     throw new Error(`ps rejected ${args.join(' ')}`);
   });
   assert.deepEqual(createProcessCollector({ platform: 'linux', exec }).collect(), []);
-  assert.equal(exec.calls.length, 3);
-  assert.deepEqual(exec.calls.map((c) => c.args), [UNIX_ARGS, UNIX_ARGS_NO_SORT, UNIX_ARGS_BASIC]);
+  assert.equal(exec.calls.length, 4);
+  assert.deepEqual(exec.calls.map((c) => c.args), [UNIX_ARGS, UNIX_ARGS_NO_SORT, UNIX_ARGS_BASIC, UNIX_ARGS_MIN]);
+  assert.deepEqual(UNIX_ARGS_MIN, ['-o', 'pid,ppid,user,args']);
+});
+
+test('parsePsMinimal: header, kernel threads, quoted paths, wrapped lines and junk', () => {
+  const text = [
+    '\uFEFF  PID  PPID USER     COMMAND',
+    '    1     0 root     /sbin/init splash',
+    '    2     0 root     [kthreadd]',
+    ' 1337     1 www-data nginx: worker process',
+    ' 2048  1900 postgres /usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/16/main',
+    ' 2201  1900 k1yr5    "/opt/My App/bin/engine" --serve --name "night watch"',
+    '  300     1 app      /usr/bin/node /srv/app/server.js --endpoint',
+    ' 8080 2 4 1 0.5 2048 00:10 --retry 3',
+    'junk line that is not a process row',
+    '',
+  ].join('\r\n');
+  const list = parsePsMinimal(text);
+  assert.deepEqual(list.map((p) => [p.pid, p.ppid, p.user, p.name]), [
+    [1, 0, 'root', 'init'],
+    [2, 0, 'root', 'kthreadd'],
+    [1337, 1, 'www-data', 'nginx'],
+    [2048, 1900, 'postgres', 'postgres'],
+    [2201, 1900, 'k1yr5', 'engine'],
+    [300, 1, 'app', 'node'],
+  ]);
+  assert.deepEqual(list[0], {
+    pid: 1,
+    ppid: 0,
+    user: 'root',
+    name: 'init',
+    command: '/sbin/init splash',
+    cpuPct: null,
+    memPct: null,
+    rssBytes: 0,
+    elapsed: null,
+  });
+  assert.equal(list[1].command, '[kthreadd]');
+  assert.equal(list[2].command, 'nginx: worker process');
+  assert.equal(list[4].command, '"/opt/My App/bin/engine" --serve --name "night watch"');
+  // The numeric continuation and the unparseable line belong to pid 300, not to a phantom row.
+  assert.equal(
+    list[5].command,
+    '/usr/bin/node /srv/app/server.js --endpoint 8080 2 4 1 0.5 2048 00:10 --retry 3 junk line that is not a process row'
+  );
+  assert.ok(list.every((p) => p.cpuPct === null && p.memPct === null && p.rssBytes === 0 && p.elapsed === null));
+
+  // Header-less single-spaced rows stay aligned with each other.
+  const compact = parsePsMinimal('77 1 app /opt/app/bin/worker --run\n78 1 app [kworker/0:1-events]');
+  assert.deepEqual(compact.map((p) => [p.pid, p.name]), [[77, 'worker'], [78, 'kworker/0:1-events']]);
+
+  assert.deepEqual(parsePsMinimal(''), []);
+  assert.deepEqual(parsePsMinimal(null), []);
+  assert.deepEqual(parsePsMinimal('  PID  PPID USER     COMMAND'), []);
+  assert.deepEqual(parsePsMinimal('not a row\nfoo'), []);
+  assert.deepEqual(parsePsMinimal('   -     - app    - [gone]'), []);
+  assert.equal(parsePsMinimal(Buffer.from(text, 'utf8')).length, 6);
+});
+
+test('collector (linux): minimal pid,ppid,user,args fallback when BusyBox rejects rss/etime columns', () => {
+  const lines = ['  PID  PPID USER     COMMAND'];
+  for (let i = 0; i < 18; i += 1) {
+    lines.push(
+      `${String(2000 + i).padStart(5)}     1 ${(i % 2 ? 'k1yr5' : 'root').padEnd(8)} /usr/bin/worker-${i} --flag ${i}`
+    );
+  }
+  const exec = makeExec((file, args) => {
+    if (file !== 'ps') throw new Error(`unexpected ${file}`);
+    if (args.includes('-eo') || args.some((a) => a.includes('rss'))) {
+      throw new Error(`ps: bad column in ${args.join(' ')}`);
+    }
+    return lines.join('\n');
+  });
+  const total = 8 * 1024 * 1024 * 1024;
+  const list = createProcessCollector({ platform: 'linux', exec, totalmem: () => total }).collect();
+
+  assert.equal(exec.calls.length, 4);
+  assert.deepEqual(exec.calls.map((c) => c.args), [UNIX_ARGS, UNIX_ARGS_NO_SORT, UNIX_ARGS_BASIC, UNIX_ARGS_MIN]);
+  for (const call of exec.calls) {
+    assert.equal(call.file, 'ps');
+    assert.equal(call.options.timeout, 2000);
+    assert.equal(call.options.encoding, 'utf8');
+  }
+  // ps order (PID ascending) is kept, capped at 15, with no invented RSS or memPct.
+  assert.equal(list.length, 15);
+  assert.deepEqual(list.map((p) => p.pid), Array.from({ length: 15 }, (_, i) => 2000 + i));
+  assert.equal(list[0].name, 'worker-0');
+  assert.equal(list[0].command, '/usr/bin/worker-0 --flag 0');
+  assert.equal(list[0].user, 'root');
+  assert.equal(list[0].ppid, 1);
+  assert.equal(list[0].cpuPct, null);
+  assert.equal(list[0].memPct, null);
+  assert.equal(list[0].rssBytes, 0);
+  assert.equal(list[0].elapsed, null);
+});
+
+test('collector (linux): a missing ps binary (ENOENT) stops the fallback chain after one call', () => {
+  const missing = new Error('spawn ps ENOENT');
+  missing.code = 'ENOENT';
+  const exec = makeExec(missing);
+  assert.deepEqual(createProcessCollector({ platform: 'linux', exec }).collect(), []);
+  assert.equal(exec.calls.length, 1);
+  assert.deepEqual(exec.calls[0].args, UNIX_ARGS);
+
+  const execDarwin = makeExec(missing);
+  assert.deepEqual(createProcessCollector({ platform: 'darwin', exec: execDarwin }).collect(), []);
+  assert.equal(execDarwin.calls.length, 1);
+
+  // Missing on the minimal tier too (tier 3 rejects columns, tier 4 hits ENOENT).
+  const lateMissing = makeExec((file, args) => {
+    if (args.includes('-eo') || args.some((a) => a.includes('rss'))) throw new Error('bad column');
+    const e = new Error('spawn ps ENOENT');
+    e.code = 'ENOENT';
+    throw e;
+  });
+  assert.deepEqual(createProcessCollector({ platform: 'linux', exec: lateMissing }).collect(), []);
+  assert.equal(lateMissing.calls.length, 4);
 });
 
 test('parseWindowsProcesses: non-ASCII process names survive UTF-8 output', () => {

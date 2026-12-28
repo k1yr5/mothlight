@@ -1165,17 +1165,20 @@ __modules["collectors/processes.js"] = function (module, exports, require) {
  * elapsed values are available there, so those stay null).
  *
  * On unix the full `ps -eo ... -r` query is tried first. When that fails for
- * a reason other than a timeout (an unsupported `-r`, or a BusyBox `ps` that
- * lacks the pcpu/pmem columns), the collector retries without `-r` and then
- * with BusyBox's reduced `-o` column set; those rows carry cpuPct null and
- * are ordered by rssBytes like the Windows tasklist fallback.
+ * a reason other than a timeout or a missing binary (an unsupported `-r`, or
+ * a BusyBox `ps` that lacks the pcpu/pmem columns), the collector retries
+ * without `-r`, then with BusyBox's reduced `-o` column set, and finally with
+ * the minimal `-o pid,ppid,user,args` set that even stripped BusyBox builds
+ * accept (no RSS/elapsed data there). Reduced rows carry cpuPct null and are
+ * ordered by rssBytes like the Windows tasklist fallback; minimal rows keep
+ * ps order and leave rssBytes 0, memPct null.
  *
  * Never throws: any failure (missing ps, timeout, unreadable output) yields [].
  */
 
 const os = require('node:os');
 const { execFileSync } = require('node:child_process');
-const { parsePs, parsePsBasic, parseWindowsProcesses, parseTasklist } = require('../parse/processes.js');
+const { parsePs, parsePsBasic, parsePsMinimal, parseWindowsProcesses, parseTasklist } = require('../parse/processes.js');
 
 const TOP_N = 15;
 const WINDOWS_TIMEOUT_MS = 2500;
@@ -1202,6 +1205,10 @@ const UNIX_ARGS_NO_SORT = ['-eo', UNIX_FIELDS];
 // BusyBox ps has no pcpu/pmem columns; this reduced set always exists there.
 const UNIX_BASIC_FIELDS = 'pid,ppid,user,rss,etime,args';
 const UNIX_ARGS_BASIC = ['-o', UNIX_BASIC_FIELDS];
+// Last resort for BusyBox builds without the extra rss/etime columns: only
+// pid/ppid/user/args, which every ps implementation knows.
+const UNIX_MIN_FIELDS = 'pid,ppid,user,args';
+const UNIX_ARGS_MIN = ['-o', UNIX_MIN_FIELDS];
 
 function defaultExec(file, args, options) {
   return execFileSync(file, args, options);
@@ -1249,9 +1256,15 @@ function createProcessCollector(opts = {}) {
   }
 
   // A ps call that ran out of time is not retried with other flags: that
-  // would multiply the tick's stall instead of reporting [] promptly.
+  // would multiply the tick's stall instead of reporting [] promptly. A
+  // missing ps binary (ENOENT) cannot succeed with any column set either, so
+  // it also ends the fallback chain after the first attempt.
   function timedOut(error) {
     return Boolean(error && (error.code === 'ETIMEDOUT' || error.killed || error.signal));
+  }
+
+  function unrecoverable(error) {
+    return timedOut(error) || Boolean(error && error.code === 'ENOENT');
   }
 
   function collectUnix() {
@@ -1267,7 +1280,7 @@ function createProcessCollector(opts = {}) {
           timeout: UNIX_TIMEOUT_MS,
         });
       } catch (error) {
-        if (timedOut(error)) throw error;
+        if (unrecoverable(error)) throw error;
         continue;
       }
       // Sort explicitly so the contract holds regardless of ps flavour or
@@ -1284,12 +1297,21 @@ function createProcessCollector(opts = {}) {
         timeout: UNIX_TIMEOUT_MS,
       });
     } catch (error) {
-      if (timedOut(error)) throw error;
-      return [];
+      if (unrecoverable(error)) throw error;
+      stdout = undefined;
     }
-    const rows = parsePsBasic(stdout);
-    if (rows.length === 0) return [];
-    return applyMemPct(rows.sort(byRssDesc).slice(0, TOP_N));
+    if (stdout !== undefined) {
+      const rows = parsePsBasic(stdout);
+      if (rows.length > 0) return applyMemPct(rows.sort(byRssDesc).slice(0, TOP_N));
+    }
+    // Minimal BusyBox column set (pid,ppid,user,args): no RSS is reported, so
+    // memPct is left null rather than derived from a placeholder zero and the
+    // rows keep ps's own (PID) order.
+    stdout = exec('ps', UNIX_ARGS_MIN.slice(), {
+      ...EXEC_OPTIONS,
+      timeout: UNIX_TIMEOUT_MS,
+    });
+    return parsePsMinimal(stdout).slice(0, TOP_N);
   }
 
   function runPowerShell() {
@@ -1355,6 +1377,7 @@ module.exports = {
   UNIX_ARGS,
   UNIX_ARGS_NO_SORT,
   UNIX_ARGS_BASIC,
+  UNIX_ARGS_MIN,
   UNIX_TIMEOUT_MS,
 };
 
@@ -4479,6 +4502,61 @@ function parsePsBasic(text) {
   return out;
 }
 
+// Minimal `ps -o pid,ppid,user,args` output (BusyBox builds without the extra
+// rss/etime columns): only pid, ppid, user and the command are present.
+const PS_MIN_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/;
+
+/**
+ * Parse minimal `ps -o pid,ppid,user,args` output. CPU, memory percentage,
+ * RSS and elapsed time are not available from this column set: cpuPct,
+ * memPct and elapsed stay null and rssBytes is 0. Columns are matched on the
+ * PID/PPID edges of the first row (header rows reset them) so a wrapped
+ * command line that happens to start with numbers stays part of the previous
+ * command.
+ *
+ * @param {string|Buffer} text
+ * @returns {Array<object>}
+ */
+function parsePsMinimal(text) {
+  const raw = toText(text);
+  if (!raw.trim()) return [];
+  const out = [];
+  let edges = null;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (isPsHeader(line)) {
+      edges = null;
+      continue;
+    }
+    const m = PS_MIN_ROW.exec(line);
+    const candEdges = m ? columnEdges(line) : null;
+    if (m && (edges === null || candEdges === edges)) {
+      edges = candEdges;
+      const command = (m[4] || '').trim();
+      out.push({
+        pid: toFiniteNumber(m[1], 0),
+        ppid: toFiniteNumber(m[2], 0),
+        user: m[3],
+        name: processNameFromCommand(command),
+        command,
+        cpuPct: null,
+        memPct: null,
+        rssBytes: 0,
+        elapsed: null,
+      });
+      continue;
+    }
+    if (out.length > 0) {
+      const prev = out[out.length - 1];
+      const extra = line.trim();
+      if (!extra) continue;
+      prev.command = prev.command ? `${prev.command} ${extra}` : extra;
+      if (!prev.name) prev.name = processNameFromCommand(prev.command);
+    }
+  }
+  return out;
+}
+
 function pickField(obj, names) {
   if (!obj || typeof obj !== 'object') return undefined;
   for (const name of names) {
@@ -4703,6 +4781,7 @@ function parseTasklist(text) {
 module.exports = {
   parsePs,
   parsePsBasic,
+  parsePsMinimal,
   parseWindowsProcesses,
   parseTasklist,
   processNameFromCommand,
