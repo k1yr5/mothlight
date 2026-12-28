@@ -5211,6 +5211,8 @@ const { VERSION } = require("./cli.js");
 
 const NAME = "mothlight";
 const MAX_LOG_BUFFER = 2000;
+const MAX_LOG_TEXT = 4000;
+const LOG_LEVELS = new Set(["error", "warn", "info", "debug", "plain"]);
 const MAX_LINES_PER_TICK = 400;
 const MAX_SSE_CLIENTS = 24;
 const MAX_CONNECTIONS = 256;
@@ -5317,6 +5319,23 @@ function htmlEscape(s) {
     .replace(/'/g, "&#39;");
 }
 
+// Cut log text to the SPEC §6 limit without leaving a lone high surrogate at the end.
+function capLogText(text) {
+  if (text.length <= MAX_LOG_TEXT) return text;
+  const cut = text.slice(0, MAX_LOG_TEXT);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+// Collectors already emit SPEC §6 lines; repeat the shape check at ingest so a custom or future
+// collector cannot push oversized or malformed lines into the ring, SSE batches or /api/logs.
+function normalizeLogLine(line) {
+  line.text = capLogText(typeof line.text === "string" ? line.text : line.text == null ? "" : String(line.text));
+  if (typeof line.sourceName !== "string") line.sourceName = line.sourceName == null ? "" : String(line.sourceName);
+  if (!LOG_LEVELS.has(line.level)) line.level = "plain";
+  return line;
+}
+
 function tokenPage(errorMessage) {
   const err = errorMessage ? `<p class="err">${htmlEscape(errorMessage)}</p>` : "";
   return `<!doctype html>
@@ -5337,7 +5356,7 @@ function constantTimeEquals(a, b) {
 }
 
 function parseCookies(req) {
-  const out = {};
+  const out = Object.create(null);
   const raw = req.headers.cookie;
   if (!raw) return out;
   for (const part of String(raw).split(";")) {
@@ -5569,7 +5588,7 @@ function createMothlight(config = {}) {
         const val = logR.value;
         if (Array.isArray(val.sources)) current.logs = { sources: val.sources };
         if (Array.isArray(val.newLines)) {
-          newLines = val.newLines.filter((l) => l && typeof l === "object");
+          newLines = val.newLines.filter((l) => l && typeof l === "object").map(normalizeLogLine);
           for (const line of newLines) {
             if (!Number.isInteger(line.id)) line.id = state.nextLineId++;
             if (line.id >= state.nextLineId) state.nextLineId = line.id + 1;
@@ -5785,7 +5804,6 @@ function createMothlight(config = {}) {
   }
 
   const allowedHosts = allowedLoopbackHosts(cfg.host);
-  const isLoopbackBind = cfg.host === "127.0.0.1" || cfg.host === "localhost" || cfg.host === "::1" || /^127\./.test(cfg.host);
   function hostAllowed(req) {
     // DNS-rebinding guard: without a token, only answer requests addressed to loopback or this host.
     const name = hostHeaderName(req.headers.host);
