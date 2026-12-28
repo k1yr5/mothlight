@@ -55,6 +55,15 @@
   var logRenderQueued = false;
   var eventSource = null;
   var reconnectTimer = null;
+  var hasSnapshot = false;
+  var currentStartedAt = null;
+  // After a reconnect the server replays its recent lines before the snapshot. Hold that replay
+  // until the snapshot arrives: if meta.startedAt changed, the server restarted and its line ids
+  // start over, so the old ring must be dropped before the replay is ingested.
+  var awaitingReplay = false;
+  var replayLines = [];
+  var replayTimer = null;
+  var REPLAY_MAX = 600;
   var sparkData = new Map();
   var sparkObserver = null;
   var observedSparks = new Set();
@@ -985,6 +994,23 @@
     }
   }
 
+  // The server process changed (meta.startedAt moved): its monotonic line ids start over, so old
+  // dedupe keys and buffered lines belong to the previous process. While paused, the frozen view
+  // stays on screen; only the live ring is reset before the replay is buffered into it.
+  function resetLogState() {
+    logBuf = [];
+    seenIds.clear();
+    mutedIds.clear();
+    pendingNew = 0;
+    if (!paused) {
+      pauseCutoffKey = null;
+      frozenBuf = null;
+    }
+    updatePauseButton();
+    updateCounts();
+    if (!paused && currentRoute === "logs") safe(function () { renderLogs({ force: true }); });
+  }
+
   // ---------- network ----------
   function kvRow(label, value) {
     var row = el("div", "kv-row");
@@ -1417,7 +1443,30 @@
       return;
     }
     var lines = Array.isArray(data) ? data : data && Array.isArray(data.lines) ? data.lines : [];
-    if (lines.length) safe(function () { addLines(lines); });
+    if (!lines.length) return;
+    if (awaitingReplay) {
+      for (var i = 0; i < lines.length; i++) {
+        if (!lines[i] || typeof lines[i] !== "object") continue;
+        replayLines.push(lines[i]);
+        if (replayLines.length > REPLAY_MAX) replayLines.shift();
+      }
+      return;
+    }
+    safe(function () { addLines(lines); });
+  }
+  function cancelReplay() {
+    awaitingReplay = false;
+    replayLines = [];
+    if (replayTimer) {
+      window.clearTimeout(replayTimer);
+      replayTimer = null;
+    }
+  }
+  function takeReplay() {
+    if (!awaitingReplay) return null;
+    var lines = replayLines;
+    cancelReplay();
+    return lines;
   }
   function onSnapshotEvent(ev) {
     var data = null;
@@ -1427,6 +1476,16 @@
       return;
     }
     if (!data || typeof data !== "object") return;
+    var meta = data.meta || {};
+    var startedAt = meta.startedAt === undefined || meta.startedAt === null ? null : String(meta.startedAt);
+    var restarted = hasSnapshot && startedAt !== null && currentStartedAt !== null && startedAt !== currentStartedAt;
+    var replay = takeReplay();
+    if (replay) {
+      if (restarted) resetLogState();
+      if (replay.length) safe(function () { addLines(replay); });
+    }
+    if (startedAt !== null) currentStartedAt = startedAt;
+    hasSnapshot = true;
     if (paused) {
       // Keep the latest snapshot for resume, but do not touch any rendered view yet.
       pendingSnapshot = data;
@@ -1472,10 +1531,24 @@
     eventSource = source;
     source.onopen = function () {
       if (eventSource !== source) return;
+      var reconnected = conn === "down" && hasSnapshot;
+      if (reconnected) {
+        cancelReplay();
+        awaitingReplay = true;
+        replayLines = [];
+        // Fallback: if the snapshot never arrives, show the replayed lines anyway.
+        replayTimer = window.setTimeout(function () {
+          replayTimer = null;
+          if (!awaitingReplay || eventSource !== source) return;
+          var late = takeReplay();
+          if (late && late.length) safe(function () { addLines(late); });
+        }, 2500);
+      }
       setConn("live");
     };
     source.onerror = function () {
       if (eventSource !== source) return;
+      cancelReplay();
       setConn("down");
       // EventSource reconnects by itself while CONNECTING; if the browser gave up (CLOSED), retry.
       if (source.readyState === 2) scheduleReconnect();
