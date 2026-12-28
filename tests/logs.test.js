@@ -1024,6 +1024,142 @@ test("collector: integration of every line format through one file", () => {
   });
 });
 
+/* ------------------------------------------------------- bounded reads */
+
+test("collector: burst larger than maxReadBytes keeps only the tail of the delta", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "burst.log");
+    fs.writeFileSync(file, "");
+    const col = createLogCollector({ files: [file], maxReadBytes: 4096, tailBytes: 512, maxPerTick: 200 });
+    assert.deepEqual(col.collect().newLines, []);
+
+    const lines = [];
+    for (let i = 0; i < 400; i++) lines.push(`burst-${String(i).padStart(3, "0")} ${"b".repeat(40)}`);
+    fs.appendFileSync(file, lines.join("\n") + "\n");
+    const r = col.collect();
+    // Only the last 512 bytes of the delta are read; the partial first line is dropped.
+    assert.ok(r.newLines.length > 0 && r.newLines.length < 15);
+    assert.equal(r.newLines.length, r.sources[0].lineCount);
+    assert.equal(r.newLines[r.newLines.length - 1].text, lines[399]);
+    assert.equal(r.newLines[r.newLines.length - 2].text, lines[398]);
+    for (const l of r.newLines) assert.ok(lines.includes(l.text));
+    assert.deepEqual(r.newLines.map((l) => l.id), r.newLines.map((_, i) => i + 1));
+    assert.equal(r.sources[0].errorCount, 0);
+
+    // The skipped middle is gone for good; later appends continue from the end of the file.
+    assert.deepEqual(col.collect().newLines, []);
+    fs.appendFileSync(file, "after the burst error\n");
+    const r2 = col.collect();
+    assert.equal(r2.newLines.length, 1);
+    assert.equal(r2.newLines[0].text, "after the burst error");
+    assert.equal(r2.newLines[0].level, "error");
+    assert.equal(r2.newLines[0].id, r.newLines.length + 1);
+    assert.equal(r2.sources[0].lineCount, r.newLines.length + 1);
+    assert.equal(r2.sources[0].errorCount, 1);
+  });
+});
+
+test("collector: default read cap bounds a multi-megabyte burst between polls", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "storm.log");
+    fs.writeFileSync(file, "");
+    const col = createLogCollector({ files: [file] });
+    col.collect();
+
+    const lines = [];
+    for (let i = 0; i < 20000; i++) lines.push(`storm-${String(i).padStart(5, "0")} ${"s".repeat(100)}`);
+    const payload = lines.join("\n") + "\n";
+    assert.ok(payload.length > 2 * 1024 * 1024);
+    fs.appendFileSync(file, payload);
+
+    const started = Date.now();
+    const r = col.collect();
+    const elapsed = Date.now() - started;
+    assert.equal(r.newLines.length, 200);
+    assert.deepEqual(r.newLines.map((l) => l.id), Array.from({ length: 200 }, (_, i) => i + 1));
+    assert.equal(r.newLines[199].text, lines[lines.length - 1]);
+    assert.equal(r.newLines[0].text, lines[lines.length - 200]);
+    assert.equal(r.sources[0].lineCount, 200);
+    assert.ok(elapsed < 1000, `collect took ${elapsed} ms`);
+
+    assert.deepEqual(col.collect().newLines, []);
+    fs.appendFileSync(file, "calm again\n");
+    const r2 = col.collect();
+    assert.equal(r2.newLines.length, 1);
+    assert.equal(r2.newLines[0].text, "calm again");
+    assert.equal(r2.newLines[0].id, 201);
+  });
+});
+
+test("collector: unterminated lines are capped by maxPendingBytes and closed on the next newline", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "oneline.log");
+    fs.writeFileSync(file, "");
+    const col = createLogCollector({ files: [file], maxPendingBytes: 32 });
+    col.collect();
+
+    // 1 MB without a newline, spread over several polls: nothing is emitted and nothing piles up.
+    for (let i = 0; i < 5; i++) {
+      fs.appendFileSync(file, "x".repeat(200000));
+      const r = col.collect();
+      assert.deepEqual(r.newLines, []);
+      assert.equal(r.sources[0].lineCount, 0);
+    }
+
+    // The head of the over-long line is retained; the rest is discarded up to the newline.
+    fs.appendFileSync(file, "TAIL-DROPPED\nnext line\n");
+    const r = col.collect();
+    assert.equal(r.newLines.length, 2);
+    assert.equal(r.newLines[0].text, "x".repeat(32));
+    assert.equal(r.newLines[1].text, "next line");
+    assert.deepEqual(r.newLines.map((l) => l.id), [1, 2]);
+
+    // A newline arriving in a later write than the overflow still closes the retained head.
+    fs.appendFileSync(file, "y".repeat(100));
+    assert.deepEqual(col.collect().newLines, []);
+    fs.appendFileSync(file, "z".repeat(100));
+    assert.deepEqual(col.collect().newLines, []);
+    fs.appendFileSync(file, "\nafter\n");
+    const r2 = col.collect();
+    assert.deepEqual(r2.newLines.map((l) => l.text), ["y".repeat(32), "after"]);
+    assert.deepEqual(r2.newLines.map((l) => l.id), [3, 4]);
+  });
+});
+
+test("collector: the pending cap never cuts a multi-byte character in half", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "utf8.log");
+    fs.writeFileSync(file, "");
+    const col = createLogCollector({ files: [file], maxPendingBytes: 6 });
+    col.collect();
+
+    // "🦋" is 4 bytes: a plain 6-byte prefix would end inside the second butterfly.
+    fs.appendFileSync(file, "🦋🦋🦋🦋");
+    assert.deepEqual(col.collect().newLines, []);
+    fs.appendFileSync(file, "rest\nnext\n");
+    const r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["🦋rest", "next"]);
+    assert.equal(r.newLines[1].id, 2);
+    assert.equal(r.newLines[0].text.includes("\uFFFD"), false);
+  });
+});
+
+test("collector: maxPendingBytes 0 never buffers partial lines", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "nopending.log");
+    fs.writeFileSync(file, "");
+    const col = createLogCollector({ files: [file], maxPendingBytes: 0 });
+    col.collect();
+
+    fs.appendFileSync(file, "part");
+    assert.deepEqual(col.collect().newLines, []);
+    fs.appendFileSync(file, "ial\nfull line\n");
+    const r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["full line"]);
+    assert.equal(r.newLines[0].id, 1);
+  });
+});
+
 /* ------------------------------------------------------------ defaults */
 
 test("defaultLogFiles: none on win32, existing files only elsewhere", () => {

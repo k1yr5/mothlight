@@ -517,12 +517,31 @@ function decodeLines(buf) {
   return { lines, rest: start >= buf.length ? Buffer.alloc(0) : buf.subarray(start) };
 }
 
+/** `capPending` keeps a prefix of at most max bytes without cutting a UTF-8 sequence in half. */
+function capPending(buf, max) {
+  if (buf.length <= max) return buf;
+  if (max <= 0) return buf.subarray(0, 0);
+  let end = max;
+  let lead = end - 1;
+  while (lead >= 0 && (buf[lead] & 0xc0) === 0x80 && end - lead <= 4) lead -= 1;
+  if (lead >= 0) {
+    const b = buf[lead];
+    const need = b < 0x80 ? 1 : (b & 0xe0) === 0xc0 ? 2 : (b & 0xf0) === 0xe0 ? 3 : (b & 0xf8) === 0xf0 ? 4 : 1;
+    if (lead + need > end) end = lead;
+  }
+  return buf.subarray(0, end);
+}
+
 function createLogCollector(options = {}) {
   const opts = options || {};
   const files = normalizeFiles(opts.files);
   const tailBytes = clampInt(opts.tailBytes, 65536, 0);
   const maxInitialLines = clampInt(opts.maxInitialLines, 200, 0);
   const maxPerTick = clampInt(opts.maxPerTick, 200, 0);
+  // Upper bound on bytes read in a single poll (rotation/initial reads stay bounded by tailBytes).
+  const maxReadBytes = clampInt(opts.maxReadBytes, 1048576, 1);
+  // Upper bound on an unterminated line kept waiting for its newline.
+  const maxPendingBytes = clampInt(opts.maxPendingBytes, 65536, 0);
 
   const sources = files.map((abs) => ({
     id: `file:${abs}`,
@@ -532,6 +551,7 @@ function createLogCollector(options = {}) {
     ino: null,
     initialized: false,
     pending: Buffer.alloc(0),
+    droppedBytes: 0,
     lineCount: 0,
     errorCount: 0,
     warnCount: 0,
@@ -560,14 +580,21 @@ function createLogCollector(options = {}) {
     const rotated = !first && (size < src.offset || (src.ino !== null && ino !== src.ino));
 
     let start;
-    if (first || rotated) {
+    let tailRead = first || rotated;
+    if (tailRead) {
       // Initial sight or a new file at the same path: bound the read by the tail window.
       start = Math.max(0, size - tailBytes);
+    } else if (size - src.offset > maxReadBytes) {
+      // A burst larger than one poll should read: skip the middle of the delta and keep
+      // only its tail, the same way a rotation onto a big file is handled.
+      const window = Math.min(tailBytes, maxReadBytes);
+      start = Math.max(src.offset, size - window);
+      src.droppedBytes += start - src.offset;
+      tailRead = true;
     } else {
       start = src.offset;
     }
 
-    const tailRead = first || rotated;
     const length = Math.max(0, size - start);
     let chunk = Buffer.alloc(0);
     let startsOnLineBoundary = false;
@@ -595,6 +622,20 @@ function createLogCollector(options = {}) {
     let stream;
     if (tailRead) {
       stream = start > 0 && !startsOnLineBoundary ? dropPartialFirstLine(chunk) : chunk;
+    } else if (src.pending.length >= maxPendingBytes) {
+      // The partial line already holds its full share: discard bytes up to its newline.
+      const nl = chunk.indexOf(0x0a);
+      if (nl === -1) {
+        src.droppedBytes += chunk.length;
+        src.offset = start + chunk.length;
+        src.ino = ino;
+        src.initialized = true;
+        src.lastError = null;
+        return [];
+      }
+      src.droppedBytes += nl;
+      // Keep the newline so the retained head of the line is completed and emitted.
+      stream = Buffer.concat([src.pending, chunk.subarray(nl)]);
     } else if (src.pending.length > 0) {
       stream = Buffer.concat([src.pending, chunk]);
     } else {
@@ -602,7 +643,13 @@ function createLogCollector(options = {}) {
     }
 
     const { lines, rest } = decodeLines(stream);
-    src.pending = rest.length > 0 ? Buffer.from(rest) : Buffer.alloc(0);
+    if (rest.length > maxPendingBytes) {
+      const kept = capPending(rest, maxPendingBytes);
+      src.pending = Buffer.from(kept);
+      src.droppedBytes += rest.length - kept.length;
+    } else {
+      src.pending = rest.length > 0 ? Buffer.from(rest) : Buffer.alloc(0);
+    }
     src.offset = start + chunk.length;
     src.ino = ino;
     src.initialized = true;
