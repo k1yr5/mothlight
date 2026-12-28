@@ -1276,6 +1276,9 @@
   function renderAll() {
     if (!snapshot) return;
     safe(renderHeader);
+    // The About view is mostly static, so fill it (and #version-text) as soon as a snapshot
+    // arrives instead of waiting for the reader to open that tab.
+    safe(renderAbout);
     safe(function () {
       updateLogSources(snapshot);
     });
