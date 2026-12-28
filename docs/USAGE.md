@@ -56,6 +56,7 @@ Value flags accept both `--flag value` and `--flag=value`. Options on the comman
 | `--interval <ms>` | `2000` | Sampling interval in milliseconds, clamped to `500`–`60000`. |
 | `--history <n>` | `150` | Number of samples kept in memory for the sparklines, clamped to `10`–`2000`. |
 | `--open` / `--no-open` | auto | Open the browser on start. Auto opens only in an interactive terminal, and never when `CI` or `MOTHLIGHT_NO_OPEN` is set. An explicit `--open` opens the browser regardless. |
+| `--cookie-secure` | off | Add `; Secure` to the `ml_token` cookie, so the browser sends it only over HTTPS. Off by default because plain-HTTP loopback and SSH tunnels need the cookie to work without TLS; turn it on when mothlight sits behind a TLS reverse proxy. |
 | `--json` | off | Collect one snapshot, print it as JSON to stdout and exit. No server, no browser. |
 | `--version`, `-v` | | Print `mothlight <version>` and exit. |
 | `--help`, `-h` | | Print the help text (all flags, examples, security note) and exit. |
@@ -74,6 +75,7 @@ Notes:
 | `MOTHLIGHT_PORT` | Same as `--port` | Must be a whole number `0`–`65535`; anything else is a usage error (exit `2`). Overridden by `--port`. |
 | `MOTHLIGHT_HOST` | Same as `--host` | Overridden by `--host`. |
 | `MOTHLIGHT_TOKEN` | Same as `--token` | Overridden by `--token`. Prefer this over the flag on shared machines, where command lines are visible in `ps`. When the bind address is not loopback and no token is set here or on the command line, a random token is created. |
+| `MOTHLIGHT_COOKIE_SECURE` | Same as `--cookie-secure` | `1`, `true`, `yes` or `on` (any case) turns it on; any other value leaves it off. Handy in a systemd `EnvironmentFile` or Compose `.env`. |
 | `MOTHLIGHT_NO_OPEN` | Browser auto-open | Any non-empty value stops the browser from opening when `--open` / `--no-open` are not given. |
 | `CI` | Browser auto-open | Any non-empty value stops the browser from opening. |
 
@@ -114,7 +116,7 @@ node mothlight.js --help
 
 **Logs.** On Linux and macOS, when `--logs` is not given, mothlight follows whichever of these files exist: `/var/log/syslog`, `/var/log/messages`, `/var/log/auth.log`, `/var/log/nginx/error.log`, `/var/log/nginx/access.log`. On Windows there are no default log files; pass `--logs`. Each file is followed from its current end: the initial read is the last 64 KB, up to 200 lines. Following survives rotation and truncation, including copytruncate-style truncation where the file regrows quickly past its old position. Lines are parsed for timestamps and levels — plain text, JSON lines, leading `key=value` (logfmt) fields, Docker `-json.log` files, nginx error and access lines, syslog priority, and a plain keyword fallback — and kept in a bounded in-memory buffer sent to the browser. A logfmt line (one that starts with fields such as `ts=... level=...`) takes its timestamp from `time`, `ts`, `timestamp` or `@timestamp` and its level from `level`, `severity`, `lvl`, `levelName`, `log.level` or `priority`, then falls back to keyword detection; a logfmt line with no usable time field is treated like plain text. A JSON line without an explicit level but with a numeric HTTP status field (`status`, `status_code`, `statusCode`, `response_status`, `responseStatus`, `http_status`, `httpStatus`) takes its level from the status: 5xx is `error`, 4xx is `warn`, anything else is `info`. A line wrapped by Docker's JSON log format that is not itself JSON (an nginx access line, for example) is flattened and then parsed like any other log line.
 
-**Databases.** Only files you list with `--db` are inspected. Each is opened read-only, and mothlight never creates a file that does not exist. It reads the page size, page count and free-page count, lists the application tables (`sqlite_%` internal tables are skipped, up to 60 tables in name order), and for each listed table reads the column count and `SELECT COUNT(*)`. The connection is closed straight away. A file that is missing, locked or unreadable is shown with `ok: false` and a short reason (the error text is capped and has directory paths reduced to the file name), and the rest keep working.
+**Databases.** Only files you list with `--db` are inspected. Each is opened read-only, and mothlight never creates a file that does not exist. It reads the page size, page count and free-page count, lists the application tables (internal tables whose names start with `sqlite_` are skipped; up to 60 tables, in name order), and for each listed table reads the column count and `SELECT COUNT(*)`. The connection is closed straight away. A file that is missing, locked or unreadable is shown with `ok: false` and a short reason (the error text is capped and has directory paths reduced to the file name), and the rest keep working.
 
 **Everything else.** CPU, memory, swap, load, uptime, disks and temperatures; interfaces with receive/transmit rates; listening sockets and TCP connections; the top 15 processes by CPU. A collector that fails on your platform keeps its previous data and reports the error in the snapshot's `errors` list instead of crashing the server. Fields a platform cannot provide are `null` and are shown as "—".
 
@@ -141,7 +143,7 @@ Or keep it out of the process list with `MOTHLIGHT_TOKEN`, exported in the shell
 
 How the token is accepted, once, when you open the page:
 
-- Open `http://host:4280/?token=<secret>`. mothlight sets an HttpOnly, SameSite=Strict cookie named `ml_token` for 30 days and redirects to the same URL without the token.
+- Open `http://host:4280/?token=<secret>`. mothlight sets an HttpOnly, SameSite=Strict cookie named `ml_token` for 30 days and redirects to the same URL without the token. The cookie carries the `Secure` attribute only when `--cookie-secure` (or `MOTHLIGHT_COOKIE_SECURE=1`) is set, so leave it off for plain-HTTP tunnels and turn it on behind a TLS reverse proxy.
 - For scripts, send `X-Mothlight-Token: <secret>` or `Authorization: Bearer <secret>` on API requests.
 - Requests without a valid token get `401` (a JSON error for `/api/*`, a small page with a token form for `/`). Your browser will already have the cookie after the first visit.
 
@@ -175,8 +177,10 @@ Run mothlight:
 
 ```bash
 TOKEN="$(openssl rand -hex 16)"
-MOTHLIGHT_TOKEN="$TOKEN" node mothlight.js --no-open --host 127.0.0.1 --port 4280
+MOTHLIGHT_TOKEN="$TOKEN" node mothlight.js --no-open --host 127.0.0.1 --port 4280 --cookie-secure
 ```
+
+`--cookie-secure` adds `; Secure` to the `ml_token` cookie so the browser never sends it over plain HTTP; it is optional, but it is the right choice when the address users see is HTTPS. (`MOTHLIGHT_COOKIE_SECURE=1` does the same if you keep settings in an environment file.)
 
 Replace `watch.example.com` in the snippets below with your own name, then open `https://watch.example.com/?token=$TOKEN` once.
 

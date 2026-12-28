@@ -6,7 +6,7 @@ Short, honest answers. If something here turns out to be wrong, open an issue an
 
 Not directly, no. By default it listens only on `127.0.0.1:4280`, so nothing outside the machine can reach it. If you bind another address (`--host 0.0.0.0`, for example), a token is required: your own with `--token` or `MOTHLIGHT_TOKEN`, or one mothlight creates and prints in the startup banner. The token is checked on every request, and a token you supply is never printed back. In the default token-less loopback mode, requests whose `Host` header is not a loopback name or this machine's hostname get a `403`, so a web page on the same machine cannot reach mothlight through a rebound DNS name.
 
-What mothlight does **not** have is TLS. The page and the token travel as plain HTTP. So on any network you do not fully trust, do one of two things: keep the loopback bind and reach it through an SSH tunnel (`ssh -L 4280:127.0.0.1:4280 you@server`), or bind with a token and put a TLS reverse proxy in front of it. Both setups are written out in [USAGE.md](USAGE.md#remote-mode). And remember that anyone who gets in sees your logs, process names and database table names, so guard it like any other window into production.
+What mothlight does **not** have is TLS. The page and the token travel as plain HTTP. So on any network you do not fully trust, do one of two things: keep the loopback bind and reach it through an SSH tunnel (`ssh -L 4280:127.0.0.1:4280 you@server`), or bind with a token and put a TLS reverse proxy in front of it (add `--cookie-secure` there so the cookie travels only over HTTPS). Both setups are written out in [USAGE.md](USAGE.md#remote-mode). And remember that anyone who gets in sees your logs, process names and database table names, so guard it like any other window into production.
 
 ### Does it write anything to my server?
 
@@ -64,7 +64,7 @@ No, never. It reads SQLite headers and counts rows. It cannot checkpoint a WAL, 
 
 ### How do I put it behind nginx or Caddy?
 
-Keep mothlight on loopback with a token, and have the proxy forward to `127.0.0.1:4280`, with response buffering off so live updates arrive as they happen. Complete examples are in [USAGE.md](USAGE.md#reverse-proxy). Then open `https://your-host/?token=<secret>` once; the token is exchanged for a cookie and removed from the address bar.
+Keep mothlight on loopback with a token, add `--cookie-secure` (or `MOTHLIGHT_COOKIE_SECURE=1`) so the token cookie is only ever sent over HTTPS, and have the proxy forward to `127.0.0.1:4280`, with response buffering off so live updates arrive as they happen. Complete examples are in [USAGE.md](USAGE.md#reverse-proxy). Then open `https://your-host/?token=<secret>` once; the token is exchanged for a cookie and removed from the address bar.
 
 ### How do I uninstall it?
 

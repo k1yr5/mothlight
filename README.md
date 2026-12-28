@@ -86,7 +86,7 @@ TOKEN="$(openssl rand -hex 16)"
 node mothlight.js --host 0.0.0.0 --token "$TOKEN"
 ```
 
-Open `http://<server>:4280/?token=$TOKEN` once; the token is exchanged for a cookie and dropped from the address. Any non-loopback bind requires a token. If you leave `--token` out, mothlight creates one for you and prints the full URL once in its banner. A token you pass yourself is never printed. The page is plain HTTP, so in remote mode put it behind a TLS reverse proxy or an SSH tunnel — [docs/USAGE.md](docs/USAGE.md) has an nginx example.
+Open `http://<server>:4280/?token=$TOKEN` once; the token is exchanged for a cookie and dropped from the address. Any non-loopback bind requires a token. If you leave `--token` out, mothlight creates one for you and prints the full URL once in its banner. A token you pass yourself is never printed. The page is plain HTTP, so in remote mode put it behind a TLS reverse proxy (add `--cookie-secure` so the token cookie is only sent over HTTPS) or use an SSH tunnel — [docs/USAGE.md](docs/USAGE.md) has an nginx example.
 
 Packaging is included in the repository:
 
