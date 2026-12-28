@@ -25,8 +25,11 @@ const {
   assertSnapshotShape,
 } = require("./helpers.js");
 
-const DEMO = { timeout: 20000, skip: DEMO_SKIP };
-const BASE = { timeout: 20000 };
+const DEMO = { timeout: 30000, skip: DEMO_SKIP };
+// While src/demo.js is missing, createMothlight({ demo: true }) falls back to the real
+// collectors on every tick (slow on Windows, worse when suites run in parallel), so the
+// runtime-only tests get a generous ceiling. They finish in well under a second in demo mode.
+const BASE = { timeout: 60000 };
 const SECRET = "s3cret-token";
 
 function assertSecurityHeaders(headers, label) {

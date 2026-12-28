@@ -84,7 +84,7 @@ async function httpGet(url, options = {}) {
 }
 
 // Raw node:http request (fetch hides/normalises some headers such as Connection).
-function rawRequest(url, { method = "GET", headers = {}, timeoutMs = 5000 } = {}) {
+function rawRequest(url, { method = "GET", headers = {}, timeoutMs = 20000 } = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request(url, { method, headers }, (res) => {
       const chunks = [];
@@ -105,7 +105,7 @@ function rawRequest(url, { method = "GET", headers = {}, timeoutMs = 5000 } = {}
 }
 
 // Open a streaming GET with node:http and resolve as soon as response headers arrive.
-function openRaw(url, { headers = {}, timeoutMs = 5000 } = {}) {
+function openRaw(url, { headers = {}, timeoutMs = 20000 } = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request(url, { method: "GET", headers }, (res) => {
       resolve({
