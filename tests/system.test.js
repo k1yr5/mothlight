@@ -9,7 +9,7 @@ const {
   parseProcStat,
   parseThermal,
 } = require('../src/parse/system.js');
-const { createSystemCollector } = require('../src/collectors/system.js');
+const { createSystemCollector, defaultExecFn } = require('../src/collectors/system.js');
 
 const KIB = 1024;
 const GIB = 1024 * 1024 * 1024;
@@ -1082,4 +1082,79 @@ test('collector cpu: prev snapshot handoff, explicit prev wins over internal bas
     cpu: { times: [PREV_S1[0], { ...PREV_S1[1], model: 'Other CPU' }] },
   });
   assert.deepEqual(modelMismatch.cpu, { model: 'Fake Xeon', cores: 2, usagePct: 32.7, perCore: [35, 32.3] });
+});
+
+// ---------------------------------------------------------------------------
+// defaultExecFn + thermal ordering
+// ---------------------------------------------------------------------------
+
+const EXEC_OPTS = {
+  timeout: 1500,
+  encoding: 'utf8',
+  windowsHide: true,
+  stdio: ['ignore', 'pipe', 'ignore'],
+  maxBuffer: 1024 * 1024,
+};
+
+test('defaultExecFn: returns stdout, keeps complete df rows after a non-zero exit, null otherwise', () => {
+  // Success: stdout is returned as text.
+  const ok = defaultExecFn(process.execPath, ['-e', 'process.stdout.write("row1\\nrow2\\n")'], EXEC_OPTS);
+  assert.equal(ok, 'row1\nrow2\n');
+
+  // Non-zero exit with rows on stdout (df when one unrelated mount is denied):
+  // the rows survive instead of dropping the whole disk list to the fallback.
+  const partial = defaultExecFn(
+    process.execPath,
+    [
+      '-e',
+      'process.stdout.write("Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/sda1 100 50 50 50% /\\n/dev/sdb1 200 100 100 50% /var\\n"); process.exit(1)',
+    ],
+    EXEC_OPTS
+  );
+  assert.equal(typeof partial, 'string');
+  assert.deepEqual(parseDf(partial).map((d) => [d.fs, d.mount, d.usedPct]), [
+    ['/dev/sda1', '/', 50],
+    ['/dev/sdb1', '/var', 50],
+  ]);
+
+  // Non-zero exit without encoding: stdout Buffer is decoded to a string.
+  const bufPartial = defaultExecFn(
+    process.execPath,
+    ['-e', 'process.stdout.write("plain\\n"); process.exit(3)'],
+    { ...EXEC_OPTS, encoding: undefined }
+  );
+  assert.equal(bufPartial, 'plain\n');
+
+  // Non-zero exit with nothing on stdout, missing binary and timeout all yield null.
+  const silentFail = defaultExecFn(process.execPath, ['-e', 'process.exit(2)'], EXEC_OPTS);
+  assert.equal(silentFail, null);
+  const whitespaceOnly = defaultExecFn(process.execPath, ['-e', 'process.stdout.write("  \\n"); process.exit(2)'], EXEC_OPTS);
+  assert.equal(whitespaceOnly, null);
+  const missing = defaultExecFn('mothlight-definitely-not-a-command', [], EXEC_OPTS);
+  assert.equal(missing, null);
+  const started = Date.now();
+  const timedOut = defaultExecFn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { ...EXEC_OPTS, timeout: 150 });
+  assert.equal(timedOut, null);
+  assert.ok(Date.now() - started < 5000, 'timeout must abort the child promptly');
+});
+
+test('collector (linux): thermal zones are ordered numerically (zone2 before zone10)', () => {
+  const files = {
+    '/sys/class/thermal/thermal_zone0/temp': '40000\n',
+    '/sys/class/thermal/thermal_zone1/temp': '41000\n',
+    '/sys/class/thermal/thermal_zone2/temp': '42000\n',
+    '/sys/class/thermal/thermal_zone10/temp': '50000\n',
+  };
+  const collector = createSystemCollector(
+    baseOpts({
+      readFile: (p) => (Object.prototype.hasOwnProperty.call(files, p) ? files[p] : null),
+      readdir: () => ['thermal_zone10', 'thermal_zone2', 'thermal_zone1', 'thermal_zone0'],
+    })
+  );
+  assert.deepEqual(collector.collect().temps, [
+    { label: 'thermal_zone0', celsius: 40 },
+    { label: 'thermal_zone1', celsius: 41 },
+    { label: 'thermal_zone2', celsius: 42 },
+    { label: 'thermal_zone10', celsius: 50 },
+  ]);
 });

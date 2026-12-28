@@ -65,7 +65,15 @@ function defaultStatfs(target) {
 function defaultExecFn(file, args, options) {
   try {
     return execFileSync(file, args, options);
-  } catch {
+  } catch (err) {
+    // df exits non-zero when any single mount is unreadable (for example a
+    // FUSE or network mount returning EACCES) yet still prints every readable
+    // row to stdout. Keep that output; timeouts, signals and spawn failures
+    // (status null) still yield null so the caller falls back to statfs.
+    if (err && typeof err.status === 'number' && err.status !== 0 && err.signal == null && err.stdout) {
+      const out = typeof err.stdout === 'string' ? err.stdout : Buffer.from(err.stdout).toString('utf8');
+      if (out.trim()) return out;
+    }
     return null;
   }
 }
@@ -381,10 +389,15 @@ function createSystemCollector(opts = {}) {
     if (platform !== 'linux') return [];
     const names = attempt(() => readdir(thermalDir), null);
     if (!Array.isArray(names)) return [];
+    // thermal_zone2 comes before thermal_zone10.
+    const zoneNumber = (name) => {
+      const m = /^thermal_zone(\d+)$/.exec(name);
+      return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
+    };
     const zones = names
       .filter((name) => typeof name === 'string' && name.startsWith('thermal_zone'))
       .slice()
-      .sort();
+      .sort((a, b) => zoneNumber(a) - zoneNumber(b) || (a < b ? -1 : a > b ? 1 : 0));
     const temps = [];
     for (const label of zones) {
       const raw = readText(`${thermalDir}/${label}/temp`);
@@ -414,4 +427,4 @@ function createSystemCollector(opts = {}) {
   return { collect };
 }
 
-module.exports = { createSystemCollector };
+module.exports = { createSystemCollector, defaultExecFn };
