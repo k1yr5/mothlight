@@ -5096,13 +5096,9 @@ function tokenPage(errorMessage) {
 
 function constantTimeEquals(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
-  const ab = Buffer.from(a, "utf8");
-  const bb = Buffer.from(b, "utf8");
-  if (ab.length !== bb.length) {
-    // Still burn comparable time on a same-length buffer to avoid a trivial length oracle.
-    crypto.timingSafeEqual(ab, ab);
-    return false;
-  }
+  // Hash both sides to a fixed 32-byte digest first so differing lengths take the same path.
+  const ab = crypto.createHash("sha256").update(a, "utf8").digest();
+  const bb = crypto.createHash("sha256").update(b, "utf8").digest();
   return crypto.timingSafeEqual(ab, bb);
 }
 
