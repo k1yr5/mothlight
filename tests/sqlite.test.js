@@ -117,6 +117,10 @@ test("returns an empty dbs list when no files are configured", () => {
   assert.deepEqual(createSqliteCollector({ files: [null, 42, "", undefined] }).collect(), { dbs: [] });
   assert.deepEqual(createSqliteCollector({ files: ["   ", "\t", "\r\n"] }).collect(), { dbs: [] });
   assert.deepEqual(createSqliteCollector({ files: 7 }).collect(), { dbs: [] });
+  assert.deepEqual(createSqliteCollector(null).collect(), { dbs: [] });
+  assert.deepEqual(createSqliteCollector(undefined).collect(), { dbs: [] });
+  assert.deepEqual(createSqliteCollector("not options").collect(), { dbs: [] });
+  assert.deepEqual(createSqliteCollector({ files: [] }, "ignored").collect(), { dbs: [] });
 });
 
 test("ignores blank entries and accepts a single path string", (t) => {
@@ -169,6 +173,12 @@ test("shortError: one line, no directory paths, capped at 200 characters", () =>
   const long = shortError(new Error("x".repeat(500)), file);
   assert.equal(long.length, 200);
   assert.ok(long.endsWith("..."));
+  // Truncation at the 197-character boundary never leaves half of a surrogate pair behind.
+  const emoji = shortError(new Error("a".repeat(196) + "\u{1F9E1}" + "b".repeat(20)), file);
+  assert.equal(emoji, "a".repeat(196) + "...");
+  assert.equal(emoji.length, 199);
+  const exact = shortError(new Error("a".repeat(197) + "b".repeat(20)), file);
+  assert.equal(exact, "a".repeat(197) + "...");
   assert.equal(shortError(new Error(file), file), "shop.sqlite");
 });
 

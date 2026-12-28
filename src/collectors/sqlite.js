@@ -127,7 +127,13 @@ function shortError(err, file) {
   }
   message = message.replace(/\s+/g, " ").trim();
   if (!message) message = "Could not read database";
-  if (message.length > MAX_ERROR_LENGTH) message = message.slice(0, MAX_ERROR_LENGTH - 3) + "...";
+  if (message.length > MAX_ERROR_LENGTH) {
+    // Trim to fit the ellipsis without cutting a surrogate pair in half.
+    let cut = MAX_ERROR_LENGTH - 3;
+    const last = message.charCodeAt(cut - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+    message = message.slice(0, cut) + "...";
+  }
   return message;
 }
 
@@ -282,7 +288,8 @@ function compareDbs(a, b) {
  * @param {{ files?: string[] }} [options]
  * @returns {{ collect(): { dbs: object[] } }}
  */
-function createSqliteCollector({ files = [] } = {}) {
+function createSqliteCollector(options = {}) {
+  const files = options && typeof options === "object" ? options.files : undefined;
   const resolvedFiles = normalizeFiles(files);
 
   return {
