@@ -1,0 +1,52 @@
+# mothlight — local container setup.
+#
+#   1. Put the shared secret in a .env file next to this file (never commit it):
+#        MOTHLIGHT_TOKEN=<long random string, e.g. `openssl rand -hex 24`>
+#      or export MOTHLIGHT_TOKEN in your shell. Compose reads .env for interpolation.
+#      There is deliberately no default token in this file. If MOTHLIGHT_TOKEN is missing,
+#      `docker compose up` stops with a message instead of starting without a secret.
+#   2. docker compose up -d --build
+#   3. Open http://127.0.0.1:4280/?token=<your token> (sets an HttpOnly cookie, then redirects)
+#      or reach it through an SSH tunnel: ssh -L 4280:127.0.0.1:4280 you@server
+#
+# Published on 127.0.0.1 only, so the port is not exposed to the network by default.
+# The container is read-only: no capabilities, no privilege escalation, tmpfs for /tmp, and
+# mothlight itself never writes to logs or databases.
+
+services:
+  mothlight:
+    build: .
+    image: mothlight:local
+    ports:
+      - "127.0.0.1:4280:4280"
+    environment:
+      MOTHLIGHT_TOKEN: ${MOTHLIGHT_TOKEN:?set MOTHLIGHT_TOKEN in .env or the environment}
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+    # Optional: watch host logs and SQLite files. Mount only what mothlight should see, always
+    # read-only, and add matching --logs / --db flags under `command:` below. SQLite WAL-mode
+    # databases need their -wal and -shm siblings readable next to the database file.
+    #
+    # volumes:
+    #   - /var/log/nginx:/var/log/nginx:ro
+    #   - /srv/app/data:/srv/app/data:ro
+    #
+    # command:
+    #   - node
+    #   - mothlight.js
+    #   - --host
+    #   - 0.0.0.0
+    #   - --port
+    #   - "4280"
+    #   - --no-open
+    #   - --logs
+    #   - /var/log/nginx/error.log,/var/log/nginx/access.log
+    #   - --db
+    #   - /srv/app/data/shop.sqlite,/srv/app/data/sessions.sqlite

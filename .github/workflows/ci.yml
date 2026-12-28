@@ -1,0 +1,89 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build check and tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check single-file build is current
+        run: node scripts/build.mjs --check
+
+      - name: Check installer syntax
+        run: sh -n scripts/install.sh
+
+      - name: Run tests
+        run: npm test
+
+  smoke:
+    name: Single-file smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Run the copied mothlight.js alone in an empty directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp mothlight.js "$work/mothlight.js"
+          cd "$work"
+
+          node mothlight.js --demo --no-open --port 18123 >server.log 2>&1 &
+          pid=$!
+          cleanup() {
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18123/api/healthz >health.json 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::mothlight did not become ready; server log:"
+            cat server.log
+            exit 1
+          fi
+
+          # /api/healthz -> {"ok":true,...}
+          cat health.json
+          echo
+          grep -q '"ok":true' health.json
+
+          # /api/snapshot -> demo host is kestrel-vps
+          curl -fsS http://127.0.0.1:18123/api/snapshot >snapshot.json
+          grep -q 'kestrel-vps' snapshot.json
+
+          # /api/stream -> SSE frames begin with "event:"
+          curl -sN --max-time 3 http://127.0.0.1:18123/api/stream >stream.txt || true
+          head -c 256 stream.txt | grep -q 'event:'
+
+          # /assets/app.js -> 200
+          code="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18123/assets/app.js)"
+          test "$code" = "200"
+
+          echo "smoke: OK (healthz, snapshot, stream, assets/app.js)"

@@ -1,0 +1,47 @@
+# Keep the build context to exactly what the image copies:
+# package.json, mothlight.js, LICENSE and README.md. Everything else is excluded.
+
+# Dependencies and package-manager noise (the runtime has none)
+node_modules
+package-lock.json
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Version control, hooks and CI
+.git
+.gitignore
+.gitattributes
+.github
+
+# Sources, build scripts, tests, docs and packaging extras
+src
+scripts
+tests
+docs
+packaging
+research
+*.md
+!README.md
+
+# Local working copies, tooling and editor/OS noise
+gh-work
+.opencode
+.vscode
+.idea
+*.swp
+.DS_Store
+Thumbs.db
+
+# Never send local secrets, logs or databases to the build daemon
+.env
+.env.*
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Container files themselves
+Dockerfile
+.dockerignore
+docker-compose.yml

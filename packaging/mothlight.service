@@ -1,0 +1,72 @@
+# mothlight — systemd unit. Install as /etc/systemd/system/mothlight.service and adjust the
+# --logs / --db paths (and /usr/bin/node if Node.js lives elsewhere) to match the host.
+#
+# One-time setup:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin mothlight
+#   install -d -m 0755 /opt/mothlight
+#   install -m 0755 mothlight.js /opt/mothlight/mothlight.js
+#   # The mothlight user must be able to read the watched logs, the SQLite files and their
+#   # -wal / -shm siblings. On Debian/Ubuntu, for example:
+#   #   usermod -aG adm mothlight      # nginx logs are usually root:adm 0640
+#   systemctl daemon-reload
+#   systemctl enable --now mothlight
+#   journalctl -u mothlight -n 20    # prints the local URL: http://127.0.0.1:4280
+#
+# The service listens on loopback only. Reach it from your workstation with an SSH tunnel:
+#   ssh -L 4280:127.0.0.1:4280 you@server
+# or put a TLS reverse proxy in front of it. For a non-loopback bind, add --host to ExecStart
+# and supply the shared secret from a root-readable env file instead of the command line:
+#   # /etc/mothlight/mothlight.env  (chmod 600, owned by root)
+#   # MOTHLIGHT_TOKEN=<long random secret>
+#   EnvironmentFile=/etc/mothlight/mothlight.env
+#   ExecStart=/usr/bin/node /opt/mothlight/mothlight.js --host 0.0.0.0 --port 4280 --logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open
+
+[Unit]
+Description=mothlight — read-only server watch (logs, sockets, resources, processes, SQLite)
+Documentation=https://github.com/k1yr5/mothlight
+After=network.target
+
+[Service]
+Type=simple
+User=mothlight
+Group=mothlight
+WorkingDirectory=/opt/mothlight
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /opt/mothlight/mothlight.js --logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+KillSignal=SIGTERM
+SyslogIdentifier=mothlight
+
+# No privileges are needed: the port is above 1024 and all data is opened read-only.
+NoNewPrivileges=yes
+AmbientCapabilities=
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/opt/mothlight -/var/log/nginx -/srv/app/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallErrorNumber=ENOSYS
+SystemCallFilter=@system-service
+UMask=0077
+
+# On purpose not set here:
+#   ProtectProc= / ProcSubset=   would hide other users' processes and /proc/net from the collectors
+#   MemoryDenyWriteExecute=yes   would stop Node's JavaScript engine from running
+
+[Install]
+WantedBy=multi-user.target
