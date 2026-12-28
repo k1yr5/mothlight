@@ -837,7 +837,9 @@
     // plain sight next to them so filtered rows and pill numbers never look inconsistent.
     var hint = document.querySelector("#view-logs .log-hint");
     if (hint) {
-      var hintText = "Newest lines stay at the bottom.";
+      // Total also carries debug and plain rows, which have no pill of their own; say so
+      // while the whole buffer is on show so the four visible pills do not look short.
+      var hintText = "Newest lines stay at the bottom. Total includes debug and log lines.";
       if (level || source || query) {
         hintText = paused
           ? "Showing " + fmtInt(visible.length) + " of " + fmtInt(base.length) + " paused " + plural(base.length, "line", "lines") + "."
