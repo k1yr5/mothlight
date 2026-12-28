@@ -879,3 +879,90 @@ test('collector (win32): noisy PowerShell output still yields rows without taskl
   assert.equal(list[0].pid, 77);
   assert.equal(list[0].name, 'app');
 });
+
+test('processNameFromCommand: quoted first token with spaces resolves to its basename', () => {
+  assert.equal(processNameFromCommand('"/opt/My App/bin/app" --flag value'), 'app');
+  assert.equal(processNameFromCommand("'/usr/local/Big Tools/run.sh' -x"), 'run.sh');
+  assert.equal(processNameFromCommand('"/Applications/Visual Studio Code.app/Contents/MacOS/Electron"'), 'Electron');
+  assert.equal(processNameFromCommand('"/opt/My App/bin/app"'), 'app');
+  // Unbalanced or empty quotes fall back to whitespace tokenisation.
+  assert.equal(processNameFromCommand('"/opt/My App/bin/app --flag'), 'My');
+  assert.equal(processNameFromCommand('"" --flag'), '""');
+  // Non-quoted and bracketed forms are unchanged.
+  assert.equal(processNameFromCommand('/usr/bin/node --title="my app"'), 'node');
+  assert.equal(processNameFromCommand('[kworker/0:1-events]'), 'kworker/0:1-events');
+});
+
+test('parsePs: quoted commands keep their full args and quoted name', () => {
+  const text = [
+    PS_HEADER,
+    '  700     1 app      12.0  1.0  16384       00:30 "/opt/My App/bin/engine" --serve --name "night watch"',
+    '  701     1 app       0.5  0.1   2048       00:01 [kworker/u16:2-events]',
+  ].join('\n');
+  const list = parsePs(text);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].name, 'engine');
+  assert.equal(list[0].command, '"/opt/My App/bin/engine" --serve --name "night watch"');
+  assert.equal(list[1].name, 'kworker/u16:2-events');
+});
+
+test('parsePs: very long command lines are kept whole, not truncated', () => {
+  const longArgs = Array.from({ length: 400 }, (_, i) => `--flag-${i}=${'x'.repeat(20)}`).join(' ');
+  const command = `/usr/bin/node /srv/app/server.js ${longArgs}`;
+  const text = [PS_HEADER, psRow({ pid: 4242, cpu: 55.5, mem: 4.2, rss: 65536, etime: '3-04:05:06', command })].join('\n');
+  const list = parsePs(text);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].command, command);
+  assert.ok(list[0].command.length > 9000);
+  assert.equal(list[0].name, 'node');
+  assert.equal(list[0].elapsed, '3-04:05:06');
+});
+
+test('parseWindowsProcesses: brackets and braces in surrounding noise and inside strings', () => {
+  const rows = [
+    { Id: 501, ProcessName: 'svc[0]{a}', CPU: 12.25, WorkingSet64: 8192 },
+    { Id: 502, ProcessName: 'plain', CPU: null, WorkingSet64: 4096 },
+  ];
+  const cases = [
+    `[WARN] using cached profile\n${JSON.stringify(rows)}`,
+    `[WARN] (cached)\r\n${JSON.stringify(rows)}\r\n[done]`,
+    `WARNING: profile path is C:\\Users\\[odd]\\AppData\r\n${JSON.stringify(rows)}`,
+    `prefix } ] junk ${JSON.stringify(rows)} suffix { [`,
+    `\u001B[33mWARN\u001B[0m something\n${JSON.stringify(rows)}\n\u001B[0m`,
+    `[WARN] ${JSON.stringify(rows)}`,
+  ];
+  for (const raw of cases) {
+    const list = parseWindowsProcesses(raw);
+    assert.deepEqual(list.map((p) => [p.pid, p.name, p.rssBytes]), [
+      [501, 'svc[0]{a}', 8192],
+      [502, 'plain', 4096],
+    ], `failed for ${JSON.stringify(raw.slice(0, 60))}`);
+  }
+
+  // Single object between bracket noise (PowerShell's one-row shape).
+  const single = parseWindowsProcesses(`[notice] ${JSON.stringify(rows[0])} [end]`);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].pid, 501);
+  assert.equal(single[0].name, 'svc[0]{a}');
+
+  // ANSI escapes directly wrapping the document still parse.
+  const wrapped = parseWindowsProcesses(`\u001B[32m${JSON.stringify(rows)}\u001B[0m`);
+  assert.equal(wrapped.length, 2);
+});
+
+test('parseWindowsProcesses: unbalanced bracket noise before a complete document does not hide it', () => {
+  // A stray unmatched opener in front of the payload: the balanced object wins.
+  const docs = [
+    { Id: 9, ProcessName: 'solo', CPU: null, WorkingSet64: 1024 },
+    [{ Id: 10, ProcessName: 'pair', CPU: 1, WorkingSet64: 2048 }, { Id: 11, ProcessName: 'two', CPU: 2, WorkingSet64: 4096 }],
+  ];
+  const closedPair = parseWindowsProcesses(`noise [unclosed\n${JSON.stringify(docs[0])}`);
+  assert.equal(closedPair.length, 1);
+  assert.equal(closedPair[0].pid, 9);
+  // An unbalanced opener swallows nothing: the scan stops at it (truncated output yields []).
+  assert.deepEqual(parseWindowsProcesses(`noise ${JSON.stringify(docs[1]).slice(0, -3)}`), []);
+  assert.deepEqual(parseWindowsProcesses(`[${JSON.stringify(docs[1])}`), []);
+  assert.deepEqual(parseWindowsProcesses('[{bad}]'), []);
+  assert.deepEqual(parseWindowsProcesses('[WARN]'), []);
+  assert.deepEqual(parseWindowsProcesses('{unclosed'), []);
+});

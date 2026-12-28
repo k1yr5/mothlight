@@ -16,6 +16,11 @@ function stripBom(text) {
   return out;
 }
 
+function stripAnsi(text) {
+  // CSI / OSC colour sequences that newer PowerShell hosts may write to stdout.
+  return text.replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, '').replace(/\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g, '');
+}
+
 function toText(input) {
   if (input == null) return '';
   if (Buffer.isBuffer(input)) return stripBom(input.toString('utf8'));
@@ -28,15 +33,27 @@ function toFiniteNumber(raw, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function firstCommandToken(text) {
+  const quote = text[0];
+  if (quote === '"' || quote === "'") {
+    const close = text.indexOf(quote, 1);
+    const inner = close > 1 ? text.slice(1, close) : '';
+    if (inner.trim()) return inner;
+  }
+  return text.split(/\s+/)[0];
+}
+
 /**
  * Derive a short display name from a full command line: the basename of the
  * first token. Kernel threads shown as "[kthreadd]" or "[kworker/0:1]" lose
  * their brackets; trailing colons from titles like "nginx:" are trimmed.
+ * A quoted first token (a path containing spaces) is kept whole, so
+ * `"/opt/My App/bin/app" --flag` is reported as "app".
  */
 function processNameFromCommand(command) {
   const text = String(command == null ? '' : command).trim();
   if (!text) return '';
-  const token = text.split(/\s+/)[0];
+  const token = firstCommandToken(text);
   if (token.length >= 2 && token[0] === '[' && token[token.length - 1] === ']') {
     return token.slice(1, -1);
   }
@@ -156,20 +173,65 @@ function mapWindowsProcess(obj) {
   };
 }
 
-// Recover the JSON document from output that carries stray text around it
-// (banner lines, warnings, CLIXML notices). Only tried after a strict parse
-// of the whole payload has failed.
-function extractEmbeddedJson(text) {
-  const start = text.search(/[[{]/);
-  if (start < 0) return undefined;
-  const close = text[start] === '[' ? ']' : '}';
-  const end = text.lastIndexOf(close);
-  if (end <= start) return undefined;
-  try {
-    return JSON.parse(text.slice(start, end + 1));
-  } catch {
-    return undefined;
+// End index of the JSON value that opens at `start`, or -1 when the brackets
+// never balance (truncated document). String literals and escapes are skipped
+// so braces inside command names or paths cannot close the scan early.
+function scanJsonValue(text, start) {
+  const stack = [text[start] === '[' ? ']' : '}'];
+  let inString = false;
+  let escaped = false;
+  for (let i = start + 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{' || ch === '[') stack.push(ch === '{' ? '}' : ']');
+    else if (ch === '}' || ch === ']') {
+      if (stack.length === 0 || stack[stack.length - 1] !== ch) return -1;
+      stack.pop();
+      if (stack.length === 0) return i;
+    }
   }
+  return -1;
+}
+
+// Recover the JSON document from output that carries stray text around it
+// (banner lines, warnings, CLIXML notices, colour escapes). Only tried after a
+// strict parse of the whole payload has failed. Candidates are scanned left to
+// right: balanced non-JSON brackets such as "[WARN]" are skipped as a unit,
+// prose with a stray unmatched "[" is skipped (the document after it still
+// parses), and an unbalanced opener that looks like a truncated JSON document
+// (an object, or an array followed by a value) ends the search so half a
+// listing is never reported as if it were complete.
+function extractEmbeddedJson(text) {
+  let start = 0;
+  while (start < text.length) {
+    const ch = text[start];
+    if (ch !== '{' && ch !== '[') {
+      start += 1;
+      continue;
+    }
+    const end = scanJsonValue(text, start);
+    if (end < 0) {
+      if (ch === '{') return undefined;
+      const next = text.slice(start + 1).trimStart()[0];
+      if (next !== undefined && /[[{"\d-]/.test(next)) return undefined;
+      start += 1;
+      continue;
+    }
+    try {
+      const value = JSON.parse(text.slice(start, end + 1));
+      if (value && typeof value === 'object') return value;
+    } catch {
+      // Not JSON (for example "[WARN]"): keep looking after this bracket pair.
+    }
+    start = end + 1;
+  }
+  return undefined;
 }
 
 /**
@@ -188,7 +250,7 @@ function parseWindowsProcesses(textOrJson) {
   let data = textOrJson;
   if (Buffer.isBuffer(data)) data = data.toString('utf8');
   if (typeof data === 'string') {
-    const text = stripBom(data).trim();
+    const text = stripAnsi(stripBom(data)).trim();
     if (!text) return [];
     try {
       data = JSON.parse(text);
