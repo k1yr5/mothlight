@@ -77,10 +77,13 @@ jobs:
             (svc.security_opt || []).some((v) => /^no-new-privileges[:=]true$/i.test(String(v))),
             "security_opt: no-new-privileges:true",
           );
-          assert.ok(
-            (svc.tmpfs || []).some((v) => /^\/tmp(:|$)/.test(String(v))),
-            "tmpfs: /tmp",
-          );
+          const tmpfs = (svc.tmpfs || []).map(String);
+          const tmpEntry = tmpfs.find((v) => v === "/tmp" || v.startsWith("/tmp:"));
+          assert.ok(tmpEntry, "tmpfs: /tmp");
+          const tmpOpts = tmpEntry.startsWith("/tmp:") ? tmpEntry.slice("/tmp:".length).split(",") : [];
+          for (const opt of ["noexec", "nosuid", "nodev"]) {
+            assert.ok(tmpOpts.includes(opt), `tmpfs /tmp must set ${opt}`);
+          }
           assert.equal(svc.restart, "unless-stopped", "restart: unless-stopped");
           assert.equal(
             svc.environment.MOTHLIGHT_TOKEN,
@@ -91,7 +94,7 @@ jobs:
           assert.equal(svc.ports[0].host_ip, "127.0.0.1", "published on loopback only");
           assert.equal(String(svc.ports[0].target), "4280");
           assert.equal(String(svc.ports[0].published), "4280");
-          console.log("compose: loopback-only 4280, read-only rootfs, tmpfs /tmp, cap_drop ALL, no-new-privileges, token from env");
+          console.log("compose: loopback-only 4280, read-only rootfs, noexec/nosuid/nodev tmpfs /tmp, cap_drop ALL, no-new-privileges, token from env");
           NODE
 
       - name: Compose refuses to start without a token
@@ -324,3 +327,70 @@ jobs:
             docker logs mothlight-generated || true
             exit 1
           fi
+
+      - name: Run the real docker-compose.yml stack end to end
+        env:
+          MOTHLIGHT_TOKEN: compose-ci-token-not-a-secret
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker compose ps || true
+              docker compose logs --no-color || true
+            fi
+            docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          # Builds from the compose file (build: .), starts with the token taken from the
+          # environment, and waits for the image HEALTHCHECK to report healthy.
+          docker compose up --detach --build --wait --wait-timeout 120
+
+          cid="$(docker compose ps --quiet mothlight)"
+          test -n "$cid"
+
+          curl -fsS -H 'X-Mothlight-Token: compose-ci-token-not-a-secret' http://127.0.0.1:4280/api/healthz >compose-health.json
+          cat compose-health.json
+          echo
+          grep -q '"ok":true' compose-health.json
+
+          # Without the token the published port refuses the request.
+          code="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:4280/api/healthz)"
+          test "$code" = "401"
+
+          # Runs as the unprivileged user from the image; the tmpfs /tmp is writable.
+          test "$(docker exec "$cid" id -un)" = "node"
+          docker exec "$cid" sh -c 'touch /tmp/.write-probe && rm /tmp/.write-probe'
+
+          docker inspect "$cid" >compose-inspect.json
+          node - <<'NODE'
+          const assert = require("node:assert/strict");
+          const fs = require("node:fs");
+          const c = JSON.parse(fs.readFileSync("compose-inspect.json", "utf8"))[0];
+          assert.equal(c.Config.User, "node", "container user");
+          assert.ok((c.Config.Env || []).includes("NODE_ENV=production"), "NODE_ENV=production");
+          assert.equal(c.HostConfig.ReadonlyRootfs, true, "read_only root filesystem");
+          assert.deepEqual(c.HostConfig.CapDrop, ["ALL"], "cap_drop ALL");
+          assert.ok(
+            (c.HostConfig.SecurityOpt || []).some((v) => /^no-new-privileges[:=]true$/i.test(String(v))),
+            "security_opt: no-new-privileges:true",
+          );
+          assert.equal(c.HostConfig.RestartPolicy.Name, "unless-stopped", "restart: unless-stopped");
+          assert.equal(c.HostConfig.Init, true, "init: true");
+          assert.equal(c.State.Health.Status, "healthy", "HEALTHCHECK reports healthy");
+          const tmpfs = c.HostConfig.Tmpfs || {};
+          const key = Object.keys(tmpfs).find((k) => k === "/tmp" || k.startsWith("/tmp:"));
+          assert.ok(key !== undefined, "tmpfs mounted at /tmp");
+          const opts = String(tmpfs[key] || "").split(",");
+          for (const opt of ["noexec", "nosuid", "nodev"]) {
+            assert.ok(opts.includes(opt), `tmpfs /tmp must set ${opt}`);
+          }
+          assert.ok(opts.some((o) => o.startsWith("size=")), "tmpfs /tmp must be size-capped");
+          const bind = (c.HostConfig.PortBindings || {})["4280/tcp"] || [];
+          assert.equal(bind.length, 1, "one published port");
+          assert.equal(bind[0].HostIp, "127.0.0.1", "published on loopback only");
+          assert.equal(String(bind[0].HostPort), "4280");
+          console.log("compose: real stack healthy on 127.0.0.1:4280; user node, NODE_ENV=production, read-only rootfs, hardened tmpfs /tmp, cap_drop ALL, no-new-privileges, init, restart unless-stopped");
+          NODE
