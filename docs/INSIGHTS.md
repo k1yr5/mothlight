@@ -9,14 +9,14 @@ Insights are computed fresh on every tick by `evaluate(input)` in `src/insights.
 ```json
 {
   "id": "log-errors",
-  "severity": "warn",
-  "title": "the rule's short headline",
-  "detail": "one or two plain sentences written by the rule",
-  "evidence": ["top error source and its share of the count"]
+  "severity": "notice",
+  "title": "Error lines are appearing in the logs",
+  "detail": "6 error lines in the last 5 minutes, most of them from nginx-error. Open the Logs view and filter by Error to read them.",
+  "evidence": ["error lines in the last 5 minutes: 6", "top source: nginx-error"]
 }
 ```
 
-The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `detail` are its own wording, written once in `src/insights.js`.
+The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are its own wording, written once in `src/insights.js`. Two rules carry a name or number in the id so each affected thing gets its own line: `port-open-<port>` (for example `port-open-5432`) and `sqlite-error-<name>`.
 
 - **No guesswork.** Every rule is a fixed comparison against a number in the snapshot. The same snapshot always produces the same list, and there is no model, service or external call involved.
 - **Severities.** `warn` means look at this now. `notice` means worth knowing and probably worth acting on soon. `note` is context. The list is sorted `warn` → `notice` → `note`, then by `id`.
@@ -27,17 +27,17 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 | Rule | Id | Severity | Fires when |
 | --- | --- | --- | --- |
-| Disk filling | `disk-high` | `notice` / `warn` | Any disk at ≥ 85% used (`notice`), ≥ 92% (`warn`) |
+| Disk filling | `disk-high` | `notice` / `warn` | Worst disk at ≥ 85% used (`notice`), ≥ 92% (`warn`); evidence lists every disk at ≥ 85% |
 | Memory high | `mem-high` | `notice` / `warn` | Memory used ≥ 88% (`notice`), ≥ 95% (`warn`) |
-| Swap in use | `swap-high` | `notice` | Swap used ≥ 60% |
+| Swap in use | `swap-high` | `notice` | Swap configured and used ≥ 60% |
 | Load above core count | `load-high` | `notice` / `warn` | 1-minute load average > cores (`notice`), > cores × 2 (`warn`) |
 | CPU pegged | `cpu-high` | `notice` | Overall CPU ≥ 90%, or the top process ≥ 95% |
-| Public listening port | `port-open` | `note` / `notice` | Any listener reachable from outside the machine; `note` for 80 and 443, `notice` for everything else |
+| Public listening port | `port-open-<port>` | `note` / `notice` | One per port with a listener reachable from outside the machine, up to 8 ports per tick; `note` for 80 and 443, `notice` for everything else |
 | Errors in the logs | `log-errors` | `notice` / `warn` | ≥ 5 error lines in the last five minutes (`notice`), ≥ 25 (`warn`) |
-| Large SQLite WAL | `sqlite-wal` | `notice` / `warn` | WAL file ≥ 32 MiB (`notice`), ≥ 256 MiB (`warn`) |
-| Large table | `sqlite-big` | `note` | A table with ≥ 1,000,000 rows |
-| Database unreadable | `sqlite-error` | `notice` | A database reported `ok: false` |
-| Recent boot | `recent-boot` | `note` | Uptime under 600 seconds |
+| Large SQLite WAL | `sqlite-wal` | `notice` / `warn` | Largest WAL ≥ 32 MiB (`notice`), ≥ 256 MiB (`warn`) |
+| Large table | `sqlite-big` | `note` | One or more tables with ≥ 1,000,000 rows |
+| Database unreadable | `sqlite-error-<name>` | `notice` | One per database reported `ok: false` |
+| Recent boot | `recent-boot` | `note` | Uptime under 600 seconds, after the first tick |
 | No log sources | `no-logs` | `note` | Zero log files are being followed (live mode only) |
 | All quiet | `all-clear` | `note` | Nothing else fired |
 
@@ -45,7 +45,7 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `disk-high` — a disk is filling up
 
-**Fires when:** any mounted disk's used percentage is 85% or more (`notice`) or 92% or more (`warn`). The evidence names the mount point and filesystem.
+**Fires when:** any mounted disk's used percentage is 85% or more. One observation is produced for the fullest disk: `notice` from 85%, `warn` from 92%. Its evidence lists every disk that is at or above 85%, with used percentage, free space and total size.
 
 **What it means:** one of the filesystems on this machine is close to full. When it reaches 100%, services that write to it start failing — databases refuse writes, logs vanish, deploys break. Growth is often slow and boring: logs, old packages, caches, backups, a forgotten download.
 
@@ -53,7 +53,7 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `mem-high` — memory is nearly used up
 
-**Fires when:** memory used is 88% or more (`notice`) or 95% or more (`warn`). Evidence lists the used and total amounts.
+**Fires when:** memory used is 88% or more (`notice`) or 95% or more (`warn`). Evidence lists used, available and total memory, followed by the three processes holding the most memory (when that data is available).
 
 **What it means:** the machine is running out of headroom. Linux makes good use of spare memory for caches, so a high number by itself is not always bad — but above these lines the kernel starts reclaiming aggressively and then killing processes. Look at the Processes tab to see who is holding it.
 
@@ -61,7 +61,7 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `swap-high` — the machine is leaning on swap
 
-**Fires when:** swap used is 60% or more (`notice`). Needs swap to be configured; a machine without swap never fires this.
+**Fires when:** swap used is 60% or more (`notice`). Needs swap to be configured (`swapTotalBytes` above zero); a machine without swap never fires this.
 
 **What it means:** memory pressure has pushed pages out to disk. A little swap use after a long uptime is normal; a lot of it means the working set no longer fits in RAM, and everything gets slower. It is frequently a companion to `mem-high`.
 
@@ -73,19 +73,19 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 **What it means:** processes are waiting for CPU time (or waiting in uninterruptible I/O, which also counts toward load). At twice the core count, everything on the box feels slow, including ssh.
 
-**What to do:** open Processes and see what is on top. If one process is at the top, that is your story: a runaway job, a stuck worker pool, a build. If nothing shows high CPU, the wait is probably disk I/O — check whether a backup, database checkpoint or log rotation is running. Look at the 5- and 15-minute load numbers on Pulse to tell a spike from a trend.
+**What to do:** open Processes and see what is on top. If one process is at the top, that is your story: a runaway job, a stuck worker pool, a build. If nothing shows high CPU, the wait is probably disk I/O — check whether a backup, database checkpoint or log rotation is running. The observation's evidence shows the 5- and 15-minute load averages next to the 1-minute figure, which helps tell a spike from a trend; `--json` and `/api/snapshot` report the same numbers.
 
 ### `cpu-high` — the processor is pegged
 
-**Fires when:** overall CPU usage is 90% or more, or the busiest process is at 95% or more (`notice` in either case).
+**Fires when:** overall CPU usage is 90% or more, or the busiest process is at 95% or more (`notice` in either case). Evidence lists the three processes using the most CPU, with their PIDs.
 
 **What it means:** there is no spare processing power at this moment. That is expected during a build or a batch job, and a problem when it lasts and requests start queueing. Because the check runs on the sampled snapshot, a brief spike can trigger it; look at the CPU sparkline to see whether it is a spike or a plateau.
 
 **What to do:** look at the top processes on Pulse or the full top 15 on the Processes tab. If it is a job you started, let it finish or renice it. If it is a service you run, check whether it is busy because of real traffic (good problem, scale it) or spinning on something (a loop, a retry storm, a stuck query).
 
-### `port-open` — something is listening where the world can reach it
+### `port-open-<port>` — something is listening where the world can reach it
 
-**Fires when:** a listening TCP or UDP socket is bound to an address that is not loopback. Loopback means `127.*`, `::1`, `::ffff:127.*` or `localhost`; everything else is treated as public, including `0.0.0.0` and `::`. One insight is produced per public listener, up to 8 per tick. Ports 80 and 443 are reported as a `note`, since they are public by design; every other port is a `notice`. The evidence lists the address and port, the process name and its PID.
+**Fires when:** a listening TCP or UDP socket is bound to an address that is not loopback. Loopback means `127.*`, `::1`, `::ffff:127.*` or `localhost`; everything else is treated as public, including `0.0.0.0` and `::`. Listeners are grouped by port, so a port bound on both IPv4 and IPv6 produces one observation, with id `port-open-<port>` (for example `port-open-5432`). Ports 80 and 443 are reported as a `note`, since they are public by design; every other port is a `notice`. Up to 8 ports are reported per tick, non-web ports first in port order. The evidence has one line per listener: address and port, process name and PID (or "an unknown process" when the owner cannot be seen).
 
 **What it means:** this is the most useful thing a small tool can tell you, and it is not a vulnerability report. A database on `0.0.0.0:5432`, a debug server on `:9229`, a dashboard on `:8080` — if you did not mean to expose it, a firewall somewhere else may be the only thing standing between it and the internet. If the process name is missing, see [Permissions](USAGE.md#permissions).
 
@@ -93,7 +93,7 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `log-errors` — errors are piling up in a log
 
-**Fires when:** mothlight has seen 5 or more error-level log lines in the last five minutes (`notice`) or 25 or more (`warn`). The evidence names the source with the most errors. The rule also receives the error count from the five minutes before that, so it can tell a steady trickle from a sudden burst.
+**Fires when:** mothlight has seen 5 or more error-level log lines in the last five minutes (`notice`) or 25 or more (`warn`). The evidence shows the count in the last five minutes, the count in the five minutes before that when there was one, and the source id with the most errors. Because mothlight follows files from their current end, only lines it has seen since starting count.
 
 **What it means:** something is failing repeatedly, and one of the files you asked mothlight to follow is where it is saying so. A steady trickle can be background noise; a jump usually is not. Because mothlight follows files from their current end, only lines it has seen since starting count.
 
@@ -101,7 +101,7 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `sqlite-wal` — a SQLite write-ahead log has grown large
 
-**Fires when:** a database's `-wal` file is 32 MiB or more (`notice`) or 256 MiB or more (`warn`). The evidence names the database and the size.
+**Fires when:** a database's `-wal` file is 32 MiB or more (`notice`) or 256 MiB or more (`warn`). One observation is produced for the database with the largest WAL; its evidence lists every database at or above 32 MiB with its WAL size and database file size.
 
 **What it means:** in WAL mode, SQLite appends changes to `-wal` and folds them back into the main file at a checkpoint. Usually the WAL stays small. When it grows, something is stopping checkpoints from finishing: a long-lived reader holding an old snapshot, a transaction left open, a burst of writes, or checkpointing not keeping up with a busy application. Until the WAL shrinks, it will keep taking disk space and read performance can suffer.
 
@@ -109,15 +109,15 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `sqlite-big` — a table has a million rows or more
 
-**Fires when:** any table in an inspected database has 1,000,000 rows or more (`note`). The evidence names the table and the row count.
+**Fires when:** any table in an inspected database has 1,000,000 rows or more (`note`). One observation covers them all: it names the largest table and its row count, and its evidence lists up to five tables with their database name and row count.
 
 **What it means:** this is context, not a fault. A large table is perfectly healthy. It is noted because it explains slower `COUNT(*)`, longer backups and queries that need the right index. On the demo host, `orders` in `shop.sqlite` is the example.
 
 **What to do:** nothing, unless it is a surprise. If queries against it are slow, check the indexes and whether old rows can be archived. If the number keeps climbing far faster than you expect, look at what is writing to it.
 
-### `sqlite-error` — a database could not be read
+### `sqlite-error-<name>` — a database could not be read
 
-**Fires when:** a file passed with `--db` comes back `ok: false` (`notice`). The evidence names the database file (its base name only; directory paths are stripped) and the error message reported by the database layer.
+**Fires when:** a file passed with `--db` comes back `ok: false` (`notice`). Each unreadable database gets its own observation, with id `sqlite-error-<name>` using the file's base name. The detail names the path and the error reported by the database layer, and the evidence is the path itself.
 
 **What it means:** mothlight could not inspect that file. Common reasons: the path is wrong, the user running mothlight lacks read permission, the file is not a SQLite database, or it is locked in a way that blocks even a read-only open. mothlight never creates a missing file and never opens one writable as a fallback.
 
@@ -125,7 +125,7 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `recent-boot` — the machine booted less than ten minutes ago
 
-**Fires when:** uptime is under 600 seconds (`note`). It is suppressed for the first moments after mothlight itself starts, so you are not told the server "just booted" when really you only just started watching.
+**Fires when:** uptime is under 600 seconds (`note`). It fires only when uptime is above zero and is suppressed on mothlight's first tick (`justStarted`), so you are not told the server "just booted" when really you only just started watching.
 
 **What it means:** everything on this machine is fresh: caches are cold, services may still be coming up, and log files may have just rotated. Sometimes that is a planned reboot. Sometimes it means the machine crashed or was reset, which is worth knowing even if everything looks fine now.
 
@@ -141,7 +141,7 @@ The `id`, `severity` and `evidence` are fixed by the rule; the `title` and `deta
 
 ### `all-clear` — nothing above fired
 
-**Fires when:** no other rule produced an observation (`note`). Its title is **All quiet** and its detail is one plain sentence with the current CPU, memory and disk numbers.
+**Fires when:** no other rule produced an observation (`note`). Its title is **All quiet** and its detail is one plain sentence with the current CPU percentage, memory percentage and the fullest disk (or "disk usage not measured" when there are no disk numbers).
 
 **What it means:** against every threshold on this page, the machine looks unremarkable right now. Remember what that does and does not cover: mothlight only knows about the numbers it can read and the files you pointed it at. It is a calm reading, not a guarantee.
 

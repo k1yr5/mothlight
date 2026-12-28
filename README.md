@@ -22,10 +22,10 @@ mothlight is read-only. It listens on `127.0.0.1` by default. It has zero npm de
 
 mothlight opens on **Pulse**, with a short list of observations at the top and the numbers behind them. Everything else is one click away.
 
-- **Pulse** — CPU usage overall and per core, memory and swap, load average, uptime, disks, temperatures, and live sparklines for CPU, memory and network traffic. Above the numbers sits a short list of plain-language observations built from fixed thresholds: a disk filling up, a public port you may not have meant to open, errors piling up in one log, a SQLite WAL file that has grown large.
+- **Pulse** — a one-line headline, a short list of plain-language observations built from fixed thresholds (a disk filling up, a public port you may not have meant to open, errors piling up in one log, a SQLite WAL file that has grown large), and four tiles for CPU, memory, the fullest disk and network traffic, each with a sparkline drawn from the in-memory history. Below them sit the listening ports, the busiest processes and the databases. The snapshot behind the page also carries per-core CPU, swap, load average, uptime, every disk and temperatures; `--json` or `/api/snapshot` gives you all of it.
 - **Logs** — follows your log files from the end and keeps going through rotation and truncation. It understands JSON lines, Docker `-json.log` files, nginx error and access lines, syslog priority and plain keyword levels. Filter by level or source, search the text, and watch error and warning counts move.
 - **Network** — every interface with its addresses and current receive/transmit rates, all listening TCP and UDP sockets with the owning process and PID, whether each is reachable from outside the machine, a summary of TCP connections, and the remote peers with the most connections.
-- **Processes** — the top 15 processes by CPU: PID, parent, user, name, command, CPU %, memory %, resident memory and elapsed time.
+- **Processes** — the top 15 processes by CPU: PID, user, CPU and memory percentages, resident memory, elapsed time and full command.
 - **Databases** — each SQLite file opened read-only: file size, WAL and shared-memory sizes, page size and count, free pages, and every table with its row count and column count.
 
 ## Screenshots

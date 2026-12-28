@@ -73,7 +73,7 @@ Notes:
 | --- | --- | --- |
 | `MOTHLIGHT_PORT` | Same as `--port` | Must be a whole number `0`–`65535`; anything else is a usage error (exit `2`). Overridden by `--port`. |
 | `MOTHLIGHT_HOST` | Same as `--host` | Overridden by `--host`. |
-| `MOTHLIGHT_TOKEN` | Same as `--token` | Overridden by `--token`. Prefer this over the flag on shared machines, where command lines are visible in `ps`. |
+| `MOTHLIGHT_TOKEN` | Same as `--token` | Overridden by `--token`. Prefer this over the flag on shared machines, where command lines are visible in `ps`. When the bind address is not loopback and no token is set here or on the command line, a random token is created. |
 | `MOTHLIGHT_NO_OPEN` | Browser auto-open | Any non-empty value stops the browser from opening when `--open` / `--no-open` are not given. |
 | `CI` | Browser auto-open | Any non-empty value stops the browser from opening. |
 
@@ -224,7 +224,7 @@ The repository ships `packaging/mothlight.service` and a small installer, `scrip
 
 ```bash
 # 1. create the service user and directory
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin mothlight
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mothlight
 sudo install -d -m 0755 /opt/mothlight
 
 # 2. put the single file where the unit expects it (from a checkout)
