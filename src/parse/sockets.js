@@ -25,9 +25,9 @@
 const TOP_REMOTES = 6;
 
 const TCP_STATES = new Set([
-  'ESTABLISHED', 'ESTAB', 'TIME_WAIT', 'CLOSE_WAIT', 'SYN_SENT', 'SYN_RECV',
-  'FIN_WAIT1', 'FIN_WAIT2', 'LAST_ACK', 'CLOSING', 'CLOSED', 'LISTEN',
-  'LISTENING', 'BOUND', 'IDLE', 'UNKNOWN',
+  'ESTABLISHED', 'ESTAB', 'TIME_WAIT', 'CLOSE_WAIT', 'SYN_SENT', 'SYN_RECV', 'SYN_RCVD',
+  'FIN_WAIT1', 'FIN_WAIT2', 'FIN_WAIT_1', 'FIN_WAIT_2', 'LAST_ACK', 'LAST_ACTIVE',
+  'CLOSING', 'CLOSED', 'CLOSE', 'LISTEN', 'LISTENING', 'BOUND', 'IDLE', 'UNKNOWN',
 ]);
 const UDP_STATES = new Set(['UNCONN', 'ESTABLISHED', 'ESTAB', 'CLOSE', 'LISTEN']);
 
@@ -78,11 +78,66 @@ function isPublicAddr(addr) {
   return true;
 }
 
+// Well-known service names that ss/netstat print instead of numeric ports
+// when name resolution is left on (`ss -tulpn` runs without -n, so
+// "*:ssh", "0.0.0.0:http" and "127.0.0.53%lo:domain" are normal output).
+const SERVICE_PORTS = {
+  ftp: 21, ssh: 22, telnet: 23, smtp: 25, domain: 53, bootps: 67, bootpc: 68,
+  tftp: 69, http: 80, kerberos: 88, pop3: 110, sunrpc: 111, auth: 113, ntp: 123,
+  'netbios-ns': 137, 'netbios-dgm': 138, 'netbios-ssn': 139, imap: 143,
+  snmp: 161, snmptrap: 162, bgp: 179, https: 443, 'microsoft-ds': 445,
+  isakmp: 500, syslog: 514, submission: 587, ipp: 631, ldaps: 636, imaps: 993,
+  pop3s: 995, socks: 1080, openvpn: 1194, 'ms-sql-s': 1433, nfs: 2049,
+  mysql: 3306, 'ms-wbt-server': 3389, postgresql: 5432, postgres: 5432,
+  'dhcpv6-client': 546, 'dhcpv6-server': 547, rtsp: 554, mdns: 5353,
+  llmnr: 5355, 'xmpp-client': 5222, 'xmpp-server': 5269, sip: 5060, sips: 5061,
+  amqps: 5671, amqp: 5672, vnc: 5900, redis: 6379, http_alt: 8080,
+  'http-alt': 8080, https_alt: 8443, 'https-alt': 8443, mqtt: 1883,
+  etcd: 2379, wsd: 5357, kubernetes: 6443, elasticsearch: 9200, mongodb: 27017,
+  memcache: 11211, whois: 43, ntpdate: 123,
+};
+
+function resolvePort(token) {
+  if (token === null || token === undefined) return null;
+  const s = String(token).trim().toLowerCase();
+  if (s === '' || s === '*') return null;
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    return n >= 0 && n <= 65535 ? n : null;
+  }
+  if (Object.prototype.hasOwnProperty.call(SERVICE_PORTS, s)) return SERVICE_PORTS[s];
+  return null;
+}
+
+function isServiceName(token) {
+  const s = String(token || '').toLowerCase();
+  return Object.prototype.hasOwnProperty.call(SERVICE_PORTS, s);
+}
+
+function isDottedEndpoint(s) {
+  // BSD/macOS netstat writes "addr.port": 127.0.0.1.631, ::1.631,
+  // fe80::1%en0.8080, *.22, *.*. A bare IPv4 address (127.0.0.1) and a bare
+  // IPv4-mapped IPv6 address (::ffff:10.0.0.5) have no port and must stay whole.
+  const dot = s.lastIndexOf('.');
+  const tail = s.slice(dot + 1);
+  const head = s.slice(0, dot);
+  const tailOk = tail === '*' || /^\d+$/.test(tail) || isServiceName(tail);
+  if (!tailOk) return false;
+  if (head.includes(':')) {
+    const afterColon = s.slice(s.lastIndexOf(':') + 1);
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(afterColon)) return false;
+    return true;
+  }
+  if (head.startsWith('*')) return true;
+  return (s.match(/\./g) || []).length >= 4;
+}
+
 /**
  * Split "addr:port" into { addr, port }. Handles [v6]:port, bare IPv6,
- * wildcard "*:443", "*:*" (port null), zone ids (%eth0), the unix netstat
- * ":::22" form and the BSD/macOS dotted "127.0.0.1.631" / "*.22" / "*.*" form.
- * port is a number 0..65535 or null when absent / "*".
+ * wildcard "*:443" / "*:*", zone ids (%eth0), service names ("*:ssh",
+ * "0.0.0.0:http", "127.0.0.53%lo:domain"), the unix netstat ":::22" form and
+ * the BSD/macOS dotted "127.0.0.1.631" / "*.22" / "*.*" form.
+ * port is a number 0..65535 or null when absent / unknown.
  */
 function splitAddrPort(str) {
   const s = String(str == null ? '' : str).trim();
@@ -98,15 +153,10 @@ function splitAddrPort(str) {
       const rest = s.slice(close + 1);
       if (rest.startsWith(':')) portStr = rest.slice(1);
     }
-  } else if (s.includes('.') && s.lastIndexOf('.') > s.lastIndexOf(':')) {
-    // "addr.port" unix netstat flavour: 127.0.0.1.631, ::1.631,
-    // fe80::1%en0.5353, *.22, *.* (port null).
+  } else if (s.includes('.') && s.lastIndexOf('.') > s.lastIndexOf(':') && isDottedEndpoint(s)) {
     const dot = s.lastIndexOf('.');
-    const tail = s.slice(dot + 1);
-    if (tail === '*' || /^\d+$/.test(tail)) {
-      host = s.slice(0, dot);
-      portStr = tail === '*' ? null : tail;
-    }
+    host = s.slice(0, dot);
+    portStr = s.slice(dot + 1);
   } else {
     const first = s.indexOf(':');
     const last = s.lastIndexOf(':');
@@ -116,15 +166,16 @@ function splitAddrPort(str) {
       host = s.slice(0, first);
       portStr = s.slice(first + 1);
     } else {
-      // Several colons: either "[v6]without brackets:port" (netstat ":::80")
-      // or a bare IPv6 address. Treat the tail as a port only when the head
-      // is a plausible IPv6 prefix containing "::".
+      // Several colons: either "bare v6:port" (netstat ":::80", "::1:631") or
+      // a bare IPv6 address. Treat the tail as a port only when the head is a
+      // plausible IPv6 prefix containing "::" and the tail is numeric, "*", or
+      // a known service name.
       const tail = s.slice(last + 1);
       const head = s.slice(0, last);
-      const tailOk = /^\d+$/.test(tail) || tail === '*';
+      const tailOk = /^\d+$/.test(tail) || tail === '*' || isServiceName(tail);
       if (tailOk && head.includes('::') && /^[0-9a-fA-F:.*]+$/.test(head)) {
         host = head;
-        portStr = tail === '*' ? null : tail;
+        portStr = tail;
       } else {
         host = s;
         portStr = null;
@@ -132,13 +183,8 @@ function splitAddrPort(str) {
     }
   }
 
-  let port = null;
-  if (portStr !== null && /^\d+$/.test(portStr)) {
-    const n = Number(portStr);
-    if (n >= 0 && n <= 65535) port = n;
-  }
   host = normalizeAddr(host);
-  return { addr: host, port };
+  return { addr: host, port: resolvePort(portStr) };
 }
 
 function familyOf(protoFamily, addr) {
@@ -154,29 +200,63 @@ function normalizeProto(netid) {
 }
 
 /**
- * Parse every data row of `ss -H -tulpn` / `ss -H -tn state established`.
- * Returns raw rows (not filtered to listeners).
+ * Parse every data row of ss output. Returns raw rows (not filtered to
+ * listeners). Layouts handled:
+ *   Netid State Recv-Q Send-Q Local Peer [Process]   `ss -H -tulpn`
+ *   State Recv-Q Send-Q Local Peer [Process]         `ss -H -tn`
+ *   Recv-Q Send-Q Local Peer [Process]               `ss -H -tn state established`
+ * (single-protocol output omits Netid, and a state filter also omits State).
+ * `opts.defaultProto` / `opts.defaultState` fill those columns when absent.
  */
-function parseSsRows(text) {
+function parseSsRows(text, opts = {}) {
   const rows = [];
   if (typeof text !== 'string' || text === '') return rows;
+  const defaultProto = opts.defaultProto === 'udp' || opts.defaultProto === 'tcp' ? opts.defaultProto : null;
+  const defaultState = opts.defaultState ? String(opts.defaultState).toUpperCase() : null;
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
+    let netid;
+    let state;
+    let localTok;
+    let peerTok;
+    let procField = '';
     // Netid State Recv-Q Send-Q Local Peer [Process]
-    const m = /^(\S+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
-    if (!m) continue;
-    const netid = m[1].toLowerCase();
+    let m = /^(\S+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
+    if (m && /^(tcp|udp)6?$/i.test(m[1])) {
+      netid = m[1].toLowerCase();
+      state = m[2].toUpperCase();
+      localTok = m[5];
+      peerTok = m[6];
+      procField = m[7] || '';
+    } else {
+      // State Recv-Q Send-Q Local Peer [Process] (no Netid column)
+      m = /^(\S+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
+      if (m && !/^\d+$/.test(m[1])) {
+        state = m[1].toUpperCase();
+        localTok = m[4];
+        peerTok = m[5];
+        procField = m[6] || '';
+      } else {
+        // Recv-Q Send-Q Local Peer [Process] (state-filtered output)
+        m = /^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
+        if (!m) continue;
+        state = defaultState;
+        localTok = m[3];
+        peerTok = m[4];
+        procField = m[5] || '';
+      }
+      if (!defaultProto) continue; // no Netid column and no protocol given: skip
+      netid = defaultProto;
+    }
     const proto = normalizeProto(netid);
-    if (!proto) continue; // header ("Netid ...") or non tcp/udp (raw, packet, ...)
-    if (!/^(tcp|udp)6?$/.test(netid)) continue;
+    if (!proto) continue;
 
     // Anything after the peer column is the process field; names could
     // contain spaces, so keep the whole tail.
-    const state = m[2].toUpperCase();
-    const local = splitAddrPort(m[5]);
-    const peer = splitAddrPort(m[6]);
-    const procField = m[7] || '';
+    if (!state) state = defaultState || '';
+    const local = splitAddrPort(localTok);
+    const peer = splitAddrPort(peerTok);
     let process = null;
     let pid = null;
     const pm = /\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*pid=(\d+)/.exec(procField);
@@ -204,13 +284,21 @@ function parseSsRows(text) {
 function isListeningState(proto, state) {
   const s = String(state || '').toUpperCase();
   if (proto === 'tcp') return s === 'LISTEN';
-  if (proto === 'udp') return s === 'UNCONN' || s === '';
+  if (proto === 'udp') return s === 'UNCONN' || s === 'LISTEN' || s === '';
   return false;
+}
+
+function formatPortAddr(addr, family) {
+  if (family === 'ipv6' && addr.includes(':') && !(addr.startsWith('[') && addr.endsWith(']'))) {
+    return `[${addr}]`;
+  }
+  return addr;
 }
 
 /**
  * Dedupe by proto+family+addr+port (first wins) and sort by port asc, then
- * addr asc, then proto, then family.
+ * addr asc, then proto, then family. IPv6 addresses are kept in brackets
+ * ("[::]", "[fe80::1]") so "addr:port" evidence reads correctly everywhere.
  */
 function finalizePorts(ports) {
   const seen = new Set();
@@ -219,8 +307,9 @@ function finalizePorts(ports) {
     if (!p || typeof p !== 'object') continue;
     if (p.proto !== 'tcp' && p.proto !== 'udp') continue;
     if (!Number.isInteger(p.port) || p.port < 0 || p.port > 65535) continue;
-    const addr = normalizeAddr(p.addr);
-    const family = p.family === 'ipv6' || p.family === 'ipv4' ? p.family : familyOf('', addr);
+    const bareAddr = normalizeAddr(p.addr);
+    const family = p.family === 'ipv6' || p.family === 'ipv4' ? p.family : familyOf('', bareAddr);
+    const addr = formatPortAddr(bareAddr, family);
     const key = `${p.proto}|${family}|${addr}|${p.port}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -266,11 +355,14 @@ function parseSs(text) {
 }
 
 /**
- * Connection rows from `ss -H -tn state established` (every row already has
- * a remote peer).
+ * Connection rows from `ss -H -tn state established`. The state filter makes
+ * ss drop both the Netid and State columns, so rows normally look like
+ * "0 0 10.0.0.5:22 10.0.0.9:51234"; rows that still carry a state or netid
+ * column are accepted too.
  */
 function parseSsConnections(text) {
-  return parseSsRows(text).filter((r) => r.remoteAddr !== '' || r.remotePort !== null);
+  return parseSsRows(text, { defaultProto: 'tcp', defaultState: 'ESTAB' })
+    .filter((r) => r.remoteAddr !== '' || r.remotePort !== null);
 }
 
 function isWildcardEndpoint(addr, port) {
@@ -295,8 +387,9 @@ function summarizeConnections(rows) {
   for (const r of list) {
     if (r.proto === 'tcp') tcp += 1;
     else if (r.proto === 'udp') udp += 1;
-    const state = r.state ? String(r.state) : null;
-    if (state === 'ESTABLISHED' || state === 'ESTAB') established += 1;
+    const rawState = r.state ? String(r.state).toUpperCase() : null;
+    const state = rawState === 'ESTAB' ? 'ESTABLISHED' : rawState;
+    if (state === 'ESTABLISHED') established += 1;
     const remoteAddr = normalizeAddr(r.remoteAddr);
     const remotePort = Number.isInteger(r.remotePort) ? r.remotePort : null;
     const key = `${remoteAddr}|${remotePort === null ? '' : remotePort}`;
@@ -356,6 +449,8 @@ function cleanState(token) {
 function parseNetstatWindows(lines) {
   const ports = [];
   const connRows = [];
+  let tcpAll = 0;
+  let udpAll = 0;
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -381,10 +476,17 @@ function parseNetstatWindows(lines) {
       if (tokens.length >= 5 && !/^\d+$/.test(tokens[4])) continue;
     }
     const family = familyOf('', local.addr);
+    if (proto === 'tcp') tcpAll += 1;
+    else udpAll += 1;
     const remoteIsWild = isWildcardEndpoint(foreign.addr, foreign.port) ||
       foreignTok === '*:*' || foreignTok === '0.0.0.0:0' || foreignTok === '[::]:0';
+    // A TCP row whose peer is wildcard:0 is a listener even when the state
+    // word is localized. UDP rows listen only while their peer stays wildcard;
+    // a concrete peer means a connected UDP socket (counted, not a port).
     const listening =
-      proto === 'tcp' ? state === 'LISTENING' || state === 'LISTEN' : remoteIsWild || state === null;
+      proto === 'tcp'
+        ? state === 'LISTENING' || state === 'LISTEN' || remoteIsWild
+        : remoteIsWild || state === 'UNCONN' || state === 'LISTEN';
     const localPortOk = local.port !== null && local.port !== 0;
 
     if (listening) {
@@ -411,12 +513,14 @@ function parseNetstatWindows(lines) {
       });
     }
   }
-  return { ports, connRows };
+  return { ports, connRows, tcpAll, udpAll };
 }
 
 function parseNetstatUnix(lines) {
   const ports = [];
   const connRows = [];
+  let tcpAll = 0;
+  let udpAll = 0;
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -446,6 +550,8 @@ function parseNetstatUnix(lines) {
       }
     }
     const family = v6Hint || local.addr.includes(':') ? 'ipv6' : 'ipv4';
+    if (proto === 'tcp') tcpAll += 1;
+    else udpAll += 1;
     const remoteIsWild = isWildcardEndpoint(foreign.addr, foreign.port);
     const localPortOk = local.port !== null && local.port !== 0;
 
@@ -485,7 +591,7 @@ function parseNetstatUnix(lines) {
       }
     }
   }
-  return { ports, connRows };
+  return { ports, connRows, tcpAll, udpAll };
 }
 
 /**
@@ -493,7 +599,9 @@ function parseNetstatUnix(lines) {
  *   win32: `netstat -ano`  (Proto Local Foreign State PID, UDP rows have no state)
  *   other: `netstat -an`   (Proto Recv-Q Send-Q Local Foreign [State] [PID/Program])
  * Returns { ports, connections } where ports are deduped/sorted and
- * connections is the summarized count object.
+ * connections is the summarized count object. tcp/udp/total count every
+ * socket row (listeners included, like the Linux ss path); established and
+ * top are derived from non-listening rows with a real remote peer.
  */
 function parseNetstat(text, opts = {}) {
   const platform = opts && opts.platform ? String(opts.platform) : '';
@@ -507,7 +615,11 @@ function parseNetstat(text, opts = {}) {
   }
   const parsed = windows ? parseNetstatWindows(lines) : parseNetstatUnix(lines);
   const ports = finalizePorts(parsed.ports);
-  return { ports, connections: summarizeConnections(parsed.connRows) };
+  const summary = summarizeConnections(parsed.connRows);
+  summary.tcp = parsed.tcpAll;
+  summary.udp = parsed.udpAll;
+  summary.total = parsed.tcpAll + parsed.udpAll;
+  return { ports, connections: summary };
 }
 
 /**

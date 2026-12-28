@@ -207,7 +207,7 @@ function createNetworkCollector(opts = {}) {
         totalByIface[iface.name] = { rxBytes: iface.rxBytes, txBytes: iface.txBytes };
       }
     }
-    return { interfaces: list, totalByIface };
+    return { interfaces: list, totalByIface, statsOk: dev !== null };
   }
 
   function collectLinuxSockets() {
@@ -222,8 +222,28 @@ function createNetworkCollector(opts = {}) {
     }
     if (ssOk) {
       try {
+        // `ss -H -tn state established` rows carry no state column (the filter
+        // implies ESTAB); parseSsConnections fills state "ESTAB".
         const rows = parseSsConnections(execText('ss', SS_ESTABLISHED_ARGS.slice(), SS_TIMEOUT_MS));
-        connections = sanitizeConnections(summarizeConnections(rows));
+        const summary = summarizeConnections(rows);
+        // The established query only sees live TCP peers; listener sockets
+        // come from -tulpn. Count them together so tcp/udp/total mirror what
+        // the netstat path reports: tcp = established + TCP listeners,
+        // udp = bound UDP sockets, total = tcp + udp.
+        let tcpListeners = 0;
+        let udpSockets = 0;
+        for (const p of ports) {
+          if (p.proto === 'tcp') tcpListeners += 1;
+          else if (p.proto === 'udp') udpSockets += 1;
+        }
+        const tcp = summary.established + tcpListeners;
+        connections = sanitizeConnections({
+          tcp,
+          udp: udpSockets,
+          established: summary.established,
+          total: tcp + udpSockets,
+          top: summary.top,
+        });
       } catch {
         connections = emptyConnections();
       }
@@ -265,7 +285,11 @@ function createNetworkCollector(opts = {}) {
     try {
       const ifaceResult = collectInterfaces(nowMs, prev);
       result.interfaces = ifaceResult.interfaces;
-      lastSample = { at: nowMs, totalByIface: ifaceResult.totalByIface };
+      // A transient /proc/net/dev failure must not clobber the rate baseline:
+      // keep the last good sample so the next good read measures over the
+      // whole window instead of losing a tick of rates.
+      const keepBaseline = platform === 'linux' && !ifaceResult.statsOk && lastSample !== null;
+      if (!keepBaseline) lastSample = { at: nowMs, totalByIface: ifaceResult.totalByIface };
     } catch {
       result.interfaces = [];
     }
