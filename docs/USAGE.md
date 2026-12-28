@@ -135,7 +135,7 @@ To choose your own token, use a long random value without shell-special characte
 node mothlight.js --host 0.0.0.0 --token "$(openssl rand -hex 16)"
 ```
 
-or keep it out of the process list with `MOTHLIGHT_TOKEN`. When a token is set, it is required even on loopback.
+or keep it out of the process list with `MOTHLIGHT_TOKEN`. When a token is set, it is required even on loopback. A token you supply yourself is never echoed: the banner shows the plain URL and a reminder that a token is required. Only a token mothlight generated for you is printed, once, so you can open the page.
 
 How the token is accepted, once, when you open the page:
 
@@ -147,6 +147,7 @@ Anyone who can open the page sees log lines, process names and database table na
 
 - No TLS is built in. Do not leave `--host 0.0.0.0` on an untrusted network without a TLS reverse proxy or a firewall in front of it.
 - There is no CORS support: the page must be served from the same origin that serves the API.
+- In token-less loopback mode (the default), requests whose `Host` header names anything other than `localhost`, a `*.localhost` name, a `127.x.x.x` address, `[::1]`, the bound address or this machine's hostname are refused with `403`. That closes the DNS-rebinding door on a browser running on the same machine. Once a token is configured, the token is the gate and this check does not apply.
 
 ## SSH tunnel
 
@@ -211,7 +212,7 @@ Whichever route you choose, put the proxy in front of mothlight rather than besi
 mothlight needs no special privileges and never needs root to run.
 
 - **Logs:** read access to each file you pass with `--logs` (or to the default ones it picks up). On Debian and Ubuntu, `/var/log/nginx` is often readable only by `www-data` and group `adm`; either run mothlight as a user in the right group, add a small group-readable ACL, or run `--logs` against files you can read.
-- **Databases:** read access to the SQLite file and to its directory, so the sibling `-wal` and `-shm` files can be read when the database is in WAL mode. No write permission is needed; the file is always opened read-only, and if it cannot be opened that way the database is listed as unavailable with the reason rather than opened writable. One honest detail: for a WAL-mode database, SQLite itself can create or rebuild the `-wal` and `-shm` sidecars when the directory is writable. The database file is never changed. On a read-only mount, the database opens from existing, readable sidecars when it can; otherwise it is reported as unavailable.
+- **Databases:** read access to the SQLite file and to its directory, so the sibling `-wal` and `-shm` files can be read when the database is in WAL mode. No write permission is needed. On Node.js 22.5 and newer the file is opened with `{ readOnly: true }`; if a runtime rejects that option, the connection is switched to `PRAGMA query_only = ON` before anything is read, and no write statement is ever issued. A file that is missing, locked or unreadable is listed as unavailable with the reason. One honest detail: for a WAL-mode database, SQLite itself can create or rebuild the `-wal` and `-shm` sidecars when the directory is writable. The database file is never changed. On a read-only mount, the database opens from existing, readable sidecars when it can; otherwise it is reported as unavailable.
 - **Listening sockets:** on Linux, `ss -tulpn` shows which process owns a socket only when your user can see that process's file descriptors. As an unprivileged user you will see every port, but the process name may be missing for sockets owned by other users; running as root fills those in. Addresses and ports are always shown.
 - **Processes:** `ps` shows the command lines of other users' processes on most systems; on hardened setups with `hidepid` you will only see your own. That is the system's rule, and mothlight reports what it is given.
 - **Nothing else:** no writing to disk, no outbound connections, no systemd or Docker socket access, no kernel modules, no extra capabilities.
@@ -336,9 +337,9 @@ The page uses these, and they are handy from scripts. All of them are same-origi
 | `GET /api/snapshot` | The latest snapshot: `meta`, `system`, `network`, `processes`, `logs`, `dbs`, `insights`, `history`, `errors`. |
 | `GET /api/insights` | `{ "insights": [ ... ] }`, the current observations, sorted by severity then id. |
 | `GET /api/logs` | `{ "lines": [ ... ], "total": n }`, newest last. Query: `limit` (default 300, max 2000), `level` (exact: `error`, `warn`, `info`, `debug`, `plain`), `source` (exact source id), `q` (case-insensitive substring of the text). |
-| `GET /api/stream` | Server-Sent Events. On connect: the last few hundred log lines as `event: logs`, then `event: snapshot`; then a `logs` event whenever new lines arrive and a `snapshot` event every tick. `: ping` comments keep the connection alive. |
+| `GET /api/stream` | Server-Sent Events. On connect: the last few hundred log lines as `event: logs`, then `event: snapshot`; then a `logs` event whenever new lines arrive and a `snapshot` event every tick. `: ping` comments keep the connection alive. At most 24 live streams are served at once; the next one gets `503` with `Retry-After: 5`. |
 
-Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, a restrictive `Permissions-Policy` and a Content-Security-Policy that allows only the page's own assets. There are no CORS headers, no directory listing and no file serving beyond the page's own bundled assets.
+The server accepts at most 256 open connections, with a 20-second header timeout and a 30-second request timeout. Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, a restrictive `Permissions-Policy` and a Content-Security-Policy that allows only the page's own assets. There are no CORS headers, no directory listing and no file serving beyond the page's own bundled assets.
 
 ## Exit codes
 

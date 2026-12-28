@@ -4,13 +4,13 @@ Short, honest answers. If something here turns out to be wrong, open an issue an
 
 ### Is it safe to expose mothlight to the internet?
 
-Not directly, no. By default it listens only on `127.0.0.1:4280`, so nothing outside the machine can reach it. If you bind another address (`--host 0.0.0.0`, for example), a token is required: your own with `--token` or `MOTHLIGHT_TOKEN`, or one mothlight creates and prints in the startup banner. The token is checked on every request.
+Not directly, no. By default it listens only on `127.0.0.1:4280`, so nothing outside the machine can reach it. If you bind another address (`--host 0.0.0.0`, for example), a token is required: your own with `--token` or `MOTHLIGHT_TOKEN`, or one mothlight creates and prints in the startup banner. The token is checked on every request, and a token you supply is never printed back. In the default token-less loopback mode, requests whose `Host` header is not a loopback name or this machine's hostname get a `403`, so a web page on the same machine cannot reach mothlight through a rebound DNS name.
 
 What mothlight does **not** have is TLS. The page and the token travel as plain HTTP. So on any network you do not fully trust, do one of two things: keep the loopback bind and reach it through an SSH tunnel (`ssh -L 4280:127.0.0.1:4280 you@server`), or bind with a token and put a TLS reverse proxy in front of it. Both setups are written out in [USAGE.md](USAGE.md#remote-mode). And remember that anyone who gets in sees your logs, process names and database table names, so guard it like any other window into production.
 
 ### Does it write anything to my server?
 
-No. mothlight reads and shows. It never writes to your log files, never writes to your databases (SQLite files are opened read-only), never edits configuration, never restarts a process and never creates files of its own on disk. There is no cache directory, no state file and no config file. The one thing it stores is a cookie in your own browser (`ml_token`), and only when you use a token.
+No. mothlight reads and shows. It never writes to your log files, never writes to your databases (SQLite files are opened read-only, or switched to `PRAGMA query_only = ON` before any read on a runtime that lacks the read-only option), never edits configuration, never restarts a process and never creates files of its own on disk. There is no cache directory, no state file and no config file. The one thing it stores is a cookie in your own browser (`ml_token`), and only when you use a token.
 
 One SQLite detail worth knowing: when mothlight opens a WAL-mode database, SQLite itself may create or rebuild the `-wal` and `-shm` sidecar files next to it, if the directory is writable. That is how SQLite opens a WAL database read-only; the database file's contents are never changed. On a directory that cannot be written to, the database opens from its existing sidecars if they are readable, and otherwise is reported as unavailable rather than opened writable.
 

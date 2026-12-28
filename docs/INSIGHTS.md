@@ -119,7 +119,7 @@ The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are
 
 **Fires when:** a file passed with `--db` comes back `ok: false` (`notice`). Each unreadable database gets its own observation, with id `sqlite-error-<name>` using the file's base name. The detail names the path and the error reported by the database layer, and the evidence is the path itself.
 
-**What it means:** mothlight could not inspect that file. Common reasons: the path is wrong, the user running mothlight lacks read permission, the file is not a SQLite database, or it is locked in a way that blocks even a read-only open. mothlight never creates a missing file and never opens one writable as a fallback.
+**What it means:** mothlight could not inspect that file. Common reasons: the path is wrong, the user running mothlight lacks read permission, the file is not a SQLite database, or it is locked in a way that blocks even a read-only open. mothlight never creates a missing file and never runs a write against a database: on Node.js 22.5 and newer the file is opened with `{ readOnly: true }`, and a runtime that rejects that option is switched to `PRAGMA query_only = ON` before anything is read.
 
 **What to do:** check the path and the permissions from [Permissions](USAGE.md#permissions), and try reading the file as the same user with a tool like `sqlite3`. If the file lives in a directory mothlight cannot enter, it will report this error too.
 
