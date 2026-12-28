@@ -720,6 +720,22 @@ pre {
   color: var(--muted);
 }
 
+/* rail colophon: a quiet notebook line under the index so the tall sidebar
+   reads as part of the logbook rather than empty space */
+.nav::after {
+  content: "Read-only by design.\A The lamp stays on.";
+  white-space: pre-line;
+  margin-top: 4px;
+  padding: 14px 10px 2px 12px;
+  border-top: 1px solid var(--hairline-soft);
+  border-left: 2px solid var(--amber-line);
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
 .nav-list {
   list-style: none;
   margin: 0;
@@ -1195,7 +1211,27 @@ pre {
   border: 1px solid var(--hairline);
   border-left: 3px solid var(--sev);
   border-radius: var(--radius-sm);
-  box-shadow: none;
+  box-shadow: inset 0 1px 0 rgba(236, 230, 218, 0.035);
+  transition: border-color 0.18s var(--ease), background-color 0.18s var(--ease),
+    box-shadow 0.18s var(--ease);
+}
+
+/* hovering an observation warms its frame while the severity edge stays put */
+.insight-card:hover {
+  border-top-color: var(--edge-hover);
+  border-right-color: var(--edge-hover);
+  border-bottom-color: var(--edge-hover);
+  border-left-color: var(--sev);
+  box-shadow: inset 0 1px 0 rgba(236, 230, 218, 0.05), 0 1px 0 rgba(14, 17, 22, 0.5);
+}
+
+.insight-evidence li {
+  transition: border-color 0.16s var(--ease), color 0.16s var(--ease);
+}
+
+.insight-card:hover .insight-evidence li {
+  border-color: #2B3644;
+  color: #AEB7C3;
 }
 
 .insight-warn .insight-card,
@@ -2193,6 +2229,27 @@ pre {
   border-radius: var(--radius);
 }
 
+/* the stream keeps its own scrollbar in the same quiet slate as the thumb */
+.log-list::-webkit-scrollbar {
+  width: 12px;
+}
+
+.log-list::-webkit-scrollbar-track {
+  background: var(--ink);
+}
+
+.log-list::-webkit-scrollbar-thumb {
+  background: #3B4757;
+  border: 3px solid var(--ink);
+  background-clip: content-box;
+}
+
+.log-list::-webkit-scrollbar-thumb:hover {
+  background: #4B5A6E;
+  border: 3px solid var(--ink);
+  background-clip: content-box;
+}
+
 .log-row {
   display: grid;
   grid-template-columns: 86px 64px minmax(84px, 150px) minmax(0, 1fr);
@@ -2615,6 +2672,11 @@ pre {
     letter-spacing: 0.16em;
   }
 
+  /* the narrow rail has no room for a colophon */
+  .nav::after {
+    display: none;
+  }
+
   .nav-link {
     flex-direction: column;
     justify-content: center;
@@ -2875,7 +2937,8 @@ pre {
     padding: 0;
   }
 
-  .nav::before {
+  .nav::before,
+  .nav::after {
     display: none;
   }
 
@@ -3235,6 +3298,26 @@ pre {
 
   .updated::before {
     display: none;
+  }
+
+  /* at 320–360 px the four buffered-total pills tighten just enough to share
+     one ledger row instead of orphaning TOTAL below ERRORS WARNS INFO */
+  .log-counts {
+    gap: 4px;
+  }
+
+  .count-pill {
+    gap: 5px;
+    padding: 5px 6px;
+  }
+
+  .count-label {
+    font-size: 9px;
+    letter-spacing: 0.07em;
+  }
+
+  .count-num {
+    font-size: 12px;
   }
 
   #btn-pause {
