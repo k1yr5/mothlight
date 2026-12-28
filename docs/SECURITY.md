@@ -23,7 +23,8 @@ contact channel without including any vulnerability details.
 In scope — security problems in mothlight's own code (the single-file `mothlight.js` bundle and
 `src/`):
 
-- bypassing the token gate, cookie handling or the loopback/remote bind rule;
+- bypassing the token gate, cookie handling, the loopback/remote bind rule or the token-less `Host`
+  allowlist (the DNS-rebinding guard);
 - cross-site scripting, HTML injection, open redirect, header injection or clickjacking in the
   page or the 401 token page;
 - command injection or path traversal triggered through HTTP requests;
@@ -84,7 +85,7 @@ read-only data access. If you change the defaults, keep these in mind:
   banner, including `?token=...`), or pass `MOTHLIGHT_TOKEN` from the environment or a file only your
   service user can read (mode `0600`) — a token supplied that way is never echoed back. Avoid
   `--token` on the command line: other local users can see it in `ps`. The banner for a
-  self-generated token includes the full URL, so it also lands in terminal scrollback, the systemd
+  startup-created token includes the full URL, so it also lands in terminal scrollback, the systemd
   journal and container logs — treat those as secret, or read the token from the environment file
   and skip the journal. The variable is spelled `MOTHLIGHT_TOKEN` exactly (environment names are
   case-sensitive).
@@ -93,21 +94,29 @@ read-only data access. If you change the defaults, keep these in mind:
   with a new token; that invalidates all cookies.
 - **Reverse proxies:** a proxy in front of a loopback bind exposes mothlight to everyone who can
   reach the proxy. Always set a token when proxying, redact `?token=` from proxy access logs, and
-  forward `X-Mothlight-Token` or rely on the cookie. Do not cache responses.
+  forward `X-Mothlight-Token` or rely on the cookie. Do not cache responses. The `ml_token` cookie
+  is HttpOnly and SameSite=Strict but has no `Secure` flag (mothlight does not know whether TLS
+  terminates in front of it), so keep the backend on loopback and terminate TLS at the proxy or
+  tunnel whenever the network is not trusted.
 - **DNS rebinding:** in no-token loopback mode the server only answers requests whose `Host` header
   names `localhost`, a `*.localhost` name, a `127.x.x.x` address, `[::1]`, the bind address or this
   machine's hostname; anything else (including a missing `Host`) gets `403`, which stops a page that
   rebinds its own domain to `127.0.0.1`. A reverse proxy in front of a token-less loopback bind must
   forward a loopback `Host` header. When a token is set, the token is the gate and the `Host` check
   does not apply, so set a token on shared machines or browsers you do not fully trust.
+- **Read-only data access:** logs are opened read-only from their current end. SQLite files are
+  opened with `{ readOnly: true }`; on a runtime that rejects that option the collector falls back
+  to a SQLite `mode=ro` URI instead of a read-write handle, and a database that cannot be opened
+  read-only is reported as an error. Error text is capped and stripped of directory paths. Row
+  counts are exact `COUNT(*)` queries run every sample; on large or slow databases they delay every
+  tick.
 - **What not to expose:** mothlight shows log lines and process arguments as-is. Do not point it
   at logs or processes whose contents you would not show to every viewer of the page.
-- **Keep watched logs and databases modest:** each poll reads at most 1 MiB of new log bytes (a
-  larger burst keeps only its last 64 KB, and a line without a newline is capped at 64 KiB before
-  extra bytes are dropped until the newline), but a log that grows by 1 MiB every sample still
-  costs that much parsing on every tick, so rotate and size-limit the files you follow. Row counts
-  for SQLite are exact `COUNT(*)` queries run every sample; on very large or slow disks they delay
-  every tick.
+- **Keep watched logs modest:** each poll reads at most 1 MiB of new log bytes (a larger burst
+  keeps only its last 64 KB, and a line without a newline is capped at 64 KiB before extra bytes
+  are dropped until the newline), and every line is cut to 4000 characters on ingest, but a log
+  that grows by 1 MiB every sample still costs that much parsing on every tick, so rotate and
+  size-limit the files you follow.
 - **Container images / packages:** never bake a token into an image or unit file; pass it at run
   time through the environment. If you put `MOTHLIGHT_TOKEN` in a `.env` file next to
   `docker-compose.yml`, keep it out of version control: `.gitignore` ignores `.env` and `.env.*`,
