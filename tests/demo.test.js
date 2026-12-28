@@ -219,6 +219,15 @@ test("60 ticks: tick 0 first, every value stays realistic, logs and counters acc
       assert.ok(Number.isInteger(line.id) && line.id > prevId, "line ids strictly increase");
       prevId = line.id;
       assert.ok(isIso(line.at), "line at is ISO");
+      if (t === 0) {
+        assert.ok(Date.parse(line.at) < FIXED_NOW, "backlog line sits before the run starts");
+      } else {
+        const atMs = Date.parse(line.at);
+        assert.ok(
+          atMs > FIXED_NOW + (t - 1) * intervalMs && atMs <= FIXED_NOW + t * intervalMs,
+          `tick ${t} line at ${line.at} lies inside its sampling interval`
+        );
+      }
       assert.ok(LEVELS.has(line.level), "valid level " + line.level);
       assert.ok(sourceIds.includes(line.source), "line source is a source id");
       assert.equal(line.sourceName, line.source);
@@ -364,9 +373,18 @@ test("tick contract: sqlite before logs still shares the snapshot tick, and logs
     assert.equal(system.uptimeSec, 86400 * 9 + t, "system on tick " + t);
     assert.equal(sqlite.dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352 + t, "sqlite on tick " + t);
     assert.equal(demo.sqlite.collect().dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352 + t, "sqlite stays on tick " + t);
-    // The closing line of tick t sits at base + t*interval + interval; tick 0's backlog ends before base.
+    // The closing line of tick t sits inside (base + (t-1)*interval, base + t*interval],
+    // the interval that ends at the tick-t snapshot; tick 0's backlog ends before base.
     if (t === 0) assert.equal(logs.newLines.length, 40);
-    else assert.ok(logs.newLines.every((l) => Date.parse(l.at) > FIXED_NOW + (t - 1) * 1000), "tick " + t + " lines are timestamped in its interval");
+    else {
+      assert.ok(
+        logs.newLines.every((l) => {
+          const ms = Date.parse(l.at);
+          return ms > FIXED_NOW + (t - 1) * 1000 && ms <= FIXED_NOW + t * 1000;
+        }),
+        "tick " + t + " lines are timestamped in its interval"
+      );
+    }
     assert.ok(network.interfaces.length === 2 && processes.length === 12);
   }
   // Two logs.collect() calls in a row each advance the clock by one tick.

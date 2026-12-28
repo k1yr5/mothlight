@@ -70,8 +70,12 @@ and `ms` (12–180), including `sqlite busy, retrying (1)` warnings and
 
 Line ids increase monotonically, levels are one of `info`, `warn`, `error` and `debug`, and
 each source's `lineCount`, `warnCount`, `errorCount` and `lastAt` reflect everything
-delivered so far. Line text uses a fixed simulated clock so two runs produce identical
-messages; the `at` and `lastAt` fields use the run's own base time.
+delivered so far. The 40 backlog lines are timestamped in the few minutes before the run
+starts; the 2–6 new lines returned for tick `t` (t ≥ 1) fall between `base + (t-1) ×
+interval` and `base + t × interval`, the interval that ends at the tick-`t` snapshot, so a
+line is never dated later than the sample that reports it. Line text uses a fixed simulated
+clock so two runs produce identical messages; the `at` and `lastAt` fields use the run's own
+base time.
 
 **Network.** `eth0` has `10.0.0.24` and a `fe80::` link-local address; `lo` has the loopback
 addresses. Receive rates are 40–900 KB/s with a 4–12 MB/s spike around ticks 16–18, and
@@ -108,7 +112,9 @@ next `logs.collect()`, or a call to any other component, starts the following ti
 snapshot is therefore tick 0 for all five components, and later snapshots move forward
 together: for example, /var usage, orders row count, WAL size, node CPU and the log batch in
 one snapshot all correspond to the same tick. Calling `sqlite.collect()` before `logs.collect()`
-in a snapshot is fine too: both see the same tick.
+in a snapshot is fine too: both see the same tick. Log lines delivered for tick `t` (t ≥ 1)
+are timestamped inside `(base + (t-1) × interval, base + t × interval]`, the interval that
+tick `t`'s sample covers; the 40-line tick-0 backlog is timestamped just before `base`.
 
 ## Notes for tests
 
