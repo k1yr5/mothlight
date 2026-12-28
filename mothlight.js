@@ -2816,8 +2816,10 @@ function createDemo(options = {}) {
     const raw = [];
     for (let i = 0; i < total; i++) {
       const spec = specs[i];
+      // Tick t's batch covers the interval that ends at the tick-t snapshot
+      // (base + (t-1)*interval, base + t*interval], so lines never sit in the future.
       const within = Math.round(((i + 1) * intervalMs) / (total + 1));
-      const offsetMs = t * intervalMs + within;
+      const offsetMs = (t - 1) * intervalMs + within;
       const at = iso(baseMs + offsetMs);
       const textMs = TEXT_EPOCH_MS + offsetMs;
       if (spec.type === "nginx-error") {
