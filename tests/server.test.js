@@ -2084,3 +2084,208 @@ test("SSE: one tick with 500 new log lines broadcasts only the newest 400, while
     assert.equal(demoMod.createDemo, realCreateDemo, "the demo factory is restored");
   }
 });
+
+// ---------------------------------------------------------------------------
+// log ring overflow (docs/SPEC.md §8: limit max 2000, initial SSE frame newest 400)
+// ---------------------------------------------------------------------------
+
+test("log ring: ticks totalling >2000 lines keep only the newest 2000, evict old sources, and later ticks continue the id sequence", DEMO, async () => {
+  const demoMod = require("../src/demo.js");
+  const { createMothlight } = require("../src/server.js");
+  const realCreateDemo = demoMod.createDemo;
+  assert.equal(typeof realCreateDemo, "function", "src/demo.js exports createDemo");
+  const FLOOD_TICKS = 5;
+  const BURST = 500;
+  const SPARE = 1;
+  let logsCalls = 0;
+  const realCounts = []; // real demo lines contributed per flood tick
+  const floodTexts = []; // every synthetic flood text in production order
+  const produced = []; // every line text the runtime received, in production order (backlog included)
+  let spareRealCount = 0;
+
+  const makeLines = (n, source, sourceName, level, text, hour) =>
+    Array.from({ length: n }, (_, k) => {
+      const i = k + 1;
+      return {
+        at: new Date(Date.UTC(2026, 0, 17, hour, 0, 0) + i * 1000).toISOString(),
+        source,
+        sourceName,
+        level,
+        text: text(i),
+      };
+    });
+
+  // Calls 2..6 each add 500 synthetic lines (`flood-N`), call 7 adds a single `after` line.
+  demoMod.createDemo = (opts) => {
+    const d = realCreateDemo(opts);
+    const realLogs = d.logs;
+    d.logs = {
+      collect() {
+        logsCalls += 1;
+        const out = realLogs.collect();
+        const sources = out && Array.isArray(out.sources) ? out.sources : [];
+        const realLines = (out && Array.isArray(out.newLines) ? out.newLines : []).map(({ id, ...rest }) => rest);
+        for (const line of realLines) produced.push(line.text);
+        if (logsCalls < 2) return out;
+        if (logsCalls <= 1 + FLOOD_TICKS) {
+          const tick = logsCalls - 1;
+          realCounts.push(realLines.length);
+          const texts = Array.from({ length: BURST }, (_, i) => `flood ${tick} line ${String(i + 1).padStart(3, "0")}`);
+          floodTexts.push(...texts);
+          produced.push(...texts);
+          const burst = makeLines(BURST, `flood-${tick}`, `flood-${tick}.log`, "info", (i) => texts[i - 1], tick);
+          return { sources, newLines: realLines.concat(burst) };
+        }
+        spareRealCount = realLines.length;
+        const after = makeLines(SPARE, "after", "after.log", "warn", (i) => `after line ${i}`, 9);
+        produced.push(...after.map((l) => l.text));
+        return { sources, newLines: realLines.concat(after) };
+      },
+    };
+    return d;
+  };
+
+  let srv = null;
+  let sse = null;
+  try {
+    // 60 s interval: start() takes the backlog tick, every other tick below is manual.
+    srv = await startServer({ intervalMs: 60000, history: 30 });
+    assert.equal(logsCalls, 1, "start() ran the demo logs collect exactly once");
+    const backlogTotal = (await httpGet(srv.base + "/api/logs?limit=2000")).json.total;
+    assert.ok(backlogTotal >= 1 && backlogTotal <= 400, `demo backlog is under 400 lines (got ${backlogTotal})`);
+
+    for (let tick = 1; tick <= FLOOD_TICKS; tick++) {
+      await srv.app.tickNow();
+    }
+    assert.equal(logsCalls, 1 + FLOOD_TICKS, "one manual tick per flood burst");
+    for (const n of realCounts) assert.ok(n >= 2 && n <= 6, `demo contributed 2..6 real lines per tick (got ${n})`);
+    const realTotal = backlogTotal + realCounts.reduce((a, b) => a + b, 0);
+    assert.ok(realTotal < BURST, `assumption: backlog + real lines < 500 (got ${realTotal})`);
+    const lastId = realTotal + FLOOD_TICKS * BURST;
+    assert.equal(floodTexts.length, FLOOD_TICKS * BURST, "2500 synthetic flood lines were produced");
+
+    // ---- the ring holds exactly the newest 2000 lines produced (real demo lines interleaved)
+    assert.ok(produced.length > 2000, `more than 2000 lines were produced (got ${produced.length})`);
+    assert.equal(produced.length, realTotal + FLOOD_TICKS * BURST, "produced count = backlog + real lines + flood lines");
+    const expected = produced.slice(-2000);
+    assert.ok(expected[0].startsWith("flood 2 "), `oldest surviving line is a partially retained flood-2 line (got "${expected[0]}")`);
+    const dumped = await httpGet(srv.base + "/api/logs?limit=2000");
+    assert.equal(dumped.status, 200);
+    const lines = dumped.json.lines;
+    assert.equal(lines.length, 2000, "buffer is capped at 2000 lines after overflowing it");
+    assert.equal(dumped.json.total, 2000, "total reflects the capped buffer, not the cumulative count");
+    assert.equal(dumped.json.lastId, lastId, "lastId is the newest line ever produced");
+    for (const line of lines) assertLineShape(line);
+    const ids = idsOf(lines);
+    assertIncreasingIds(ids, "overflowed buffer");
+    assert.equal(ids[0], lastId - 1999, "oldest buffered line is exactly 2000 ids behind the newest");
+    assert.equal(ids[ids.length - 1], lastId, "newest buffered line is lastId");
+    for (let i = 0; i < ids.length; i++) assert.equal(ids[i], ids[0] + i, `ids stay contiguous at index ${i}`);
+    assert.deepEqual(lines.map((l) => l.text), expected, "the surviving 2000 lines are the newest 2000 produced, oldest first");
+
+    // ---- default limit trims to the newest 300 of the capped buffer
+    const dflt = await httpGet(srv.base + "/api/logs");
+    assert.equal(dflt.json.lines.length, 300, "default limit is 300");
+    assert.equal(dflt.json.total, 2000, "default response still reports the 2000-line total");
+    assert.equal(dflt.json.lastId, lastId, "default response reports the same lastId");
+    assert.deepEqual(dflt.json.lines.map((l) => l.text), expected.slice(-300), "default limit returns the newest 300");
+    assert.deepEqual(idsOf(dflt.json.lines), ids.slice(-300), "default limit ids are the newest 300 ids");
+
+    // ---- evicted sources are gone; surviving sources are intact or partially intact
+    const flood1 = await httpGet(srv.base + "/api/logs?limit=2000&source=flood-1");
+    assert.deepEqual(flood1.json.lines, [], "flood-1 lines were evicted");
+    assert.equal(flood1.json.total, 0, "flood-1 total is 0");
+    assert.equal(flood1.json.lastId, lastId, "lastId does not depend on the filter");
+    const flood2 = await httpGet(srv.base + "/api/logs?limit=2000&source=flood-2");
+    const expectedFlood2 = expected.filter((t) => t.startsWith("flood 2 "));
+    assert.ok(flood2.json.total > 0 && flood2.json.total < BURST, `flood-2 is only partially retained (kept ${flood2.json.total} of ${BURST})`);
+    assert.equal(flood2.json.lines.length, flood2.json.total, "source filter honors limit=2000");
+    assert.deepEqual(flood2.json.lines.map((l) => l.text), expectedFlood2, "retained flood-2 lines are the newest ones from that tick");
+    for (const tick of [4, 5]) {
+      const full = await httpGet(srv.base + `/api/logs?limit=2000&source=flood-${tick}`);
+      assert.equal(full.json.total, BURST, `flood-${tick} is fully retained`);
+      assert.equal(full.json.lines.length, BURST, `flood-${tick} returns all ${BURST} lines`);
+      assert.deepEqual(full.json.lines.map((l) => l.text), floodTexts.slice((tick - 1) * BURST, tick * BURST), `flood-${tick} lines are complete and in order`);
+      const realUpToTick = backlogTotal + realCounts.slice(0, tick).reduce((a, b) => a + b, 0);
+      const firstFloodId = realUpToTick + (tick - 1) * BURST + 1;
+      assert.deepEqual(idsOf(full.json.lines), Array.from({ length: BURST }, (_, i) => firstFloodId + i), `flood-${tick} ids are contiguous and follow that tick's real lines`);
+    }
+    const evictedText = await httpGet(srv.base + "/api/logs?limit=2000&q=" + encodeURIComponent("flood 1 line 001"));
+    assert.equal(evictedText.json.total, 0, "q search cannot find an evicted line");
+    const keptText = await httpGet(srv.base + "/api/logs?limit=2000&q=" + encodeURIComponent("flood 4 line 250"));
+    assert.equal(keptText.json.total, 1, "q still finds a surviving line");
+    assert.equal(keptText.json.lines[0].text, "flood 4 line 250");
+    const wrongLevel = await httpGet(srv.base + "/api/logs?limit=2000&source=flood-4&level=error");
+    assert.equal(wrongLevel.json.total, 0, "level filter excludes surviving info lines");
+    const rightLevel = await httpGet(srv.base + "/api/logs?limit=2000&source=flood-4&level=info");
+    assert.equal(rightLevel.json.total, BURST, "level filter keeps surviving info lines");
+
+    // ---- a client connecting now gets only the newest 400 buffered lines, then the snapshot
+    sse = await openSse(srv.base + "/api/stream");
+    assert.equal(sse.status, 200);
+    const initialLogs = await waitFor(() => sse.events.find((e) => e.event === "logs"), {
+      timeoutMs: 3000,
+      label: "initial logs frame after ring overflow",
+    });
+    assert.equal(initialLogs.data.lines.length, 400, "initial frame is capped at 400 lines even though the buffer holds 2000");
+    assert.deepEqual(idsOf(initialLogs.data.lines), ids.slice(-400), "initial frame carries the newest 400 buffered ids");
+    assert.deepEqual(initialLogs.data.lines.map((l) => l.text), expected.slice(-400), "initial frame carries the newest 400 buffered texts");
+    const initialSnap = await waitFor(() => sse.events.find((e) => e.event === "snapshot"), {
+      timeoutMs: 3000,
+      label: "snapshot after overflowed backlog",
+    });
+    assertSnapshotShape(initialSnap.data, { demo: true, intervalMs: 60000, history: 30 });
+    assert.deepEqual(
+      sse.events.map((e) => e.event),
+      ["logs", "snapshot"],
+      "only the initial backlog frame and snapshot arrive before any tick"
+    );
+
+    // ---- the next small tick is broadcast whole, ids continue, and the cap drops the oldest lines
+    const afterTick = await srv.app.tickNow();
+    assert.equal(logsCalls, 2 + FLOOD_TICKS, "manual tick ran the small collect");
+    const liveLogs = await waitFor(() => sse.events.filter((e) => e.event === "logs")[1], {
+      timeoutMs: 3000,
+      label: "live logs frame after the overflow",
+    });
+    const fresh = liveLogs.data.lines;
+    assert.equal(fresh.length, spareRealCount + SPARE, "small tick broadcasts all of its new lines");
+    for (const line of fresh) assertLineShape(line);
+    assert.equal(fresh[fresh.length - 1].text, "after line 1", "the synthetic line is the newest");
+    assert.equal(fresh[fresh.length - 1].source, "after", "synthetic line carries its source id");
+    assert.equal(fresh[fresh.length - 1].level, "warn", "synthetic line keeps its level");
+    const freshIds = idsOf(fresh);
+    assertIncreasingIds(freshIds, "small tick frame");
+    assert.equal(freshIds[0], lastId + 1, "ids continue right after the previous lastId");
+    assert.equal(freshIds[freshIds.length - 1], lastId + fresh.length, "frame ends at the new newest id");
+    const freshTexts = fresh.map((l) => l.text);
+    await waitFor(() => sse.events.filter((e) => e.event === "snapshot")[1], {
+      timeoutMs: 3000,
+      label: "snapshot frame after the small tick",
+    });
+    assertSnapshotShape(afterTick, { demo: true, intervalMs: 60000, history: 30 });
+
+    const newLastId = lastId + fresh.length;
+    const afterDump = await httpGet(srv.base + "/api/logs?limit=2000");
+    assert.equal(afterDump.json.lines.length, 2000, "buffer stays capped at 2000 after another push");
+    assert.equal(afterDump.json.total, 2000, "total stays at 2000");
+    assert.equal(afterDump.json.lastId, newLastId, "lastId advanced by the new lines");
+    assert.deepEqual(
+      afterDump.json.lines.map((l) => l.text),
+      expected.slice(fresh.length).concat(freshTexts),
+      "the oldest new lines rotated out of the buffer and the fresh lines were appended"
+    );
+    const afterWarn = await httpGet(srv.base + "/api/logs?limit=2000&source=after&level=warn");
+    assert.equal(afterWarn.json.total, 1, "the fresh warn line is queryable by source and level");
+    assert.equal(afterWarn.json.lines[0].text, "after line 1");
+    assert.equal(afterWarn.json.lines[0].id, newLastId, "the fresh line has the new newest id");
+    const flood1Again = await httpGet(srv.base + "/api/logs?limit=2000&source=flood-1");
+    assert.equal(flood1Again.json.total, 0, "evicted lines never come back");
+    assert.equal(sse.error, null, "stream stayed healthy through the overflow and rollover");
+  } finally {
+    demoMod.createDemo = realCreateDemo;
+    if (sse) sse.close();
+    if (srv) await srv.close();
+    assert.equal(demoMod.createDemo, realCreateDemo, "the demo factory is restored");
+  }
+});
