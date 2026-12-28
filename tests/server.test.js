@@ -1692,3 +1692,138 @@ test("token mode: auth runs before method checks (401 without a token, 405 with 
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// component failure isolation (docs/SPEC.md §5)
+// ---------------------------------------------------------------------------
+
+test("runtime: a failing component keeps its previous data, records a deduped error (max 10) and never crashes the server", DEMO, async () => {
+  const demoMod = require("../src/demo.js");
+  const { createMothlight } = require("../src/server.js");
+  const realCreateDemo = demoMod.createDemo;
+  assert.equal(typeof realCreateDemo, "function", "src/demo.js exports createDemo");
+
+  // Wrap the demo components so network fails with one repeated error and sqlite fails
+  // with a new error message on every tick, while system, processes and logs keep working.
+  let failing = false;
+  let sqliteFailures = 0;
+  let networkAttempts = 0;
+  demoMod.createDemo = (opts) => {
+    const d = realCreateDemo(opts);
+    const realNetwork = d.network;
+    const realSqlite = d.sqlite;
+    d.network = {
+      collect(prev) {
+        networkAttempts += 1;
+        if (failing) throw new Error("network probe exploded");
+        return realNetwork.collect(prev);
+      },
+    };
+    d.sqlite = {
+      collect() {
+        if (failing) {
+          sqliteFailures += 1;
+          throw new Error(`sqlite boom ${sqliteFailures}`);
+        }
+        return realSqlite.collect();
+      },
+    };
+    return d;
+  };
+
+  let srv = null;
+  try {
+    srv = await startServer({ intervalMs: 60000, history: 30 });
+    const before = srv.app.snapshot();
+    assertSnapshotShape(before, { demo: true, intervalMs: 60000, history: 30 });
+    assert.deepEqual(before.errors, [], "a healthy demo runtime starts with no component errors");
+    assert.ok(before.network.interfaces.length >= 1 && before.dbs.length >= 2);
+    const healthyNetwork = JSON.parse(JSON.stringify(before.network));
+    const healthyDbs = JSON.parse(JSON.stringify(before.dbs));
+    const healthyCpu = before.history.cpu.length;
+
+    // ---- first failing tick: network + sqlite fail, everything else still updates
+    failing = true;
+    const t1 = await srv.app.tickNow();
+    assert.deepEqual(
+      t1.errors,
+      [
+        { component: "network", message: "network probe exploded" },
+        { component: "sqlite", message: "sqlite boom 1" },
+      ],
+      "failing components are reported in snapshot.errors with their message"
+    );
+    assert.deepEqual(t1.network, healthyNetwork, "network keeps its previous data when its collector throws");
+    assert.deepEqual(t1.dbs, healthyDbs, "dbs keep their previous data when the sqlite collector throws");
+    assert.ok(Array.isArray(t1.processes) && t1.processes.length >= 1, "other components keep collecting");
+    assert.equal(t1.system.cpu.cores, before.system.cpu.cores);
+    assert.equal(t1.history.cpu.length, healthyCpu + 1, "history still grows while components fail");
+    assertSnapshotShape(t1, { demo: true, intervalMs: 60000, history: 30 });
+    assert.ok(t1.insights.length >= 1, "insights are still computed from the retained data while components fail");
+    assert.ok(hasInsight(t1.insights, "disk-high"), "disk-high still fires from the live system collector");
+
+    // The HTTP server and SSE stream keep working for the whole outage.
+    const http1 = await httpGet(srv.base + "/api/snapshot");
+    assert.equal(http1.status, 200, "server still answers while components fail");
+    assert.deepEqual(http1.json.errors, t1.errors, "/api/snapshot exposes the component errors");
+    assert.deepEqual(http1.json.network, healthyNetwork);
+    const health = await httpGet(srv.base + "/api/healthz");
+    assert.equal(health.status, 200);
+    assert.equal(health.json.ok, true);
+    const sse = await openSse(srv.base + "/api/stream");
+    try {
+      const ev = await waitFor(() => sse.events.find((e) => e.event === "snapshot"), {
+        timeoutMs: 3000,
+        label: "SSE snapshot while components are failing",
+      });
+      assert.deepEqual(ev.data.errors, t1.errors, "SSE snapshot carries the component errors");
+    } finally {
+      sse.close();
+    }
+
+    // ---- the same network error on later ticks is not repeated; new sqlite errors append
+    const t2 = await srv.app.tickNow();
+    assert.deepEqual(
+      t2.errors.map((e) => `${e.component}:${e.message}`),
+      ["network:network probe exploded", "sqlite:sqlite boom 1", "sqlite:sqlite boom 2"],
+      "identical component errors are deduped, distinct ones are appended"
+    );
+
+    // 12 more sqlite failures: 1 network + 14 sqlite = 15 distinct errors, capped at the newest 10.
+    for (let i = 3; i <= 14; i++) {
+      const t = await srv.app.tickNow();
+      assert.deepEqual(t.network, healthyNetwork, `network still keeps its previous data on failing tick ${i}`);
+      assert.ok(t.errors.length <= 10, `errors are capped at 10 on failing tick ${i}`);
+    }
+    const capped = srv.app.snapshot();
+    assert.equal(capped.errors.length, 10, "component errors are capped at 10 entries");
+    assert.equal(new Set(capped.errors.map((e) => `${e.component}:${e.message}`)).size, 10, "capped errors carry no duplicates");
+    assert.ok(capped.errors.every((e) => e.component === "sqlite" || e.message === "network probe exploded"), "only the failing components are listed");
+    const boomNums = capped.errors.filter((e) => e.component === "sqlite").map((e) => Number(e.message.replace("sqlite boom ", "")));
+    assert.ok(boomNums.length >= 8, "most recent sqlite errors fill the capped list");
+    assert.equal(boomNums[boomNums.length - 1], 14, "the newest sqlite error is kept");
+    assert.ok(boomNums.every((n) => Number.isInteger(n) && n >= 5 && n <= 14), `only newer sqlite errors survive the cap (got ${boomNums.join(",")})`);
+    for (let i = 1; i < boomNums.length; i++) assert.ok(boomNums[i] > boomNums[i - 1], "sqlite errors stay in arrival order");
+    assert.ok(!capped.errors.some((e) => e.message === "sqlite boom 1" || e.message === "sqlite boom 4"), "the oldest errors were dropped first");
+    assert.deepEqual(capped.network, healthyNetwork, "network data survived every failing tick");
+    assert.equal(capped.history.cpu.length, healthyCpu + 14, "history kept appending one sample per tick during the outage");
+    assertSnapshotShape(capped, { demo: true, intervalMs: 60000, history: 30 });
+
+    // ---- recovery: components resume collecting, recorded errors stay sticky
+    failing = false;
+    const recovered = await srv.app.tickNow();
+    assert.ok(recovered.network.interfaces.length >= 1, "network data returns once the collector recovers");
+    assert.ok(recovered.dbs.length >= 2 && recovered.dbs.every((d) => d.ok === true), "db data returns once the collector recovers");
+    assert.ok(recovered.insights.length >= 1, "insights resume after recovery");
+    assert.equal(recovered.errors.length, 10, "recorded component errors remain visible after recovery");
+    assertSnapshotShape(recovered, { demo: true, intervalMs: 60000, history: 30 });
+    const http2 = await httpGet(srv.base + "/api/snapshot");
+    assert.equal(http2.status, 200);
+    assert.equal(http2.json.dbs.length, 2);
+    assert.ok(networkAttempts > 0 && sqliteFailures === 14);
+  } finally {
+    demoMod.createDemo = realCreateDemo;
+    if (srv) await srv.close();
+    assert.equal(demoMod.createDemo, realCreateDemo, "the demo factory is restored");
+  }
+});
