@@ -4928,12 +4928,17 @@ function isPublicAddr(addr) {
     // ::1 written out: "::1", "::0001", "::0:1", "0:0:0:0:0:0:0:1".
     if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 &&
         groups[4] === 0 && groups[5] === 0 && groups[6] === 0 && groups[7] === 1) return false;
-    // IPv4-mapped "::ffff:a.b.c.d" and the IPv4-compatible "::a.b.c.d" form
-    // (both the dotted tail and hex groups, compressed or expanded) follow
-    // the 127.0.0.0/8 loopback rule of plain IPv4.
-    const mapped = groups[4] === 0 && groups[5] === 0xffff;
-    const compatible = groups[5] === 0 && groups[6] !== 0;
-    if (mapped || compatible) return (groups[6] >> 8) !== 127;
+    // IPv4-mapped "::ffff:a.b.c.d", IPv4-translated "::ffff:0:a.b.c.d" and
+    // the IPv4-compatible "::a.b.c.d" form (dotted tail or hex groups,
+    // compressed or expanded) follow the 127.0.0.0/8 loopback rule of plain
+    // IPv4. Each prefix fixes the upper bits: only an all-zero upper 80/96
+    // bits can embed IPv4, so global addresses such as "2001:db8::7f00:1"
+    // or "2001:db8::ffff:127.0.0.1" stay public.
+    const upperZero = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0;
+    const mapped = upperZero && groups[4] === 0 && groups[5] === 0xffff;
+    const translated = upperZero && groups[4] === 0xffff && groups[5] === 0;
+    const compatible = upperZero && groups[4] === 0 && groups[5] === 0 && groups[6] !== 0;
+    if (mapped || translated || compatible) return (groups[6] >> 8) !== 127;
     return true;
   }
   // Not a parseable address: keep classifying IPv4-mapped loopback text the

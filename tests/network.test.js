@@ -1538,6 +1538,26 @@ test('isPublicAddr: every IPv6 spelling of loopback, wildcard and mapped address
   assert.equal(isWildcardAddr('10.0.0.5'), false);
 });
 
+test('isPublicAddr: IPv4-embedding prefixes must have all-zero upper bits', () => {
+  // global unicast addresses that merely contain ffff/7f00 groups stay public
+  for (const a of ['2001:db8::7f00:1', '2001:db8::ffff:7f00:1', '2001:db8::ffff:127.0.0.1',
+    '2001:db8:0:0:0:0:7f00:1', '64:ff9b::127.0.0.1', '2606:4700:4700::6810:1',
+    'fe80::7f00:1', '::ffff:0:10.0.0.5', '::ffff:0:a00:5', '0:0:0:0:ffff:0:a00:5', '::10.0.0.5']) {
+    assert.equal(isPublicAddr(a), true, `expected ${JSON.stringify(a)} to be public`);
+  }
+  // the ::ffff:0:0:0/96 translated prefix still follows the 127.0.0.0/8 rule
+  for (const a of ['::ffff:0:127.0.0.1', '::ffff:0:127.8.9.10', '::ffff:0:7f00:1',
+    '0:0:0:0:ffff:0:7f00:1', '[::ffff:0:127.0.0.1]', '::ffff:0:127.0.0.53%eth0']) {
+    assert.equal(isPublicAddr(a), false, `expected ${JSON.stringify(a)} to be loopback`);
+  }
+  // compatible ::/96 keeps the same rule for non-canonical spellings
+  for (const a of ['::127.0.0.53', '::7f01:203', '0:0:0:0:0:0:7f00:1', '::0:127.0.0.1']) {
+    assert.equal(isPublicAddr(a), false, `expected ${JSON.stringify(a)} to be loopback`);
+  }
+  // ::0.0.0.x with x != 1 is 0.0.0.x, not loopback
+  assert.equal(isPublicAddr('::0.0.0.2'), true);
+});
+
 test('expandIpv6: group expansion and malformed input', () => {
   assert.deepEqual(expandIpv6('::'), [0, 0, 0, 0, 0, 0, 0, 0]);
   assert.deepEqual(expandIpv6('::1'), [0, 0, 0, 0, 0, 0, 0, 1]);
