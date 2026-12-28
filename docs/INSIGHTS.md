@@ -16,7 +16,7 @@ Insights are computed fresh on every tick by `evaluate(input)` in `src/insights.
 }
 ```
 
-The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are its own wording, written once in `src/insights.js`. Two rules carry a name or number in the id so each affected thing gets its own line: `port-open-<port>` (for example `port-open-5432`) and `sqlite-error-<name>`.
+The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are its own wording, written once in `src/insights.js`. Two rules carry a name or number in the id so each affected thing gets its own line: `port-open-<port>` (for example `port-open-5432`) and `sqlite-error-<name>`. If two unreadable databases share a file name (say `/srv/a/shop.sqlite` and `/srv/b/shop.sqlite`), the later ones get `-2`, `-3` and so on, so every id stays unique.
 
 - **No guesswork.** Every rule is a fixed comparison against a number in the snapshot. The same snapshot always produces the same list, and there is no model, service or external call involved.
 - **Severities.** `warn` means look at this now. `notice` means worth knowing and probably worth acting on soon. `note` is context. The list is sorted `warn` → `notice` → `note`, then by `id`.
@@ -36,7 +36,7 @@ The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are
 | Errors in the logs | `log-errors` | `notice` / `warn` | ≥ 5 error lines in the last five minutes (`notice`), ≥ 25 (`warn`) |
 | Large SQLite WAL | `sqlite-wal` | `notice` / `warn` | Largest WAL ≥ 32 MiB (`notice`), ≥ 256 MiB (`warn`) |
 | Large table | `sqlite-big` | `note` | One or more tables with ≥ 1,000,000 rows |
-| Database unreadable | `sqlite-error-<name>` | `notice` | One per database reported `ok: false` |
+| Database unreadable | `sqlite-error-<name>` | `notice` | One per database reported `ok: false`; a second database with the same file name gets a `-2`, `-3` … suffix |
 | Recent boot | `recent-boot` | `note` | Uptime under 600 seconds, after the first tick |
 | No log sources | `no-logs` | `note` | Zero log files are being followed (live mode only) |
 | All quiet | `all-clear` | `note` | Nothing else fired |
@@ -119,7 +119,7 @@ Row counts are refreshed gradually rather than on every sample: each table's `CO
 
 ### `sqlite-error-<name>` — a database could not be read
 
-**Fires when:** a file passed with `--db` comes back `ok: false` (`notice`). Each unreadable database gets its own observation, with id `sqlite-error-<name>` using the file's base name. The detail names the path and the short error reported by the database layer (the error text is capped at 200 characters and has directory paths reduced to the file name), and the evidence is the path itself.
+**Fires when:** a file passed with `--db` comes back `ok: false` (`notice`). Each unreadable database gets its own observation, with id `sqlite-error-<name>`, where `<name>` is the database's label: its name if it has one, otherwise the file's base name. When two unreadable databases share that label (for example `/srv/a/shop.sqlite` and `/srv/b/shop.sqlite`), the later ones get `-2`, `-3` and so on so every id is unique. The detail names the path and the short error reported by the database layer (the error text is capped at 200 characters and has directory paths reduced to the file name), and the evidence is the path itself.
 
 **What it means:** mothlight could not inspect that file. Common reasons: the path is wrong, the user running mothlight lacks read permission, the file is not a SQLite database, or it is locked in a way that blocks even a read-only open. mothlight never creates a missing file and never runs a write against a database: the file is opened with `{ readOnly: true }`, and on a runtime that rejects or ignores that option it is opened through a SQLite `mode=ro` URI with `PRAGMA query_only = ON` as a second layer — never a read-write handle. If the read-only open fails, that error is reported instead.
 
