@@ -427,6 +427,247 @@ if (require.main === module) {
 
 };
 
+__modules["collectors/logs.js"] = function (module, exports, require) {
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { parseLogLine } = require("../parse/logline.js");
+
+const DEFAULT_LOG_FILES = [
+  "/var/log/syslog",
+  "/var/log/messages",
+  "/var/log/auth.log",
+  "/var/log/nginx/error.log",
+  "/var/log/nginx/access.log",
+];
+
+/** Default log files that exist on this platform (none on win32). */
+function defaultLogFiles(platform = process.platform, exists = fs.existsSync) {
+  if (platform === "win32") return [];
+  return DEFAULT_LOG_FILES.filter((p) => {
+    try {
+      return Boolean(exists(p));
+    } catch {
+      return false;
+    }
+  });
+}
+
+function errorText(err) {
+  if (!err) return "unknown error";
+  const msg = err.message || String(err);
+  if (err.code && !String(msg).includes(err.code)) return `${err.code}: ${msg}`;
+  return String(msg);
+}
+
+function clampInt(value, fallback, min) {
+  const n = Number(value);
+  if (value === undefined || value === null || value === "" || !Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.floor(n));
+}
+
+function normalizeFiles(files) {
+  const list = Array.isArray(files) ? files : typeof files === "string" ? files.split(",") : [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of list) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const abs = path.resolve(trimmed);
+    const key = process.platform === "win32" ? abs.toLowerCase() : abs;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(abs);
+  }
+  return out;
+}
+
+function readRange(fd, start, length) {
+  const buf = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const n = fs.readSync(fd, buf, total, length - total, start + total);
+    if (n <= 0) break;
+    total += n;
+  }
+  return total === length ? buf : buf.subarray(0, total);
+}
+
+/** The window started mid-file: drop everything up to and including the first newline. */
+function dropPartialFirstLine(chunk) {
+  const idx = chunk.indexOf(0x0a);
+  if (idx === -1) return Buffer.alloc(0);
+  return chunk.subarray(idx + 1);
+}
+
+/** Decode complete newline-terminated lines; the trailing partial bytes stay in `rest`. */
+function decodeLines(buf) {
+  const lines = [];
+  let start = 0;
+  let idx;
+  while ((idx = buf.indexOf(0x0a, start)) !== -1) {
+    let end = idx;
+    if (end > start && buf[end - 1] === 0x0d) end -= 1;
+    const line = buf.toString("utf8", start, end);
+    if (line.trim().length > 0) lines.push(line);
+    start = idx + 1;
+  }
+  return { lines, rest: start >= buf.length ? Buffer.alloc(0) : buf.subarray(start) };
+}
+
+function createLogCollector(options = {}) {
+  const opts = options || {};
+  const files = normalizeFiles(opts.files);
+  const tailBytes = clampInt(opts.tailBytes, 65536, 0);
+  const maxInitialLines = clampInt(opts.maxInitialLines, 200, 0);
+  const maxPerTick = clampInt(opts.maxPerTick, 200, 0);
+
+  const sources = files.map((abs) => ({
+    id: `file:${abs}`,
+    name: path.basename(abs),
+    path: abs,
+    offset: 0,
+    ino: null,
+    initialized: false,
+    pending: Buffer.alloc(0),
+    lineCount: 0,
+    errorCount: 0,
+    warnCount: 0,
+    lastAt: null,
+    lastError: null,
+  }));
+
+  let nextId = 1;
+
+  function pollSource(src) {
+    let st;
+    try {
+      st = fs.statSync(src.path, { bigint: true });
+    } catch (err) {
+      src.lastError = errorText(err);
+      return [];
+    }
+    if (!st.isFile()) {
+      src.lastError = "not a regular file";
+      return [];
+    }
+
+    const size = Number(st.size);
+    const ino = st.ino;
+    const first = !src.initialized;
+    const rotated = !first && (size < src.offset || (src.ino !== null && ino !== src.ino));
+
+    let start;
+    if (first || rotated) {
+      // Initial sight or a new file at the same path: bound the read by the tail window.
+      start = Math.max(0, size - tailBytes);
+    } else {
+      start = src.offset;
+    }
+
+    const length = Math.max(0, size - start);
+    let chunk = Buffer.alloc(0);
+    if (length > 0) {
+      let fd;
+      try {
+        fd = fs.openSync(src.path, "r");
+        chunk = readRange(fd, start, length);
+      } finally {
+        if (fd !== undefined) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            /* ignore close errors */
+          }
+        }
+      }
+    }
+
+    let stream;
+    if (first || rotated) {
+      stream = start > 0 ? dropPartialFirstLine(chunk) : chunk;
+    } else if (src.pending.length > 0) {
+      stream = Buffer.concat([src.pending, chunk]);
+    } else {
+      stream = chunk;
+    }
+
+    const { lines, rest } = decodeLines(stream);
+    src.pending = rest.length > 0 ? Buffer.from(rest) : Buffer.alloc(0);
+    src.offset = start + chunk.length;
+    src.ino = ino;
+    src.initialized = true;
+    src.lastError = null;
+
+    if (first && lines.length > maxInitialLines) {
+      return lines.slice(lines.length - maxInitialLines);
+    }
+    return lines;
+  }
+
+  function collect() {
+    const candidates = [];
+    for (const src of sources) {
+      let raws = [];
+      try {
+        raws = pollSource(src);
+      } catch (err) {
+        src.lastError = errorText(err);
+        raws = [];
+      }
+      for (const raw of raws) candidates.push({ src, raw });
+    }
+
+    // Keep only the newest maxPerTick lines; the read offsets have already advanced.
+    const from = candidates.length > maxPerTick ? candidates.length - maxPerTick : 0;
+    const newLines = [];
+    for (let i = from; i < candidates.length; i++) {
+      const { src, raw } = candidates[i];
+      let parsed;
+      try {
+        parsed = parseLogLine(raw, { sourceId: src.id, sourceName: src.name });
+      } catch {
+        parsed = { at: null, level: "plain", text: String(raw).slice(0, 4000) };
+      }
+      const line = {
+        id: nextId++,
+        at: parsed.at || null,
+        source: src.id,
+        sourceName: src.name,
+        level: parsed.level || "plain",
+        text: parsed.text || "",
+      };
+      src.lineCount += 1;
+      if (line.level === "error") src.errorCount += 1;
+      else if (line.level === "warn") src.warnCount += 1;
+      if (line.at) src.lastAt = line.at;
+      newLines.push(line);
+    }
+
+    return {
+      sources: sources.map((src) => ({
+        id: src.id,
+        name: src.name,
+        kind: "file",
+        path: src.path,
+        lineCount: src.lineCount,
+        errorCount: src.errorCount,
+        warnCount: src.warnCount,
+        lastAt: src.lastAt,
+      })),
+      newLines,
+    };
+  }
+
+  return { collect };
+}
+
+module.exports = { createLogCollector, defaultLogFiles, DEFAULT_LOG_FILES };
+
+};
+
 __modules["collectors/processes.js"] = function (module, exports, require) {
 'use strict';
 
@@ -569,6 +810,745 @@ module.exports = {
   UNIX_ARGS,
   UNIX_TIMEOUT_MS,
 };
+
+};
+
+__modules["collectors/sqlite.js"] = function (module, exports, require) {
+"use strict";
+
+// Read-only SQLite inspection for the `dbs` section of the snapshot (docs/SPEC.md §6, §7).
+//
+// Every path is resolved and de-duplicated, then opened with `node:sqlite` in read-only mode.
+// A file that is missing (or is not a regular file) is never created or opened: it is reported
+// as ok:false with error "File not found". Any open or read failure is reported per file and
+// never thrown, so one unreadable database cannot take down a collection cycle.
+
+const fs = require("node:fs");
+const path = require("node:path");
+
+const MAX_TABLES = 60;
+const MAX_ERROR_LENGTH = 200;
+const TABLE_LIST_SQL =
+  "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 60";
+
+// Loaded lazily so requiring this module never fails on a runtime without node:sqlite;
+// collect() turns a missing module into a per-file error instead.
+let DatabaseSyncCtor = null;
+function getDatabaseSync() {
+  if (!DatabaseSyncCtor) {
+    ({ DatabaseSync: DatabaseSyncCtor } = require("node:sqlite"));
+  }
+  return DatabaseSyncCtor;
+}
+
+// Whether `new DatabaseSync(path, { readOnly: true })` is honoured on this runtime.
+// Probed once against an in-memory database: a read-only connection refuses CREATE TABLE.
+let readOnlyOptionSupported = null;
+function supportsReadOnlyOption() {
+  if (readOnlyOptionSupported !== null) return readOnlyOptionSupported;
+  const DatabaseSync = getDatabaseSync();
+  let probe = null;
+  try {
+    probe = new DatabaseSync(":memory:", { readOnly: true });
+    try {
+      probe.exec("CREATE TABLE probe_should_fail (x)");
+      // The option was accepted but not enforced.
+      readOnlyOptionSupported = false;
+    } catch {
+      readOnlyOptionSupported = true;
+    }
+  } catch {
+    // The runtime rejected the option itself.
+    readOnlyOptionSupported = false;
+  } finally {
+    if (probe) {
+      try {
+        probe.close();
+      } catch {
+        // Nothing useful to do with a failed close of the probe handle.
+      }
+    }
+  }
+  return readOnlyOptionSupported;
+}
+
+function openForInspection(DatabaseSync, file) {
+  if (supportsReadOnlyOption()) {
+    return new DatabaseSync(file, { readOnly: true });
+  }
+  // Older runtime without the readOnly option: open, then immediately switch the connection
+  // to query_only before reading anything. The caller has already verified the file exists.
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA query_only = ON");
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Ignore: the original error is the one worth reporting.
+    }
+    throw err;
+  }
+  return db;
+}
+
+function safeFileSize(file) {
+  try {
+    const st = fs.statSync(file);
+    return st.isFile() ? st.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function quoteIdent(name) {
+  return '"' + String(name).replace(/"/g, '""') + '"';
+}
+
+function readNumericPragma(db, name) {
+  const row = db.prepare(`PRAGMA ${name}`).get();
+  if (!row) return null;
+  const value = row[name];
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "bigint") return Number(value);
+  return null;
+}
+
+function toCount(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "bigint") {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+// Keep error text short and free of machine-specific paths: the database path is replaced by
+// its base name, whitespace is collapsed and the result is capped at MAX_ERROR_LENGTH chars.
+function shortError(err, file) {
+  let message = err && typeof err.message === "string" ? err.message : String(err == null ? "" : err);
+  if (file) {
+    const base = path.basename(file);
+    message = message.split(file).join(base);
+    const posix = file.split(path.sep).join("/");
+    if (posix !== file) message = message.split(posix).join(base);
+  }
+  message = message.replace(/\s+/g, " ").trim();
+  if (!message) message = "Could not read database";
+  if (message.length > MAX_ERROR_LENGTH) message = message.slice(0, MAX_ERROR_LENGTH - 3) + "...";
+  return message;
+}
+
+function missingRecord(file) {
+  return {
+    id: "db:" + file,
+    name: path.basename(file),
+    path: file,
+    sizeBytes: 0,
+    walBytes: 0,
+    shmBytes: 0,
+    pageSize: null,
+    pageCount: null,
+    freelistCount: null,
+    tableCount: 0,
+    tables: [],
+    ok: false,
+    error: "File not found",
+  };
+}
+
+function inspectTable(db, name) {
+  const quoted = quoteIdent(name);
+
+  let columns = 0;
+  try {
+    const info = db.prepare(`PRAGMA table_info(${quoted})`).all();
+    columns = Array.isArray(info) ? info.length : 0;
+  } catch {
+    columns = 0;
+  }
+
+  let rows = null;
+  try {
+    const row = db.prepare(`SELECT COUNT(*) AS n FROM ${quoted}`).get();
+    rows = row ? toCount(row.n) : null;
+  } catch {
+    rows = null;
+  }
+
+  return { name, rows, columns };
+}
+
+function inspectFile(file) {
+  let stat = null;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    stat = null;
+  }
+  if (!stat || !stat.isFile()) return missingRecord(file);
+
+  const sizeBytes = stat.size;
+  const walBytes = safeFileSize(file + "-wal");
+  const shmBytes = safeFileSize(file + "-shm");
+
+  let db = null;
+  try {
+    const DatabaseSync = getDatabaseSync();
+    db = openForInspection(DatabaseSync, file);
+
+    const pageSize = readNumericPragma(db, "page_size");
+    const pageCount = readNumericPragma(db, "page_count");
+    const freelistCount = readNumericPragma(db, "freelist_count");
+
+    const tableRows = db.prepare(TABLE_LIST_SQL).all();
+    const tables = [];
+    for (const row of Array.isArray(tableRows) ? tableRows : []) {
+      const name = row ? row.name : null;
+      if (typeof name !== "string") continue;
+      if (tables.length >= MAX_TABLES) break;
+      tables.push(inspectTable(db, name));
+    }
+
+    return {
+      id: "db:" + file,
+      name: path.basename(file),
+      path: file,
+      sizeBytes,
+      walBytes,
+      shmBytes,
+      pageSize,
+      pageCount,
+      freelistCount,
+      tableCount: tables.length,
+      tables,
+      ok: true,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      id: "db:" + file,
+      name: path.basename(file),
+      path: file,
+      sizeBytes,
+      walBytes,
+      shmBytes,
+      pageSize: null,
+      pageCount: null,
+      freelistCount: null,
+      tableCount: 0,
+      tables: [],
+      ok: false,
+      error: shortError(err, file),
+    };
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // Closing is best-effort; the handle is gone once this function returns either way.
+      }
+    }
+  }
+}
+
+function normalizeFiles(files) {
+  const input = typeof files === "string" ? [files] : Array.isArray(files) ? files : [];
+  const seen = new Set();
+  const resolved = [];
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  for (const entry of input) {
+    if (typeof entry !== "string" || entry.length === 0) continue;
+    const abs = path.resolve(entry);
+    const key = caseInsensitive ? abs.toLowerCase() : abs;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    resolved.push(abs);
+  }
+  return resolved;
+}
+
+// Sorted by name: case-insensitive first, then exact name, then path, so the order is total
+// and stable regardless of the order paths were passed in.
+function compareDbs(a, b) {
+  const an = a.name.toLowerCase();
+  const bn = b.name.toLowerCase();
+  if (an < bn) return -1;
+  if (an > bn) return 1;
+  if (a.name < b.name) return -1;
+  if (a.name > b.name) return 1;
+  if (a.path < b.path) return -1;
+  if (a.path > b.path) return 1;
+  return 0;
+}
+
+/**
+ * Create a collector for SQLite database files.
+ *
+ * @param {{ files?: string[] }} [options]
+ * @returns {{ collect(): { dbs: object[] } }}
+ */
+function createSqliteCollector({ files = [] } = {}) {
+  const resolvedFiles = normalizeFiles(files);
+
+  return {
+    collect() {
+      const dbs = resolvedFiles.map(inspectFile);
+      dbs.sort(compareDbs);
+      return { dbs };
+    },
+  };
+}
+
+module.exports = { createSqliteCollector };
+
+};
+
+__modules["parse/logline.js"] = function (module, exports, require) {
+"use strict";
+
+const MAX_TEXT = 4000;
+const DAY_MS = 86400000;
+
+const MONTHS = {
+  jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+  jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
+};
+
+const LEVEL_ALIASES = new Map(Object.entries({
+  err: "error", error: "error", fatal: "error", panic: "error", crit: "error",
+  critical: "error", emerg: "error", emergency: "error", alert: "error", severe: "error",
+  warn: "warn", warning: "warn", wrn: "warn",
+  info: "info", notice: "info", informational: "info",
+  debug: "debug", trace: "debug", dbg: "debug", verbose: "debug", fine: "debug",
+}));
+
+const SEVERITY = { plain: 0, debug: 1, info: 2, warn: 3, error: 4 };
+
+const ERROR_RE = /\b(?:err|errors?|fatal|panic(?:ked|s)?|exception|traceback|stack\s*trace|refused|failed|failure|fail|critical|crit|emerg|uncaught|unhandled|segfault|econnrefused|econnreset|timeout|timed\s+out)\b/i;
+const WARN_RE = /\b(?:warn(?:ing)?s?|deprecated)\b/i;
+const DEBUG_RE = /\b(?:debug|trace|verbose)\b/i;
+const INFO_RE = /\b(?:info|notice)\b/i;
+// "no errors", "0 warnings", ... should not trip the keyword rules.
+const NEGATED_RE = /\b(?:no|zero|0|without)\s+(?:errors?|warnings?|failures?|problems?|issues?)\b/gi;
+
+const TIME_KEYS = ["time", "ts", "timestamp", "@timestamp"];
+const LEVEL_KEYS = ["level", "severity", "lvl", "levelname", "log.level", "priority"];
+const MSG_KEYS = ["msg", "message", "log", "text"];
+const RESERVED_KEYS = new Set([...TIME_KEYS, ...LEVEL_KEYS, ...MSG_KEYS]);
+
+const ISO_LOCAL_RE = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$/;
+const CALENDAR_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/;
+
+// 2026/12/28 04:12:03 [error] 1234#0: *5 message   (also ISO flavoured variants)
+const NGINX_ERROR_RE = /^(\d{4}[\/-]\d{2}[\/-]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s?(?:Z|[+-]\d{2}:?\d{2}))?)\s+\[([A-Za-z]+)\](?:\s|$)/;
+
+// 1.2.3.4 - - [28/Dec/2026:04:12:03 +0000] "GET /x HTTP/1.1" 502 157 "-" "curl/8.0"
+const ACCESS_RE = /^(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"([^"]*)"\s+(\d{3})(?:\s|$)/;
+const ACCESS_TIME_RE = /^(\d{1,2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}:\d{2}:\d{2})(?:\s+([+-]\d{4}))?$/;
+
+// Dec 28 04:12:03 host unit[pid]: msg   (optional <PRI> prefix is stripped first)
+const BSD_SYSLOG_RE = /^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\S+)\s+(.*)$/;
+// 1 2026-12-28T04:12:03.123456+00:00 host app 1234 ID47 - msg
+const RFC5424_RE = /^\d{1,2}\s+(\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+\S+\s+\S+\s+\S+\s+(.*)$/;
+
+const LEADING_ISO_RE = /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/;
+
+/* ------------------------------------------------------------------ levels */
+
+function mapNumericLevel(n) {
+  if (!Number.isFinite(n)) return null;
+  if (n >= 10) {
+    // bunyan / pino style: 10 trace, 20 debug, 30 info, 40 warn, 50 error, 60 fatal
+    if (n >= 50) return "error";
+    if (n >= 40) return "warn";
+    if (n >= 30) return "info";
+    return "debug";
+  }
+  if (n >= 0) {
+    // syslog severity: 0 emerg .. 4 warning .. 6 info .. 7 debug
+    if (n <= 3) return "error";
+    if (n === 4) return "warn";
+    if (n <= 6) return "info";
+    return "debug";
+  }
+  return null;
+}
+
+function mapLevelToken(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") return mapNumericLevel(value);
+  if (typeof value !== "string") return null;
+  const s = value.trim().toLowerCase();
+  if (!s) return null;
+  if (LEVEL_ALIASES.has(s)) return LEVEL_ALIASES.get(s);
+  if (/^-?\d+$/.test(s)) return mapNumericLevel(Number(s));
+  return null;
+}
+
+function dominantLevel(a, b) {
+  const sa = a ? SEVERITY[a] : undefined;
+  const sb = b ? SEVERITY[b] : undefined;
+  if (sa === undefined && sb === undefined) return null;
+  if (sa === undefined) return b;
+  if (sb === undefined) return a;
+  return sa >= sb ? a : b;
+}
+
+function priorityLevel(pri) {
+  const sev = pri % 8;
+  if (sev <= 3) return "error";
+  if (sev === 4) return "warn";
+  if (sev === 7) return "debug";
+  return "info";
+}
+
+function keywordLevel(text) {
+  if (text === null || text === undefined) return null;
+  const s = String(text);
+  if (!s) return null;
+  const cleaned = s.replace(NEGATED_RE, " ");
+  if (ERROR_RE.test(cleaned)) return "error";
+  if (WARN_RE.test(cleaned)) return "warn";
+  if (INFO_RE.test(cleaned)) return "info";
+  if (DEBUG_RE.test(cleaned)) return "debug";
+  return null;
+}
+
+/**
+ * Classify a log message by keywords. `hint` (a level name such as "info") is
+ * only used when the text itself carries no signal.
+ */
+function detectLevel(text, hint) {
+  const kw = keywordLevel(text);
+  if (kw) return kw;
+  const h = mapLevelToken(hint);
+  return h || "plain";
+}
+
+/* ------------------------------------------------------------------- times */
+
+function safeIso(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
+function epochToIso(n) {
+  if (!Number.isFinite(n)) return null;
+  const abs = Math.abs(n);
+  // < 1e11: seconds, < 1e14: milliseconds, < 1e17: microseconds, else nanoseconds
+  const ms = abs < 1e11 ? n * 1000 : abs < 1e14 ? n : abs < 1e17 ? n / 1e3 : n / 1e6;
+  return safeIso(ms);
+}
+
+function normalizeFraction(s) {
+  // Date.parse keeps milliseconds only; trim the rest.
+  return s.replace(/(\.\d{3})\d+/, "$1");
+}
+
+/** Reject impossible calendar values that Date.parse would silently roll over (e.g. Feb 30). */
+function validCalendar(s) {
+  const m = CALENDAR_RE.exec(s);
+  if (!m) return true;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hh = Number(m[4]);
+  const mm = Number(m[5]);
+  const ss = m[6] === undefined ? 0 : Number(m[6]);
+  if (month < 1 || month > 12 || day < 1) return false;
+  if (hh > 23 || mm > 59 || ss > 60) return false;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day <= daysInMonth;
+}
+
+function toIso(value) {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) {
+    const t = value.getTime();
+    return Number.isFinite(t) ? safeIso(t) : null;
+  }
+  if (typeof value === "number") return epochToIso(value);
+  if (typeof value === "bigint") return epochToIso(Number(value));
+  if (typeof value !== "string") return null;
+  const s = value.trim();
+  if (!s) return null;
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) return epochToIso(Number(s));
+  if (!validCalendar(s)) return null;
+
+  const local = ISO_LOCAL_RE.exec(s);
+  if (local) {
+    const iso = Date.parse(`${local[1]}T${normalizeFraction(local[2])}Z`);
+    return Number.isNaN(iso) ? null : safeIso(iso);
+  }
+  const iso = Date.parse(normalizeFraction(s).replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  if (Number.isNaN(iso)) return null;
+  return safeIso(iso);
+}
+
+function parseNginxTime(token) {
+  return toIso(token.trim().replace(/\//g, "-"));
+}
+
+function parseAccessTime(token) {
+  const raw = token.trim();
+  const m = ACCESS_TIME_RE.exec(raw);
+  if (!m) return toIso(raw);
+  const mon = MONTHS[m[2].toLowerCase()];
+  if (mon === undefined) return null;
+  const day = Number(m[1]);
+  const year = Number(m[3]);
+  const [hh, mm, ss] = m[4].split(":").map(Number);
+  if (day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60) return null;
+  let ms = Date.UTC(year, mon, day, hh, mm, Math.min(ss, 59));
+  const check = new Date(ms);
+  if (check.getUTCMonth() !== mon || check.getUTCDate() !== day) return null;
+  if (m[5]) {
+    const sign = m[5][0] === "-" ? -1 : 1;
+    const oh = Number(m[5].slice(1, 3));
+    const om = Number(m[5].slice(3, 5));
+    ms -= sign * (oh * 60 + om) * 60000;
+  }
+  return safeIso(ms);
+}
+
+function bsdSyslogTime(monthName, dayStr, hhStr, mmStr, ssStr, nowMs) {
+  const mon = MONTHS[monthName.toLowerCase()];
+  if (mon === undefined) return null;
+  const day = Number(dayStr);
+  const hh = Number(hhStr);
+  const mm = Number(mmStr);
+  const ss = Number(ssStr);
+  if (day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60) return null;
+  const now = typeof nowMs === "number" ? nowMs : Date.now();
+  const year = new Date(now).getUTCFullYear();
+  const build = (y) => {
+    const ms = Date.UTC(y, mon, day, hh, mm, Math.min(ss, 59));
+    const d = new Date(ms);
+    if (d.getUTCMonth() !== mon || d.getUTCDate() !== day) return null;
+    return ms;
+  };
+  let ms = build(year);
+  if (ms === null) return null;
+  // Lines written on Dec 31 can still be read on Jan 1: roll back to last year.
+  if (ms > now + DAY_MS) {
+    const prev = build(year - 1);
+    if (prev !== null) ms = prev;
+  }
+  return safeIso(ms);
+}
+
+/* -------------------------------------------------------------- extraction */
+
+function stripTrailingNewlines(s) {
+  return s.replace(/[\r\n]+$/, "");
+}
+
+function stringifyValue(v) {
+  if (typeof v === "string") return v;
+  if (v === null || v === undefined) return "";
+  if (typeof v === "object") {
+    try {
+      const json = JSON.stringify(v);
+      return json === undefined ? String(v) : json;
+    } catch {
+      return "[unserializable]";
+    }
+  }
+  return String(v);
+}
+
+function formatExtraValue(v) {
+  if (typeof v === "string") {
+    return /[\s"=]/.test(v) ? JSON.stringify(v) : v;
+  }
+  return String(v);
+}
+
+function isDockerWrapper(obj) {
+  if (typeof obj.log !== "string") return false;
+  if ("msg" in obj || "message" in obj || "level" in obj || "severity" in obj || "lvl" in obj || "levelname" in obj) {
+    return false;
+  }
+  if ("stream" in obj) return true;
+  const keys = Object.keys(obj);
+  return keys.length > 0 && keys.every((k) => k === "log" || k === "time" || k === "timestamp" || k === "ts");
+}
+
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function parseJsonObject(raw, hint) {
+  let at = null;
+  let text = "";
+  let level = null;
+
+  if (isDockerWrapper(raw)) {
+    const timeVal = raw.time !== undefined && raw.time !== null
+      ? raw.time
+      : raw.timestamp !== undefined && raw.timestamp !== null ? raw.timestamp : raw.ts;
+    at = toIso(timeVal);
+    text = stripTrailingNewlines(stringifyValue(raw.log));
+    level = detectLevel(text, hint);
+    return { at, text, level };
+  }
+
+  for (const key of TIME_KEYS) {
+    if (raw[key] !== undefined && raw[key] !== null) {
+      at = toIso(raw[key]);
+      break;
+    }
+  }
+
+  let msg = "";
+  for (const key of MSG_KEYS) {
+    if (raw[key] !== undefined && raw[key] !== null) {
+      msg = stringifyValue(raw[key]);
+      break;
+    }
+  }
+
+  const extras = [];
+  for (const key of Object.keys(raw)) {
+    if (RESERVED_KEYS.has(key)) continue;
+    const v = raw[key];
+    if (v === null || v === undefined) continue;
+    const t = typeof v;
+    if (t === "string" || t === "number" || t === "boolean" || t === "bigint") {
+      extras.push(`${key}=${formatExtraValue(v)}`);
+    }
+  }
+  text = extras.length > 0 ? (msg ? `${msg} ${extras.join(" ")}` : extras.join(" ")) : msg;
+
+  let mapped;
+  for (const key of LEVEL_KEYS) {
+    if (raw[key] !== undefined && raw[key] !== null) {
+      mapped = mapLevelToken(raw[key]);
+      break;
+    }
+  }
+  if (mapped) {
+    level = mapped;
+  } else {
+    const kw = keywordLevel(text);
+    level = kw || mapLevelToken(hint) || "info";
+  }
+  return { at, text, level };
+}
+
+function parseSyslog(t, hint, nowMs) {
+  let pri = null;
+  let body = t;
+  const pm = /^<(\d{1,3})>/.exec(t);
+  if (pm) {
+    const p = Number(pm[1]);
+    if (p >= 0 && p <= 191) {
+      pri = p;
+      body = t.slice(pm[0].length);
+    }
+  }
+
+  let at = null;
+  let matched = false;
+  const rfc = RFC5424_RE.exec(body);
+  if (rfc) {
+    at = toIso(rfc[1]);
+    matched = true;
+  } else {
+    const bsd = BSD_SYSLOG_RE.exec(body);
+    if (bsd) {
+      at = bsdSyslogTime(bsd[1], bsd[2], bsd[3], bsd[4], bsd[5], nowMs);
+      matched = true;
+    }
+  }
+  if (!matched) return null;
+
+  let level = keywordLevel(t);
+  if (pri !== null) level = dominantLevel(priorityLevel(pri), level);
+  if (!level) level = mapLevelToken(hint);
+  return { at, level: level || "plain", text: t };
+}
+
+function truncateText(text) {
+  if (text.length <= MAX_TEXT) return text;
+  let cut = MAX_TEXT;
+  const code = text.charCodeAt(cut - 1);
+  // Never leave half of a surrogate pair at the end.
+  if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  return text.slice(0, cut);
+}
+
+/**
+ * Parse one raw log line into { at, level, text }.
+ *
+ * Recognised shapes, in order: JSON lines (app logs and docker json-file
+ * wrappers), nginx error lines, combined access lines, syslog lines, and a
+ * generic keyword fallback. `hint` is an optional level name used when the
+ * line carries no level of its own.
+ */
+function parseLogLine(raw, options) {
+  const opts = isPlainObject(options) ? options : {};
+  const hint = opts.hint;
+
+  let s = raw === null || raw === undefined ? "" : typeof raw === "string" ? raw : String(raw);
+  s = stripTrailingNewlines(s);
+  const t = s.trim();
+
+  let at = null;
+  let level = null;
+  let text = t;
+
+  let json = null;
+  if (t.length >= 2 && t.charCodeAt(0) === 123 && t.charCodeAt(t.length - 1) === 125) {
+    try {
+      const candidate = JSON.parse(t);
+      if (isPlainObject(candidate)) json = candidate;
+    } catch {
+      json = null;
+    }
+  }
+
+  if (json) {
+    const parsed = parseJsonObject(json, hint);
+    at = parsed.at;
+    level = parsed.level;
+    text = parsed.text;
+  } else {
+    const nginxError = NGINX_ERROR_RE.exec(t);
+    const access = nginxError ? null : ACCESS_RE.exec(t);
+    if (nginxError) {
+      at = parseNginxTime(nginxError[1]);
+      level = mapLevelToken(nginxError[2]) || detectLevel(t, hint);
+      text = t;
+    } else if (access) {
+      at = parseAccessTime(access[2]);
+      const status = Number(access[4]);
+      level = status >= 500 ? "error" : status >= 400 ? "warn" : "info";
+      text = t;
+    } else {
+      const syslog = parseSyslog(t, hint);
+      if (syslog) {
+        at = syslog.at;
+        level = syslog.level;
+        text = syslog.text;
+      } else {
+        const lead = LEADING_ISO_RE.exec(t);
+        if (lead) at = toIso(lead[1].replace(",", "."));
+        level = detectLevel(t, hint);
+        text = t;
+      }
+    }
+  }
+
+  text = truncateText(stripTrailingNewlines(text));
+  return { at: at || null, level: level || "plain", text };
+}
+
+module.exports = { parseLogLine, detectLevel };
 
 };
 
@@ -799,6 +1779,46 @@ module.exports = {
   parseTasklist,
   processNameFromCommand,
 };
+
+};
+
+__modules["ring.js"] = function (module, exports, require) {
+"use strict";
+
+/**
+ * Fixed-capacity ring buffer. Once full, pushing a new item drops the oldest one.
+ * Capacity is clamped to at least 1 so a ring always holds something.
+ */
+function createRing(capacity) {
+  const limit = Number.isFinite(capacity) ? Math.max(1, Math.floor(capacity)) : 1;
+  const items = [];
+
+  return {
+    push(item) {
+      items.push(item);
+      if (items.length > limit) items.shift();
+    },
+    /** Snapshot of the buffer, oldest -> newest. Mutating it does not affect the ring. */
+    toArray() {
+      return items.slice();
+    },
+    /** New array with every item for which fn(item) is truthy, oldest -> newest. */
+    filter(fn) {
+      return items.filter(fn);
+    },
+    size() {
+      return items.length;
+    },
+    clear() {
+      items.length = 0;
+    },
+    capacity() {
+      return limit;
+    },
+  };
+}
+
+module.exports = { createRing };
 
 };
 
