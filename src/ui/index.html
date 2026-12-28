@@ -18,7 +18,7 @@
     <header class="topbar" role="banner">
       <div class="topbar-brand">
         <h1 class="brand">
-          <a class="brand-link" href="#pulse" data-view="pulse" aria-label="mothlight — Pulse">
+          <a class="brand-link" href="#/pulse" data-view="pulse" aria-label="mothlight — Pulse">
             <img id="brand-mark" class="brand-mark" src="/assets/icon.svg" alt="" width="32" height="32">
             <span class="brand-word">mothlight</span>
           </a>
@@ -37,7 +37,7 @@
 
       <div class="topbar-actions">
         <button type="button" id="btn-pause" class="btn btn-quiet" aria-pressed="false">Pause</button>
-        <a class="about-link" href="#about" data-view="about" aria-label="About mothlight">
+        <a class="about-link" href="#/about" data-view="about" aria-label="About mothlight">
           <svg class="icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><circle cx="12" cy="7.7" r="0.9" fill="currentColor" stroke="none"/></svg>
           <span class="about-link-label">About</span>
         </a>
@@ -50,37 +50,37 @@
       <nav id="nav" class="nav" aria-label="Sections">
         <ul class="nav-list">
           <li class="nav-item">
-            <a class="nav-link" href="#pulse" data-view="pulse" aria-current="page">
+            <a class="nav-link" href="#/pulse" data-view="pulse" aria-current="page">
               <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6 4 12 2.5-6h5"/></svg>
               <span class="nav-label">Pulse</span>
             </a>
           </li>
           <li class="nav-item">
-            <a class="nav-link" href="#logs" data-view="logs">
+            <a class="nav-link" href="#/logs" data-view="logs">
               <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h16M4 17h9"/></svg>
               <span class="nav-label">Logs</span>
             </a>
           </li>
           <li class="nav-item">
-            <a class="nav-link" href="#network" data-view="network">
+            <a class="nav-link" href="#/network" data-view="network">
               <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.8 2.4 2.8 14.6 0 17M12 3.5c-2.8 2.4-2.8 14.6 0 17"/></svg>
               <span class="nav-label">Network</span>
             </a>
           </li>
           <li class="nav-item">
-            <a class="nav-link" href="#processes" data-view="processes">
+            <a class="nav-link" href="#/processes" data-view="processes">
               <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9.5 3.5V7M14.5 3.5V7M9.5 17v3.5M14.5 17v3.5M3.5 9.5H7M3.5 14.5H7M17 9.5h3.5M17 14.5h3.5"/></svg>
               <span class="nav-label">Processes</span>
             </a>
           </li>
           <li class="nav-item">
-            <a class="nav-link" href="#databases" data-view="databases">
+            <a class="nav-link" href="#/databases" data-view="databases">
               <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="7.5" ry="3"/><path d="M4.5 6v12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3V6"/><path d="M4.5 12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3"/></svg>
               <span class="nav-label">Databases</span>
             </a>
           </li>
           <li class="nav-item nav-item-about">
-            <a class="nav-link nav-link-about" href="#about" data-view="about">
+            <a class="nav-link nav-link-about" href="#/about" data-view="about">
               <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><circle cx="12" cy="7.7" r="0.9" fill="currentColor" stroke="none"/></svg>
               <span class="nav-label">About</span>
             </a>
@@ -148,21 +148,21 @@
             <article class="card pulse-card" aria-labelledby="pulse-ports-title">
               <header class="card-head">
                 <h3 id="pulse-ports-title" class="card-title">Listening ports</h3>
-                <a class="card-link" href="#network" data-view="network">Network</a>
+                <a class="card-link" href="#/network" data-view="network">Network</a>
               </header>
               <div id="pulse-ports" class="pulse-slot"><p class="placeholder">Waiting for data…</p></div>
             </article>
             <article class="card pulse-card" aria-labelledby="pulse-processes-title">
               <header class="card-head">
                 <h3 id="pulse-processes-title" class="card-title">Busiest processes</h3>
-                <a class="card-link" href="#processes" data-view="processes">Processes</a>
+                <a class="card-link" href="#/processes" data-view="processes">Processes</a>
               </header>
               <div id="pulse-processes" class="pulse-slot"><p class="placeholder">Waiting for data…</p></div>
             </article>
             <article class="card pulse-card" aria-labelledby="pulse-dbs-title">
               <header class="card-head">
                 <h3 id="pulse-dbs-title" class="card-title">Databases</h3>
-                <a class="card-link" href="#databases" data-view="databases">Databases</a>
+                <a class="card-link" href="#/databases" data-view="databases">Databases</a>
               </header>
               <div id="pulse-dbs" class="pulse-slot"><p class="placeholder">Waiting for data…</p></div>
             </article>
