@@ -2961,6 +2961,11 @@ pre {
     border-radius: 0;
   }
 
+  /* keep the amber ring inside the bar so it is never clipped by the screen edge */
+  .nav-link:focus-visible {
+    outline-offset: -3px;
+  }
+
   .nav-label {
     font-size: 10.5px;
     line-height: 1.1;
@@ -3233,8 +3238,66 @@ pre {
   }
 }
 
+/* phones on Logs: turn the page into a fixed-height column so the log stream fills exactly
+   the space between the header and the bottom tab bar. The live tail is then on screen at
+   first paint instead of waiting below the fold, and only the list scrolls. */
+@media (max-width: 719.98px) {
+  body:has(#view-logs:not([hidden])) {
+    overflow: hidden;
+  }
+
+  body:has(#view-logs:not([hidden])) #app {
+    grid-template-rows: auto auto minmax(0, 1fr);
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  body:has(#view-logs:not([hidden])) .footer {
+    display: none;
+  }
+
+  body:has(#view-logs:not([hidden])) .main {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding-bottom: calc(70px + env(safe-area-inset-bottom, 0px));
+  }
+
+  #view-logs:not([hidden]) {
+    flex: 1 1 auto;
+    min-height: 0;
+    gap: 12px;
+  }
+
+  #view-logs:not([hidden]) .view-head {
+    padding-bottom: 12px;
+  }
+
+  #view-logs:not([hidden]) .log-toolbar {
+    padding: 10px 12px 12px;
+  }
+
+  #view-logs:not([hidden]) .log-panel {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  #view-logs:not([hidden]) .log-list {
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 0;
+  }
+}
+
 /* very narrow phones: keep chips and tiles readable at 320–360 px */
 @media (max-width: 379.98px) {
+  /* the stream already pins its tail above the tab bar, so the standing hint can go */
+  #view-logs:not([hidden]) .log-hint {
+    display: none;
+  }
+
   .stat-tile::before {
     display: none;
   }
