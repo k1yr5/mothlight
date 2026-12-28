@@ -116,6 +116,14 @@ function shortError(err, file) {
     message = message.split(file).join(base);
     const posix = file.split(path.sep).join("/");
     if (posix !== file) message = message.split(posix).join(base);
+    // Also drop any directory prefix that leads to this file, so no machine-specific
+    // directory survives in the message (native and posix spellings).
+    const dir = path.dirname(file);
+    if (dir && dir !== path.dirname(dir)) {
+      for (const prefix of new Set([dir + path.sep, dir.split(path.sep).join("/") + "/"])) {
+        message = message.split(prefix).join("");
+      }
+    }
   }
   message = message.replace(/\s+/g, " ").trim();
   if (!message) message = "Could not read database";
@@ -242,8 +250,10 @@ function normalizeFiles(files) {
   const resolved = [];
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   for (const entry of input) {
-    if (typeof entry !== "string" || entry.length === 0) continue;
-    const abs = path.resolve(entry);
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const abs = path.resolve(trimmed);
     const key = caseInsensitive ? abs.toLowerCase() : abs;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -284,4 +294,4 @@ function createSqliteCollector({ files = [] } = {}) {
   };
 }
 
-module.exports = { createSqliteCollector };
+module.exports = { createSqliteCollector, shortError, MAX_TABLES, MAX_ERROR_LENGTH };

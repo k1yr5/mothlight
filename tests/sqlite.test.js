@@ -8,7 +8,12 @@ const os = require("node:os");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 
-const { createSqliteCollector } = require("../src/collectors/sqlite.js");
+const {
+  createSqliteCollector,
+  shortError,
+  MAX_TABLES,
+  MAX_ERROR_LENGTH,
+} = require("../src/collectors/sqlite.js");
 
 const RECORD_KEYS = [
   "id",
@@ -110,6 +115,65 @@ test("returns an empty dbs list when no files are configured", () => {
   assert.deepEqual(createSqliteCollector({ files: [] }).collect(), { dbs: [] });
   assert.deepEqual(createSqliteCollector({ files: null }).collect(), { dbs: [] });
   assert.deepEqual(createSqliteCollector({ files: [null, 42, "", undefined] }).collect(), { dbs: [] });
+  assert.deepEqual(createSqliteCollector({ files: ["   ", "\t", "\r\n"] }).collect(), { dbs: [] });
+  assert.deepEqual(createSqliteCollector({ files: 7 }).collect(), { dbs: [] });
+});
+
+test("ignores blank entries and accepts a single path string", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "solo.sqlite");
+  createDb(file, "CREATE TABLE t (a); INSERT INTO t VALUES (1);");
+
+  const dbs = collectAll(["", "   ", file, "\t", file]);
+  assert.equal(dbs.length, 1);
+  assert.equal(dbs[0].path, file);
+  assert.equal(dbs[0].ok, true);
+  assert.deepEqual(dbs[0].tables, [{ name: "t", rows: 1, columns: 1 }]);
+
+  // A lone string is treated like a one-element list; padded paths are trimmed.
+  const single = createSqliteCollector({ files: `  ${file}  ` }).collect();
+  assert.equal(single.dbs.length, 1);
+  assert.equal(single.dbs[0].path, file);
+  assert.equal(single.dbs[0].ok, true);
+});
+
+test("shortError: one line, no directory paths, capped at 200 characters", () => {
+  const file = path.join(os.tmpdir(), "mothlight-sqlite-err", "shop.sqlite");
+  const dir = path.dirname(file);
+  const posixFile = file.split(path.sep).join("/");
+  const posixDir = dir.split(path.sep).join("/");
+
+  assert.equal(MAX_ERROR_LENGTH, 200);
+  assert.equal(shortError(new Error("file is not a database"), file), "file is not a database");
+  assert.equal(
+    shortError(new Error(`unable to open ${file}: locked`), file),
+    "unable to open shop.sqlite: locked"
+  );
+  assert.equal(
+    shortError(new Error(`cannot read ${posixFile} (busy)`), file),
+    "cannot read shop.sqlite (busy)"
+  );
+  assert.equal(
+    shortError(new Error(`failed at ${dir}${path.sep}other.sqlite`), file),
+    "failed at other.sqlite"
+  );
+  assert.equal(
+    shortError(new Error(`failed at ${posixDir}/other.sqlite`), file),
+    "failed at other.sqlite"
+  );
+  assert.equal(shortError(new Error("  disk\n I/O   error\tretry  "), file), "disk I/O error retry");
+  assert.equal(shortError(new Error("   "), file), "Could not read database");
+  assert.equal(shortError(null, file), "Could not read database");
+  assert.equal(shortError("plain string", file), "plain string");
+
+  const long = shortError(new Error("x".repeat(500)), file);
+  assert.equal(long.length, 200);
+  assert.ok(long.endsWith("..."));
+  assert.equal(shortError(new Error(file), file), "shop.sqlite");
+});
+
+test("MAX_TABLES matches the 60-table cap advertised in the contract", () => {
+  assert.equal(MAX_TABLES, 60);
 });
 
 test("inspects a SQLite database: header fields, PRAGMAs and table details", (t) => {
