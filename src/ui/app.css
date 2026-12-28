@@ -629,6 +629,33 @@ pre {
   border-color: var(--amber-line);
 }
 
+/* About is reachable from both the rail and the top bar; on wider screens keep the
+   top-bar link as the single glowing affordance so it matches every other route. */
+@media (min-width: 720px) {
+  #app:has(.about-link[aria-current="page"]) .nav-link-about[aria-current="page"] {
+    color: var(--muted);
+    background: transparent;
+    font-weight: 500;
+  }
+
+  #app:has(.about-link[aria-current="page"]) .nav-link-about[aria-current="page"] .nav-icon {
+    color: var(--faint);
+  }
+
+  #app:has(.about-link[aria-current="page"]) .nav-link-about[aria-current="page"]::before {
+    display: none;
+  }
+
+  #app:has(.about-link[aria-current="page"]) .nav-link-about[aria-current="page"]:hover {
+    color: var(--text);
+    background: rgba(27, 34, 43, 0.75);
+  }
+
+  #app:has(.about-link[aria-current="page"]) .nav-link-about[aria-current="page"]:hover .nav-icon {
+    color: var(--muted);
+  }
+}
+
 /* connection banner ------------------------------------------------------- */
 
 .conn-banner {
@@ -2070,6 +2097,19 @@ pre {
   gap: 6px;
 }
 
+/* the pills are whole-buffer totals even while filters narrow the rows below */
+.log-counts::before {
+  content: "Buffered totals";
+  flex-basis: 100%;
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
 .count-pill {
   display: inline-flex;
   align-items: baseline;
@@ -2314,6 +2354,41 @@ pre {
   font-weight: 600;
   line-height: 0.8;
   color: var(--amber);
+}
+
+/* wide screens: spread About into two editorial columns so the page uses its width:
+   story + read-only promise on the left, commands + instance ledger on the right */
+@media (min-width: 1180px) {
+  #about-content {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+    column-gap: 48px;
+    align-items: start;
+    max-width: none;
+  }
+
+  #about-content > .about-section:nth-child(1) {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  #about-content > .about-section:nth-child(2) {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  #about-content > .about-section:nth-child(3) {
+    grid-column: 2;
+    grid-row: 1;
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  #about-content > .about-section:nth-child(4) {
+    grid-column: 2;
+    grid-row: 2;
+  }
 }
 
 .about-section + .about-section {
