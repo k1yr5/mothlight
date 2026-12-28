@@ -2096,6 +2096,8 @@ pre {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: #3B4757 var(--ink);
 }
 
 .log-list:empty {
@@ -2129,6 +2131,11 @@ pre {
 
 .log-row:hover {
   background: rgba(27, 34, 43, 0.6);
+}
+
+.log-row:hover .log-time,
+.log-row:hover .log-source {
+  color: var(--text);
 }
 
 .log-time {
@@ -2180,6 +2187,21 @@ pre {
 .log-row.level-debug .log-text,
 .log-row.level-debug .log-source {
   color: var(--muted);
+}
+
+/* tinted rows get a slightly stronger wash on hover so the row under the
+   pointer stays easy to follow across the gutter */
+.log-row.level-error:hover {
+  background: rgba(226, 114, 91, 0.12);
+}
+
+.log-row.level-warn:hover {
+  background: rgba(242, 177, 60, 0.1);
+}
+
+.log-row.level-debug:hover .log-text,
+.log-row.level-debug:hover .log-source {
+  color: var(--text);
 }
 
 /* ==========================================================================
@@ -3005,6 +3027,55 @@ pre {
 
   .chip-key {
     letter-spacing: 0.1em;
+  }
+
+  /* tighten the header on narrow phones: visually hide the tiny chip keys (kept
+     for screen readers) so the values and the "updated" stamp share one row
+     instead of orphaning the stamp onto its own line at 320–360 px */
+  .topbar {
+    gap: 8px 8px;
+    padding: 10px 12px;
+  }
+
+  .topbar-status {
+    gap: 5px;
+  }
+
+  .chip-host,
+  .chip-mode {
+    gap: 0;
+    padding: 0 6px;
+  }
+
+  .chip-key {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .chip-host .chip-val {
+    max-width: 100px;
+  }
+
+  .live {
+    gap: 5px;
+    padding: 0 7px;
+  }
+
+  .chip-val,
+  .updated-at {
+    font-size: 11px;
+  }
+
+  .updated {
+    padding-left: 0;
   }
 
   #btn-pause {
