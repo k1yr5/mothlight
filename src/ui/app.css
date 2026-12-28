@@ -1023,7 +1023,7 @@ pre {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
   gap: 20px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .card {
@@ -1607,6 +1607,49 @@ pre {
   letter-spacing: 0.15em;
   text-transform: uppercase;
   color: var(--muted);
+}
+
+/* tablet and up: the Connections card keeps pace with Listening ports beside it,
+   so the four counters sit as a calm 2 x 2 ledger instead of a short strip with
+   dead column underneath */
+@media (min-width: 720px) {
+  .card-grid {
+    align-items: stretch;
+  }
+
+  .card:has(#net-conn-summary) {
+    display: flex;
+    flex-direction: column;
+  }
+
+  #net-conn-summary {
+    flex: 1 1 auto;
+    display: flex;
+    min-width: 0;
+  }
+
+  #net-conn-summary > .conn-grid {
+    flex: 1 1 auto;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: 1fr;
+    gap: 12px;
+  }
+
+  #net-conn-summary .conn-cell {
+    justify-content: center;
+    gap: 6px;
+    padding: 16px 18px;
+  }
+
+  #net-conn-summary .conn-num {
+    font-size: clamp(1.7rem, 1.3rem + 0.8vw, 2.25rem);
+    line-height: 1;
+  }
+
+  #net-conn-summary .conn-label {
+    font-size: 10.5px;
+    letter-spacing: 0.16em;
+  }
 }
 
 /* interfaces */
@@ -2256,6 +2299,23 @@ pre {
   margin-top: 10px;
 }
 
+/* editorial opening: a single amber drop cap on the first paragraph of About
+   (the section starts with its h3, so target the first paragraph by type) */
+#about-content > .about-section:first-child > p:first-of-type {
+  max-width: none;
+}
+
+#about-content > .about-section:first-child > p:first-of-type::first-letter {
+  float: left;
+  margin: 0.07em 0.14em 0 0;
+  padding-right: 0.02em;
+  font-family: var(--font-serif);
+  font-size: 3.25em;
+  font-weight: 600;
+  line-height: 0.8;
+  color: var(--amber);
+}
+
 .about-section + .about-section {
   margin-top: 24px;
   padding-top: 22px;
@@ -2577,6 +2637,11 @@ pre {
     letter-spacing: 0;
   }
 
+  /* the ports table fits on tablets; only phones need the sideways hint */
+  .table-hint-net {
+    display: none;
+  }
+
   .proc-table th:nth-child(2),
   .proc-table td:nth-child(2) {
     position: sticky;
@@ -2661,24 +2726,25 @@ pre {
   }
 
   .topbar-status {
-    gap: 6px;
+    gap: 5px;
   }
 
   .chip-host,
   .chip-mode {
     height: 28px;
-    gap: 6px;
-    padding: 0 8px;
+    gap: 5px;
+    padding: 0 7px;
   }
 
   .live {
     height: 28px;
-    padding: 0 9px;
+    gap: 6px;
+    padding: 0 8px;
   }
 
   .chip-val,
   .updated-at {
-    font-size: 11.5px;
+    font-size: 11px;
   }
 
   .chip-host .chip-val {
@@ -2686,7 +2752,16 @@ pre {
   }
 
   .updated {
-    padding: 0 0 0 2px;
+    padding: 0;
+  }
+
+  /* a hairline keeps the quiet timestamp from reading as part of the live pill */
+  .updated::before {
+    content: "";
+    align-self: center;
+    width: 1px;
+    height: 14px;
+    background: var(--hairline);
   }
 
   .updated-key {
@@ -2876,6 +2951,11 @@ pre {
 
   .card-title {
     font-size: 1.15rem;
+  }
+
+  .table-hint-net {
+    display: flex;
+    margin: 10px 2px 0;
   }
 
   .insight-card {
@@ -3076,6 +3156,10 @@ pre {
 
   .updated {
     padding-left: 0;
+  }
+
+  .updated::before {
+    display: none;
   }
 
   #btn-pause {
