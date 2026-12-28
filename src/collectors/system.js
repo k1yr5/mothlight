@@ -34,7 +34,7 @@
 const os = require('node:os');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
-const { parseMeminfo, parseDf, parseThermal, zeroMem, round1, clampPct } = require('../parse/system.js');
+const { parseMeminfo, parseDf, filterDisks, parseThermal, zeroMem, round1, clampPct } = require('../parse/system.js');
 
 const DF_TIMEOUT_MS = 1500;
 const DF_MAX_BUFFER = 1024 * 1024;
@@ -381,7 +381,10 @@ function createSystemCollector(opts = {}) {
     );
     let parsed = [];
     if (stdout !== null && stdout !== undefined && stdout !== '') {
-      parsed = attempt(() => parseDf(stdout), []);
+      // parseDf is a faithful parser; drop autofs placeholders, devfs,
+      // optical media and 100%-full read-only snap/mounted-image loop devices
+      // so they never show up as full disks.
+      parsed = attempt(() => filterDisks(parseDf(stdout)), []);
     }
     if (Array.isArray(parsed) && parsed.length > 0) return parsed;
     const root = attempt(() => diskFromStatfs('/', 'statfs', statfs('/')), null);

@@ -1571,7 +1571,7 @@ __modules["collectors/system.js"] = function (module, exports, require) {
 const os = require('node:os');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
-const { parseMeminfo, parseDf, parseThermal, zeroMem, round1, clampPct } = require('../parse/system.js');
+const { parseMeminfo, parseDf, filterDisks, parseThermal, zeroMem, round1, clampPct } = require('../parse/system.js');
 
 const DF_TIMEOUT_MS = 1500;
 const DF_MAX_BUFFER = 1024 * 1024;
@@ -1918,7 +1918,10 @@ function createSystemCollector(opts = {}) {
     );
     let parsed = [];
     if (stdout !== null && stdout !== undefined && stdout !== '') {
-      parsed = attempt(() => parseDf(stdout), []);
+      // parseDf is a faithful parser; drop autofs placeholders, devfs,
+      // optical media and 100%-full read-only snap/mounted-image loop devices
+      // so they never show up as full disks.
+      parsed = attempt(() => filterDisks(parseDf(stdout)), []);
     }
     if (Array.isArray(parsed) && parsed.length > 0) return parsed;
     const root = attempt(() => diskFromStatfs('/', 'statfs', statfs('/')), null);
@@ -4958,6 +4961,45 @@ function parseDf(text) {
 }
 
 /**
+ * Filesystem types reported by df that are memory- or image-backed and can
+ * never "fill up" in a way worth warning about: devfs is a device tree,
+ * squashfs and optical images are read-only and always report 100% used.
+ */
+const VIRTUAL_FS = new Set(['devfs', 'squashfs', 'iso9660', 'cd9660', 'udf']);
+const LOOP_DEVICE = /^\/dev\/loop\d+$/;
+
+/**
+ * True when a df disk row describes real writable storage worth showing.
+ * Drops zero-sized placeholders (macOS autofs `map -hosts` often prints
+ * `0 0 0 100% /net`), read-only image filesystems such as snap squashfs
+ * mounts (`/dev/loopN` with no space available), optical media and devfs.
+ * tmpfs/overlay/zfs/btrfs rows are kept: they can genuinely fill up.
+ *
+ * @param {object} disk
+ * @returns {boolean}
+ */
+function isStorageDisk(disk) {
+  if (!disk || typeof disk !== 'object') return false;
+  const total = Number(disk.totalBytes);
+  if (!Number.isFinite(total) || total <= 0) return false;
+  const fsName = typeof disk.fs === 'string' ? disk.fs.trim().toLowerCase() : '';
+  if (VIRTUAL_FS.has(fsName)) return false;
+  if (LOOP_DEVICE.test(fsName) && !(Number(disk.availBytes) > 0)) return false;
+  return true;
+}
+
+/**
+ * Keep only the rows of a parsed disk list that represent real storage.
+ * Non-array input yields [].
+ *
+ * @param {Array<object>} disks
+ * @returns {Array<object>}
+ */
+function filterDisks(disks) {
+  return Array.isArray(disks) ? disks.filter(isStorageDisk) : [];
+}
+
+/**
  * Parse /proc/stat CPU time lines: the aggregate `cpu` row and each
  * `cpuN` row. Times are USER_HZ ticks. Non-CPU rows (intr, ctxt, btime,
  * processes, ...) are ignored.
@@ -5071,6 +5113,8 @@ function parseThermal(input) {
 module.exports = {
   parseMeminfo,
   parseDf,
+  filterDisks,
+  isStorageDisk,
   parseProcStat,
   parseThermal,
   zeroMem,

@@ -180,6 +180,45 @@ function parseDf(text) {
 }
 
 /**
+ * Filesystem types reported by df that are memory- or image-backed and can
+ * never "fill up" in a way worth warning about: devfs is a device tree,
+ * squashfs and optical images are read-only and always report 100% used.
+ */
+const VIRTUAL_FS = new Set(['devfs', 'squashfs', 'iso9660', 'cd9660', 'udf']);
+const LOOP_DEVICE = /^\/dev\/loop\d+$/;
+
+/**
+ * True when a df disk row describes real writable storage worth showing.
+ * Drops zero-sized placeholders (macOS autofs `map -hosts` often prints
+ * `0 0 0 100% /net`), read-only image filesystems such as snap squashfs
+ * mounts (`/dev/loopN` with no space available), optical media and devfs.
+ * tmpfs/overlay/zfs/btrfs rows are kept: they can genuinely fill up.
+ *
+ * @param {object} disk
+ * @returns {boolean}
+ */
+function isStorageDisk(disk) {
+  if (!disk || typeof disk !== 'object') return false;
+  const total = Number(disk.totalBytes);
+  if (!Number.isFinite(total) || total <= 0) return false;
+  const fsName = typeof disk.fs === 'string' ? disk.fs.trim().toLowerCase() : '';
+  if (VIRTUAL_FS.has(fsName)) return false;
+  if (LOOP_DEVICE.test(fsName) && !(Number(disk.availBytes) > 0)) return false;
+  return true;
+}
+
+/**
+ * Keep only the rows of a parsed disk list that represent real storage.
+ * Non-array input yields [].
+ *
+ * @param {Array<object>} disks
+ * @returns {Array<object>}
+ */
+function filterDisks(disks) {
+  return Array.isArray(disks) ? disks.filter(isStorageDisk) : [];
+}
+
+/**
  * Parse /proc/stat CPU time lines: the aggregate `cpu` row and each
  * `cpuN` row. Times are USER_HZ ticks. Non-CPU rows (intr, ctxt, btime,
  * processes, ...) are ignored.
@@ -293,6 +332,8 @@ function parseThermal(input) {
 module.exports = {
   parseMeminfo,
   parseDf,
+  filterDisks,
+  isStorageDisk,
   parseProcStat,
   parseThermal,
   zeroMem,

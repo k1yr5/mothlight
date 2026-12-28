@@ -6,6 +6,8 @@ const assert = require('node:assert/strict');
 const {
   parseMeminfo,
   parseDf,
+  filterDisks,
+  isStorageDisk,
   parseProcStat,
   parseThermal,
 } = require('../src/parse/system.js');
@@ -106,6 +108,11 @@ const DF_DISKS = [
     usedPct: 0,
   },
 ];
+
+// The collector drops the zero-sized macOS autofs placeholder (`map -hosts`)
+// from df output; parseDf itself stays faithful. tmpfs is real RAM-backed
+// storage that can fill up, so it stays.
+const DF_COLLECTED_DISKS = DF_DISKS.filter((d) => d.fs !== 'map -hosts');
 
 function makeExec(handler) {
   const calls = [];
@@ -250,6 +257,63 @@ test('parseDf: header-only, empty, junk, Buffer and CRLF input', () => {
   assert.deepEqual(odd, [
     { mount: '/data dir', fs: '/dev/x', totalBytes: 2 * KIB, usedBytes: 1 * KIB, availBytes: 1 * KIB, usedPct: 100 },
   ]);
+});
+
+test('parseDf: zero-block pseudo filesystems with "-" capacity are skipped (real GNU df output)', () => {
+  const text = [
+    'Filesystem     1024-blocks    Used Available Capacity Mounted on',
+    'sysfs                    0       0         0        - /sys',
+    'proc                     0       0         0        - /proc',
+    'udev               8123456       0   8123456       0% /dev',
+    'tmpfs               404092    1160    402932       1% /run',
+  ].join('\n');
+  assert.deepEqual(parseDf(text), [
+    { mount: '/dev', fs: 'udev', totalBytes: 8123456 * KIB, usedBytes: 0, availBytes: 8123456 * KIB, usedPct: 0 },
+    { mount: '/run', fs: 'tmpfs', totalBytes: 404092 * KIB, usedBytes: 1160 * KIB, availBytes: 402932 * KIB, usedPct: 1 },
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// filterDisks / isStorageDisk
+// ---------------------------------------------------------------------------
+
+test('filterDisks: drops zero-sized autofs, devfs, read-only images and full loop devices', () => {
+  const disk = (fs, extra = {}) => ({
+    mount: '/mnt/x',
+    fs,
+    totalBytes: 100 * KIB,
+    usedBytes: 40 * KIB,
+    availBytes: 60 * KIB,
+    usedPct: 40,
+    ...extra,
+  });
+  const rows = [
+    disk('map -hosts', { mount: '/net', totalBytes: 0, usedBytes: 0, availBytes: 0, usedPct: 100 }),
+    disk('map auto_home', { mount: '/home', totalBytes: 0, usedBytes: 0, availBytes: 0, usedPct: 100 }),
+    disk('devfs', { mount: '/dev', totalBytes: 368 * 512, usedBytes: 368 * 512, availBytes: 0, usedPct: 100 }),
+    disk('squashfs', { usedBytes: 100 * KIB, availBytes: 0, usedPct: 100 }),
+    disk('iso9660', { mount: '/media/cdrom', usedBytes: 100 * KIB, availBytes: 0, usedPct: 100 }),
+    disk('udf', { mount: '/media/dvd', usedBytes: 100 * KIB, availBytes: 0, usedPct: 100 }),
+    disk('/dev/loop0', { mount: '/snap/core22/1380', usedBytes: 100 * KIB, availBytes: 0, usedPct: 100 }),
+    disk('/dev/loop12', { mount: '/snap/core20/2105', usedBytes: 100 * KIB, availBytes: 0, usedPct: 100 }),
+    // Kept rows:
+    disk('/dev/sda1', { mount: '/' }),
+    disk('tmpfs', { mount: '/run' }),
+    disk('overlay', { mount: '/var/lib/docker' }),
+    disk('/dev/loop3', { mount: '/mnt/image.img', usedBytes: 20 * KIB, availBytes: 80 * KIB, usedPct: 20 }),
+    disk('zfs', { mount: '/tank' }),
+  ];
+  assert.deepEqual(
+    filterDisks(rows).map((d) => `${d.fs}@${d.mount}`),
+    ['/dev/sda1@/', 'tmpfs@/run', 'overlay@/var/lib/docker', '/dev/loop3@/mnt/image.img', 'zfs@/tank']
+  );
+  // Pure / tolerant: non-arrays and junk entries never throw.
+  assert.deepEqual(filterDisks(null), []);
+  assert.deepEqual(filterDisks(undefined), []);
+  assert.deepEqual(filterDisks('nope'), []);
+  assert.deepEqual(filterDisks([null, undefined, 42, {}, { fs: 'x', totalBytes: NaN }]), []);
+  assert.equal(isStorageDisk(disk('DEVFS')), false);
+  assert.equal(isStorageDisk({ ...disk('/dev/loop0'), availBytes: 1 }), true);
 });
 
 // ---------------------------------------------------------------------------
@@ -429,7 +493,7 @@ test('collector (linux): full snapshot with deltas, meminfo, df, load, uptime, t
     },
     load: [0.52, 0.44, 0.31],
     uptimeSec: 123456,
-    disks: DF_DISKS,
+    disks: DF_COLLECTED_DISKS,
     temps: [
       { label: 'thermal_zone0', celsius: 45 },
       { label: 'thermal_zone1', celsius: 38.5 },
@@ -450,7 +514,7 @@ test('collector (linux): full snapshot with deltas, meminfo, df, load, uptime, t
   const second = collector.collect(first);
   assert.deepEqual(second.cpu, { model: 'Fake Xeon', cores: 2, usagePct: 18, perCore: [35, 6.7] });
   assert.deepEqual(second.mem, first.mem);
-  assert.deepEqual(second.disks, DF_DISKS);
+  assert.deepEqual(second.disks, DF_COLLECTED_DISKS);
   assert.deepEqual(second.temps, first.temps);
 
   // Third call: identical counters (zero delta) falls back to since-boot:
@@ -557,7 +621,7 @@ const FALLBACK_DISK = {
   usedPct: 63.2,
 };
 
-test('collector (unix): df -kP output is used as-is and statfs is not consulted', () => {
+test('collector (unix): df -kP output is used (minus placeholder rows) and statfs is not consulted', () => {
   const exec = makeExec(DF_FIXTURE);
   let statfsCalls = 0;
   const collector = createSystemCollector(
@@ -570,12 +634,47 @@ test('collector (unix): df -kP output is used as-is and statfs is not consulted'
     })
   );
   const snap = collector.collect();
-  assert.deepEqual(snap.disks, DF_DISKS);
+  assert.deepEqual(snap.disks, DF_COLLECTED_DISKS);
   assert.equal(exec.calls.length, 1);
   assert.equal(exec.calls[0].file, 'df');
   assert.deepEqual(exec.calls[0].args, ['-kP']);
   assert.equal(exec.calls[0].options.timeout, 1500);
   assert.equal(statfsCalls, 0);
+});
+
+test('collector (unix): snap squashfs, devfs and autofs rows never surface as full disks', () => {
+  const text = [
+    'Filesystem     1024-blocks      Used Available Capacity Mounted on',
+    '/dev/root         41019912  12345678  28674234      31% /',
+    'devfs                   368       368         0     100% /dev',
+    'map -hosts                0         0         0     100% /net',
+    'map auto_home             0         0         0     100% /home',
+    '/dev/loop0            63488     63488         0     100% /snap/core20/2105',
+    '/dev/loop1            70656     70656         0     100% /snap/lxd/25000',
+    'tmpfs                  5120         0      5120       0% /run/lock',
+    'tmpfs                404096      1024    403072       1% /run/user/1000',
+  ].join('\n');
+  const exec = makeExec(text);
+  const collector = createSystemCollector(
+    baseOpts({
+      platform: 'darwin',
+      execFn: exec,
+      statfs: () => {
+        throw new Error('statfs should not be needed');
+      },
+    })
+  );
+  const snap = collector.collect();
+  assert.deepEqual(
+    snap.disks.map((d) => [d.mount, d.fs, d.usedPct]),
+    [
+      ['/', '/dev/root', 31],
+      ['/run/lock', 'tmpfs', 0],
+      ['/run/user/1000', 'tmpfs', 1],
+    ]
+  );
+  assert.equal(exec.calls.length, 1);
+  assert.equal(snap.disks.some((d) => d.usedPct >= 85), false);
 });
 
 test('collector (unix): falls back to statfs("/") when df returns null, empty, junk or throws', () => {
