@@ -14,7 +14,10 @@ packaging pass (`3526e71`: optional installer `SHA256` pin, `VERSION` validation
 health check without the token on `wget`'s command line), `ps`/PowerShell parser hardening
 (`80a20a8`), insights robustness fixes (`fb77044`), and HTTP-status level classification plus
 docker-wrapper flattening in the log-line parser (`f3f1756`). Line numbers refer to the files as of
-`f3f1756`.
+`f3f1756`; commits that landed while this pass was finishing (`53eec7e` demo byte-counter deltas,
+`770bb02` system tests, `d3d7b31` log-parser tests and docs, `098c8ba` negative numbers accepted
+only for `--interval`/`--history`, which still clamp) were re-read by diff and carry no
+security-relevant change.
 
 mothlight is a read-only window into a single machine: live logs, listening ports and connections,
 CPU / memory / disks / network, processes, SQLite databases and plain-language observations. It is
