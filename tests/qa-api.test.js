@@ -1002,6 +1002,22 @@ test('flag-like values for value options are rejected as missing values (exit 2)
   }
 });
 
+// Regression: SPEC §4 clamps --interval to 500..60000 and --history to 10..2000. Observed at c05f1e0:
+// `--interval -5 --history -1` exits 2 ("--interval needs a value.") because takeValue() rejects any
+// next arg starting with "-"; the inline form `--interval=-5 --history=-1` still clamps to 500/10 and
+// parseIntInRange explicitly accepts negative integers. Unskip once space-separated negatives clamp too
+// (or SPEC explicitly forbids negative values for these flags).
+const SKIP_NEGATIVE_CLAMP =
+  SKIP_BUNDLE ||
+  'TODO: takeValue() rejects space-separated negative numbers for --interval/--history (exit 2 instead of clamping)';
+test('negative --interval/--history values in space-separated form are clamped, not rejected as missing', { skip: SKIP_NEGATIVE_CLAMP }, async () => {
+  const r = await runCli(['--json', '--demo', '--interval', '-5', '--history', '-1']);
+  assert.equal(r.code, 0, `negative numeric values should clamp and exit 0\nstderr: ${r.stderr}`);
+  const snap = JSON.parse(r.stdout);
+  assert.equal(snap.meta.intervalMs, 500, 'interval=-5 clamped to 500');
+  assert.equal(snap.meta.historySize, 10, 'history=-1 clamped to 10');
+});
+
 // Regression: SPEC §5 runs tickNow every intervalMs. Observed live at 7539663 on Windows:
 // `--no-open --port 0 --interval 500` produced SSE snapshot frames ~1.3-1.5 s apart because
 // tickNow runs synchronous collectors (PowerShell Get-Process / netstat via execFileSync) on
