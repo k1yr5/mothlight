@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0E1116">
+  <meta name="description" content="Hold a light up to your server: live logs, ports, processes and SQLite files in one calm page.">
+  <title>mothlight — hold a light up to your server</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <div id="app" class="app">
+    <header class="topbar" role="banner">
+      <div class="topbar-brand">
+        <h1 class="brand">
+          <a class="brand-link" href="#pulse" data-view="pulse" aria-label="mothlight — Pulse">
+            <img id="brand-mark" class="brand-mark" src="/assets/icon.svg" alt="" width="32" height="32">
+            <span class="brand-word">mothlight</span>
+          </a>
+        </h1>
+      </div>
+
+      <div class="topbar-status">
+        <span class="chip chip-host"><span class="chip-key">host</span> <span class="chip-val" id="host-chip">—</span></span>
+        <span class="chip chip-mode"><span class="chip-key">mode</span> <span class="chip-val" id="mode-chip">—</span></span>
+        <span class="live" id="live-indicator" role="status" aria-live="polite" aria-atomic="true">
+          <span class="live-dot" id="live-dot" aria-hidden="true"></span>
+          <span class="live-label" id="live-label">Connecting</span>
+        </span>
+        <span class="updated"><span class="updated-key">updated</span> <span class="updated-at" id="updated-at">—</span></span>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" id="btn-pause" class="btn btn-quiet" aria-pressed="false">Pause</button>
+        <a class="about-link" href="#about" data-view="about" aria-label="About mothlight">
+          <svg class="icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><circle cx="12" cy="7.7" r="0.9" fill="currentColor" stroke="none"/></svg>
+          <span class="about-link-label">About</span>
+        </a>
+      </div>
+    </header>
+
+    <div id="conn-banner" class="conn-banner" role="alert" hidden></div>
+
+    <div class="rail">
+      <nav id="nav" class="nav" aria-label="Sections">
+        <ul class="nav-list">
+          <li class="nav-item">
+            <a class="nav-link" href="#pulse" data-view="pulse" aria-current="page">
+              <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6 4 12 2.5-6h5"/></svg>
+              <span class="nav-label">Pulse</span>
+            </a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link" href="#logs" data-view="logs">
+              <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h16M4 17h9"/></svg>
+              <span class="nav-label">Logs</span>
+            </a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link" href="#network" data-view="network">
+              <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.8 2.4 2.8 14.6 0 17M12 3.5c-2.8 2.4-2.8 14.6 0 17"/></svg>
+              <span class="nav-label">Network</span>
+            </a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link" href="#processes" data-view="processes">
+              <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9.5 3.5V7M14.5 3.5V7M9.5 17v3.5M14.5 17v3.5M3.5 9.5H7M3.5 14.5H7M17 9.5h3.5M17 14.5h3.5"/></svg>
+              <span class="nav-label">Processes</span>
+            </a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link" href="#databases" data-view="databases">
+              <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="7.5" ry="3"/><path d="M4.5 6v12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3V6"/><path d="M4.5 12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3"/></svg>
+              <span class="nav-label">Databases</span>
+            </a>
+          </li>
+          <li class="nav-item nav-item-about">
+            <a class="nav-link nav-link-about" href="#about" data-view="about">
+              <svg class="icon nav-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><circle cx="12" cy="7.7" r="0.9" fill="currentColor" stroke="none"/></svg>
+              <span class="nav-label">About</span>
+            </a>
+          </li>
+        </ul>
+      </nav>
+    </div>
+
+    <main id="main" class="main" tabindex="-1">
+      <noscript>
+        <p class="noscript">mothlight needs JavaScript to show live data. The raw snapshot is still available at <a href="/api/snapshot">/api/snapshot</a>.</p>
+      </noscript>
+
+      <!-- Pulse -->
+      <section id="view-pulse" class="view" aria-labelledby="pulse-title">
+        <header class="view-head">
+          <h2 id="pulse-title" class="view-title">Pulse</h2>
+          <p class="view-lede">A calm read on this host: whether anything is wrong right now, and where to look.</p>
+        </header>
+
+        <div class="headline-block">
+          <p id="headline" class="headline">Hold a light up to your server.</p>
+          <p id="headline-sub" class="headline-sub">Waiting for the first snapshot from this host.</p>
+        </div>
+
+        <div class="stat-grid" role="group" aria-label="Key numbers">
+          <article id="stat-cpu" class="stat-tile stat-tile-cpu" data-metric="cpu" aria-labelledby="stat-cpu-label">
+            <h3 id="stat-cpu-label" class="stat-label">CPU</h3>
+            <p class="stat-value">—</p>
+            <p class="stat-sub">Waiting for data</p>
+            <canvas class="spark" width="240" height="44" aria-hidden="true"></canvas>
+          </article>
+          <article id="stat-mem" class="stat-tile stat-tile-mem" data-metric="mem" aria-labelledby="stat-mem-label">
+            <h3 id="stat-mem-label" class="stat-label">Memory</h3>
+            <p class="stat-value">—</p>
+            <p class="stat-sub">Waiting for data</p>
+            <canvas class="spark" width="240" height="44" aria-hidden="true"></canvas>
+          </article>
+          <article id="stat-disk" class="stat-tile stat-tile-disk" data-metric="disk" aria-labelledby="stat-disk-label">
+            <h3 id="stat-disk-label" class="stat-label">Disk</h3>
+            <p class="stat-value">—</p>
+            <p class="stat-sub">Waiting for data</p>
+            <canvas class="spark" width="240" height="44" aria-hidden="true"></canvas>
+          </article>
+          <article id="stat-net" class="stat-tile stat-tile-net" data-metric="net" aria-labelledby="stat-net-label">
+            <h3 id="stat-net-label" class="stat-label">Network</h3>
+            <p class="stat-value">—</p>
+            <p class="stat-sub">Waiting for data</p>
+            <canvas class="spark" width="240" height="44" aria-hidden="true"></canvas>
+          </article>
+        </div>
+
+        <div class="pulse-grid">
+          <article class="card insights-card" aria-labelledby="insights-title">
+            <header class="card-head">
+              <h3 id="insights-title" class="card-title">Observations</h3>
+              <span class="count-badge" id="insight-count">0</span>
+            </header>
+            <ul id="insight-list" class="insight-list">
+              <li class="placeholder">Reading the first snapshot…</li>
+            </ul>
+          </article>
+
+          <div class="pulse-side">
+            <article class="card pulse-card" aria-labelledby="pulse-ports-title">
+              <header class="card-head">
+                <h3 id="pulse-ports-title" class="card-title">Listening ports</h3>
+                <a class="card-link" href="#network" data-view="network">Network</a>
+              </header>
+              <div id="pulse-ports" class="pulse-slot"><p class="placeholder">Waiting for data…</p></div>
+            </article>
+            <article class="card pulse-card" aria-labelledby="pulse-processes-title">
+              <header class="card-head">
+                <h3 id="pulse-processes-title" class="card-title">Busiest processes</h3>
+                <a class="card-link" href="#processes" data-view="processes">Processes</a>
+              </header>
+              <div id="pulse-processes" class="pulse-slot"><p class="placeholder">Waiting for data…</p></div>
+            </article>
+            <article class="card pulse-card" aria-labelledby="pulse-dbs-title">
+              <header class="card-head">
+                <h3 id="pulse-dbs-title" class="card-title">Databases</h3>
+                <a class="card-link" href="#databases" data-view="databases">Databases</a>
+              </header>
+              <div id="pulse-dbs" class="pulse-slot"><p class="placeholder">Waiting for data…</p></div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Logs -->
+      <section id="view-logs" class="view" aria-labelledby="logs-title" hidden>
+        <header class="view-head">
+          <h2 id="logs-title" class="view-title">Logs</h2>
+          <p class="view-lede">Lines from the files mothlight is following, newest at the bottom.</p>
+        </header>
+
+        <div class="log-toolbar" role="search" aria-label="Filter log lines">
+          <div class="field">
+            <label class="field-label" for="log-filter-level">Level</label>
+            <select id="log-filter-level" class="select">
+              <option value="" selected>All levels</option>
+              <option value="error">Error</option>
+              <option value="warn">Warn</option>
+              <option value="info">Info</option>
+              <option value="debug">Debug</option>
+              <option value="plain">Plain</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="log-filter-source">Source</label>
+            <select id="log-filter-source" class="select">
+              <option value="" selected>All sources</option>
+            </select>
+          </div>
+          <div class="field field-search">
+            <label class="field-label" for="log-search">Search</label>
+            <input id="log-search" class="input" type="search" placeholder="Filter by text" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </div>
+          <button type="button" id="log-clear" class="btn btn-quiet log-clear">Clear view</button>
+        </div>
+
+        <div class="log-bar">
+          <div id="log-counts" class="log-counts" role="group" aria-label="Line counts in this view">
+            <span class="count-pill is-error"><span class="count-label">Errors</span> <span class="count-num" id="count-error">0</span></span>
+            <span class="count-pill is-warn"><span class="count-label">Warns</span> <span class="count-num" id="count-warn">0</span></span>
+            <span class="count-pill is-info"><span class="count-label">Info</span> <span class="count-num" id="count-info">0</span></span>
+            <span class="count-pill is-total"><span class="count-label">Total</span> <span class="count-num" id="count-total">0</span></span>
+          </div>
+          <p class="log-hint">Newest lines stay at the bottom.</p>
+        </div>
+
+        <div class="log-panel card">
+          <ol id="log-list" class="log-list" aria-label="Log lines" tabindex="0"></ol>
+          <p id="log-empty" class="empty log-empty">No log lines yet. New lines will appear here as the files grow.</p>
+        </div>
+      </section>
+
+      <!-- Network -->
+      <section id="view-network" class="view" aria-labelledby="network-title" hidden>
+        <header class="view-head">
+          <h2 id="network-title" class="view-title">Network</h2>
+          <p class="view-lede">Listening ports, open connections and traffic on this host.</p>
+        </header>
+
+        <div class="card-grid">
+          <article class="card" aria-labelledby="net-ports-title">
+            <header class="card-head">
+              <h3 id="net-ports-title" class="card-title">Listening ports</h3>
+              <p class="card-note">Sockets waiting for connections</p>
+            </header>
+            <div id="net-ports" class="data-slot"><p class="placeholder">Waiting for data…</p></div>
+          </article>
+
+          <article class="card" aria-labelledby="net-conn-title">
+            <header class="card-head">
+              <h3 id="net-conn-title" class="card-title">Connections</h3>
+              <p class="card-note">TCP and UDP sockets seen on this host</p>
+            </header>
+            <div id="net-conn-summary" class="data-slot"><p class="placeholder">Waiting for data…</p></div>
+          </article>
+        </div>
+
+        <article class="card" aria-labelledby="net-ifaces-title">
+          <header class="card-head">
+            <h3 id="net-ifaces-title" class="card-title">Interfaces</h3>
+            <p class="card-note">Addresses and traffic per network interface</p>
+          </header>
+          <div id="net-ifaces" class="data-slot"><p class="placeholder">Waiting for data…</p></div>
+        </article>
+
+        <article class="card" aria-labelledby="net-remotes-title">
+          <header class="card-head">
+            <h3 id="net-remotes-title" class="card-title">Top remote peers</h3>
+            <p class="card-note">Where most established connections come from</p>
+          </header>
+          <div id="net-remotes" class="data-slot"><p class="placeholder">Waiting for data…</p></div>
+        </article>
+      </section>
+
+      <!-- Processes -->
+      <section id="view-processes" class="view" aria-labelledby="processes-title" hidden>
+        <header class="view-head">
+          <h2 id="processes-title" class="view-title">Processes</h2>
+          <p class="view-lede">The busiest processes on this host right now, highest CPU first.</p>
+        </header>
+
+        <div class="card table-card">
+          <div class="table-wrap" role="region" aria-label="Process table" tabindex="0">
+            <table id="proc-table" class="table proc-table">
+              <caption class="sr-only">Top processes by CPU, up to 15 rows</caption>
+              <thead>
+                <tr>
+                  <th scope="col" class="col-num">PID</th>
+                  <th scope="col">Process</th>
+                  <th scope="col">User</th>
+                  <th scope="col" class="col-num">CPU</th>
+                  <th scope="col" class="col-num">Memory</th>
+                  <th scope="col" class="col-num">RSS</th>
+                  <th scope="col" class="col-num">Elapsed</th>
+                  <th scope="col">Command</th>
+                </tr>
+              </thead>
+              <tbody id="proc-rows"></tbody>
+            </table>
+            <p id="proc-empty" class="empty">Waiting for process data…</p>
+          </div>
+        </div>
+
+        <p id="proc-note" class="note">Showing the 15 busiest processes. A dash means the value is not available on this platform; CPU can pass 100% on multi-core hosts.</p>
+      </section>
+
+      <!-- Databases -->
+      <section id="view-databases" class="view" aria-labelledby="databases-title" hidden>
+        <header class="view-head">
+          <h2 id="databases-title" class="view-title">Databases</h2>
+          <p class="view-lede">SQLite files opened read-only: size, write-ahead log and tables.</p>
+        </header>
+
+        <div id="db-list" class="db-list"></div>
+        <p id="db-empty" class="empty db-empty">No SQLite databases are being watched. Start mothlight with <code>--db</code> and a path to a database file to see it here.</p>
+      </section>
+
+      <!-- About -->
+      <section id="view-about" class="view" aria-labelledby="about-title" hidden>
+        <header class="view-head">
+          <h2 id="about-title" class="view-title">About</h2>
+          <p class="view-lede">Hold a light up to your server.</p>
+        </header>
+
+        <div id="about-content" class="prose card">
+          <p>mothlight is one small file you can run on a server. It opens a calm page that shows what the machine is doing right now — live logs, listening ports, connections, CPU, memory, disks, processes and SQLite files — so you can tell whether anything is wrong and where to look.</p>
+          <h3>What it reads</h3>
+          <ul>
+            <li><strong>Logs</strong> — lines from the files you point it at, tagged by level and source.</li>
+            <li><strong>Network</strong> — listening sockets, connection counts, interfaces and traffic rates.</li>
+            <li><strong>System</strong> — CPU, memory, swap, load, uptime, disks and temperatures.</li>
+            <li><strong>Processes</strong> — the 15 busiest processes, highest CPU first.</li>
+            <li><strong>Databases</strong> — SQLite size, write-ahead log and table row counts.</li>
+            <li><strong>Observations</strong> — plain-language notes from fixed rules, gathered on the Pulse view.</li>
+          </ul>
+          <h3>What it never does</h3>
+          <ul>
+            <li>It never writes to your logs or databases. SQLite files are opened read-only.</li>
+            <li>It keeps no accounts, sends no telemetry and loads nothing from other sites.</li>
+            <li>It listens on <code>127.0.0.1</code> by default. Exposing it to a network requires a token.</li>
+            <li>Its observations come from fixed rules in the source you can read, not from guesswork.</li>
+          </ul>
+        </div>
+
+        <p class="about-meta">mothlight <span id="version-text" class="version">—</span> · <a href="https://github.com/k1yr5/mothlight" rel="noopener noreferrer">github.com/k1yr5/mothlight</a></p>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p class="footer-line">mothlight · hold a light up to your server · read-only, local by default</p>
+    </footer>
+  </div>
+
+  <template id="tpl-empty">
+    <p class="empty">Nothing to show right now.</p>
+  </template>
+</body>
+</html>
