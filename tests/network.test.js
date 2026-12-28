@@ -1051,3 +1051,40 @@ test('collector (linux): accepts Buffer output from readFile and recovers rates 
   assert.equal(eth.rxBps, 15000);
   assert.equal(eth.txBps, 400);
 });
+
+test('collector (linux): keeps the rate baseline across a transient /proc/net/dev failure', () => {
+  let clock = 10_000;
+  let mode = 'buffer';
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile: (file) => {
+      if (file !== '/proc/net/dev') throw new Error('unexpected read');
+      if (mode === 'fail') throw new Error('EACCES');
+      return Buffer.from(mode === 'buffer' ? PROC_NET_DEV_T0 : PROC_NET_DEV_T1, 'utf8');
+    },
+    exec: fakeLinuxExec([]),
+    now: () => clock,
+  });
+  const first = collector.collect();
+  assert.equal(first.interfaces.find((i) => i.name === 'eth0').rxBytes, 1000000);
+  assert.equal(first.interfaces.find((i) => i.name === 'eth0').rxBps, null);
+
+  // transient /proc read failure: byte counters become null, sockets still collected
+  clock = 11_000;
+  mode = 'fail';
+  const broken = collector.collect(first);
+  const ethBroken = broken.interfaces.find((i) => i.name === 'eth0');
+  assert.equal(ethBroken.rxBytes, null);
+  assert.equal(ethBroken.rxBps, null);
+  assert.equal(broken.ports.length, first.ports.length);
+
+  // next good read resumes rates against the last good sample (t0 -> t2 = 2 s)
+  clock = 12_000;
+  mode = 'ok';
+  const recovered = collector.collect(broken);
+  const eth = recovered.interfaces.find((i) => i.name === 'eth0');
+  assert.equal(eth.rxBytes, 1030000);
+  assert.equal(eth.rxBps, 15000);
+  assert.equal(eth.txBps, 400);
+});
