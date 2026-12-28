@@ -13,6 +13,8 @@ const {
 const {
   createProcessCollector,
   TOP_N,
+  WINDOWS_ENCODING_PREFIX,
+  WINDOWS_PIPELINE,
   WINDOWS_COMMAND,
   UNIX_ARGS,
   UNIX_ARGS_NO_SORT,
@@ -349,10 +351,20 @@ test('collector (win32): exact PowerShell invocation, parsing, memPct and top-15
   const call = exec.calls[0];
   assert.equal(call.file, 'powershell');
   assert.deepEqual(call.args, ['-NoProfile', '-Command', WINDOWS_COMMAND]);
+  // The Get-Process pipeline is exactly the one SPEC §7 names; the encoding
+  // switch runs first in the same invocation so non-ASCII process names are
+  // sent as UTF-8 instead of the console's OEM code page.
   assert.equal(
-    WINDOWS_COMMAND,
+    WINDOWS_PIPELINE,
     'Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 Id,ProcessName,CPU,WorkingSet64 | ConvertTo-Json -Compress'
   );
+  assert.equal(
+    WINDOWS_ENCODING_PREFIX,
+    'try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}; '
+  );
+  assert.equal(WINDOWS_COMMAND, WINDOWS_ENCODING_PREFIX + WINDOWS_PIPELINE);
+  assert.ok(WINDOWS_COMMAND.endsWith(WINDOWS_PIPELINE));
+  assert.equal(call.args[2], `${WINDOWS_ENCODING_PREFIX}${WINDOWS_PIPELINE}`);
   assert.equal(call.options.timeout, 2500);
   assert.equal(call.options.timeout, WINDOWS_TIMEOUT_MS);
 
@@ -1266,4 +1278,76 @@ test('collector (linux): all three ps invocations failing yields []', () => {
   assert.deepEqual(createProcessCollector({ platform: 'linux', exec }).collect(), []);
   assert.equal(exec.calls.length, 3);
   assert.deepEqual(exec.calls.map((c) => c.args), [UNIX_ARGS, UNIX_ARGS_NO_SORT, UNIX_ARGS_BASIC]);
+});
+
+test('parseWindowsProcesses: non-ASCII process names survive UTF-8 output', () => {
+  const rows = [
+    { Id: 3001, ProcessName: 'café.exe', CPU: 12.5, WorkingSet64: 4096 },
+    { Id: 3002, ProcessName: 'Görev Yöneticisi', CPU: null, WorkingSet64: 8192 },
+    { Id: 3003, ProcessName: '日本語ツール', CPU: 1, WorkingSet64: 1024 },
+    { Id: 3004, ProcessName: 'приложение', CPU: 2, WorkingSet64: 512 },
+    { Id: 3005, ProcessName: '🚀-launcher', CPU: 3, WorkingSet64: 256 },
+  ];
+  const list = parseWindowsProcesses(`\uFEFF${JSON.stringify(rows)}\r\n`);
+  assert.deepEqual(list.map((p) => p.name), rows.map((r) => r.ProcessName));
+  assert.ok(list.every((p) => !p.name.includes('\uFFFD')), 'no replacement characters expected');
+  assert.deepEqual(list.map((p) => p.command), rows.map((r) => r.ProcessName));
+  assert.deepEqual(list.map((p) => p.rssBytes), [4096, 8192, 1024, 512, 256]);
+
+  // A single object and a Buffer take the same path.
+  const single = parseWindowsProcesses(Buffer.from(JSON.stringify(rows[1]), 'utf8'));
+  assert.equal(single.length, 1);
+  assert.equal(single[0].name, 'Görev Yöneticisi');
+});
+
+test('collector (win32): UTF-8 encoding switch precedes the Get-Process pipeline', () => {
+  const payload = [
+    { Id: 4101, ProcessName: 'café.exe', CPU: 30.5, WorkingSet64: 10 * 1024 * 1024 },
+    { Id: 4102, ProcessName: 'чекер', CPU: null, WorkingSet64: 2 * 1024 * 1024 },
+  ];
+  const exec = makeExec(`\uFEFF${JSON.stringify(payload)}\r\n`);
+  const list = createProcessCollector({ platform: 'win32', exec, totalmem: () => 1024 * 1024 * 1024 }).collect();
+
+  assert.equal(exec.calls.length, 1);
+  const [file, args, options] = [exec.calls[0].file, exec.calls[0].args, exec.calls[0].options];
+  assert.equal(file, 'powershell');
+  assert.deepEqual(args.slice(0, 2), ['-NoProfile', '-Command']);
+  // The console code page is switched to UTF-8 before Get-Process runs, so the
+  // JSON bytes execFileSync reads as utf8 really are UTF-8.
+  const script = args[2];
+  assert.ok(script.startsWith(WINDOWS_ENCODING_PREFIX));
+  assert.ok(script.endsWith(WINDOWS_PIPELINE));
+  assert.ok(script.indexOf('[Console]::OutputEncoding') < script.indexOf('Get-Process'));
+  assert.ok(script.indexOf('Get-Process') < script.indexOf('ConvertTo-Json'));
+  assert.ok(!script.slice(WINDOWS_ENCODING_PREFIX.length).includes('OutputEncoding'));
+  assert.equal(options.encoding, 'utf8');
+  assert.equal(options.timeout, 2500);
+
+  assert.deepEqual(list.map((p) => [p.pid, p.name, p.command]), [
+    [4101, 'café.exe', 'café.exe'],
+    [4102, 'чекер', 'чекер'],
+  ]);
+  assert.ok(list.every((p) => !p.name.includes('\uFFFD')));
+  assert.equal(list[0].cpuPct, null);
+  assert.equal(list[0].memPct, 0.98); // 10 MiB of 1 GiB = 0.9765625
+  assert.equal(list[1].rssBytes, 2 * 1024 * 1024);
+});
+
+test('parsePs: non-ASCII users, commands and paths map to readable names', () => {
+  const text = [
+    '  PID  PPID USER     %CPU %MEM    RSS     ELAPSED COMMAND',
+    ' 5101     1 münchen   4.0  1.0  16384       00:30 /opt/uygulama/çalıştır --ad "Görev"',
+    ' 5102     1 root      0.5  0.1   2048       00:02 /usr/bin/日本語ツール --serve',
+    ' 5103     1 app       0.0  0.0      0    1-00:00:00 [kworker/0:1-events]',
+  ].join('\n');
+  const list = parsePs(`\uFEFF${text}`);
+  assert.deepEqual(list.map((p) => [p.pid, p.user, p.name]), [
+    [5101, 'münchen', 'çalıştır'],
+    [5102, 'root', '日本語ツール'],
+    [5103, 'app', 'kworker/0:1-events'],
+  ]);
+  assert.equal(list[0].command, '/opt/uygulama/çalıştır --ad "Görev"');
+  assert.equal(list[0].cpuPct, 4);
+  assert.equal(list[0].memPct, 1);
+  assert.equal(list[1].elapsed, '00:02');
 });

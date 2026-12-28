@@ -1183,8 +1183,16 @@ const TASKLIST_TIMEOUT_MS = 1500;
 const UNIX_TIMEOUT_MS = 2000;
 const MAX_BUFFER = 4 * 1024 * 1024;
 
-const WINDOWS_COMMAND =
+// Windows PowerShell writes redirected stdout in the console's OEM code page
+// (CP857 on a Turkish system, CP850 on a German one, CP932 on Japanese, ...)
+// while execFileSync decodes the bytes as UTF-8. Without a fix, a process name
+// such as "café" arrives as "caf" plus replacement characters. Switching the
+// console output encoding to UTF-8 in the same invocation keeps every name
+// intact; the try/catch leaves hosts without a console on the plain pipeline.
+const WINDOWS_ENCODING_PREFIX = 'try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}; ';
+const WINDOWS_PIPELINE =
   'Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 Id,ProcessName,CPU,WorkingSet64 | ConvertTo-Json -Compress';
+const WINDOWS_COMMAND = WINDOWS_ENCODING_PREFIX + WINDOWS_PIPELINE;
 const WINDOWS_ARGS = ['-NoProfile', '-Command', WINDOWS_COMMAND];
 const TASKLIST_ARGS = ['/NH'];
 const UNIX_FIELDS = 'pid,ppid,user,pcpu,pmem,rss,etime,args';
@@ -1337,6 +1345,8 @@ function createProcessCollector(opts = {}) {
 module.exports = {
   createProcessCollector,
   TOP_N,
+  WINDOWS_ENCODING_PREFIX,
+  WINDOWS_PIPELINE,
   WINDOWS_COMMAND,
   WINDOWS_ARGS,
   WINDOWS_TIMEOUT_MS,
