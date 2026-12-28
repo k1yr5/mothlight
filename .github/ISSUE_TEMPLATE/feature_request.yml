@@ -1,58 +1,69 @@
 name: Feature request
-description: Suggest something mothlight should do better, or differently. Start with the problem.
-title: "feature: "
+description: Suggest a change that makes mothlight more useful without making it heavier.
+title: "feat: "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        mothlight is deliberately small: zero npm dependencies, one file, read-only, localhost by default, no long-term storage. Ideas that fit inside those lines are the easiest to say yes to.
+        mothlight is deliberately small: one file, no dependencies, read-only, no accounts. Ideas that fit those limits are the ones most likely to land. Please describe the problem first, then the change you have in mind.
   - type: textarea
     id: problem
     attributes:
-      label: What problem are you trying to solve?
-      description: Describe the situation on your server, not just the missing feature. What do you do today instead, and where does it fall short?
+      label: What are you trying to find out?
+      description: Describe the situation on your server and what mothlight does not tell you today.
+      placeholder: When a deploy goes wrong I want to see ...
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: What would you like mothlight to do?
-      description: The behaviour you have in mind. A rough sketch is fine.
+      label: What would you like to see?
+      description: The change, flag, view or rule you have in mind. Sketches and example output welcome.
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: What else did you consider?
-      description: Other tools, workarounds, or a smaller version of the idea.
+      label: Alternatives you have considered
+      description: Other ways to get the same answer, including tools outside mothlight.
     validations:
       required: false
-  - type: checkboxes
-    id: fit
+  - type: dropdown
+    id: area
     attributes:
-      label: Fit with mothlight
-      description: Tick what your idea keeps intact. None of these rule out a discussion; they just save a round of questions.
+      label: Area
       options:
-        - label: It can be built with the Node.js standard library alone (no npm packages).
-          required: false
-        - label: It keeps mothlight read-only and needs no outbound network access.
-          required: false
-        - label: It keeps the page working without external fonts, images or CDNs.
-          required: false
-        - label: It does not require storing data after the process exits.
-          required: false
-  - type: textarea
-    id: extra
-    attributes:
-      label: Anything else
-      description: Screenshots, examples from other tools, links to the format or platform involved.
+        - Pulse and insights
+        - Logs
+        - Network
+        - Processes
+        - Databases (SQLite)
+        - Command line and configuration
+        - HTTP API
+        - Remote mode and security
+        - Look and feel, accessibility
+        - Documentation
+        - Packaging (Docker, systemd)
+        - Other
     validations:
-      required: false
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Fits the project constraints
+      description: Tick what you have considered. See README.md for the full list.
+      options:
+        - label: This can work with zero npm dependencies and Node.js built-ins only.
+          required: true
+        - label: This does not require writing to logs, databases or local state.
+          required: true
+        - label: This does not need external services, accounts or outbound network calls.
+          required: true
   - type: checkboxes
     id: checks
     attributes:
       label: Before submitting
       options:
-        - label: I searched the existing issues and this has not been suggested yet.
+        - label: I searched existing issues and this is not a duplicate.
           required: true

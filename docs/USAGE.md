@@ -11,7 +11,8 @@ mothlight is one file and one command. This page covers every flag and environme
 - [SSH tunnel](#ssh-tunnel)
 - [Reverse proxy](#reverse-proxy)
 - [Permissions](#permissions)
-- [Once packaging lands](#once-packaging-lands)
+- [systemd](#systemd)
+- [Docker](#docker)
 - [HTTP endpoints](#http-endpoints)
 - [Exit codes](#exit-codes)
 
@@ -217,60 +218,110 @@ mothlight needs no special privileges and never needs root to run.
 
 On Windows, processes come from PowerShell's `Get-Process`, listening sockets and connections from `netstat -ano`. CPU percentage per process may not be available there and is shown as "—".
 
-## Once packaging lands
+## systemd
 
-Docker and systemd files are being prepared under `packaging/` and a `Dockerfile` at the repository root. They are not part of v0.1.0 yet. The snippets below show how they are meant to be used; when the files land, prefer what they actually contain.
+The repository ships `packaging/mothlight.service` and a small installer, `scripts/install.sh`, which downloads the single `mothlight.js` file from GitHub. Neither runs as root: the unit uses an unprivileged `mothlight` user, a port above 1024 and read-only paths.
 
-### Docker (when the Dockerfile lands)
+```bash
+# 1. create the service user and directory
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin mothlight
+sudo install -d -m 0755 /opt/mothlight
 
-Build from a checkout and run with logs and databases mounted read-only, publishing the port on loopback only:
+# 2. put the single file where the unit expects it (from a checkout)
+DEST=/opt/mothlight sh scripts/install.sh
+#    ...or simply: sudo install -m 0644 mothlight.js /opt/mothlight/mothlight.js
+
+# 3. make sure the service user can read what you want to watch
+#    (on Debian/Ubuntu, nginx logs are usually root:adm 0640)
+sudo usermod -aG adm mothlight
+
+# 4. edit the --logs / --db paths in a drop-in, then enable the unit
+sudo cp packaging/mothlight.service /etc/systemd/system/mothlight.service
+sudo systemctl edit mothlight          # override ExecStart= with your paths, see below
+sudo systemctl daemon-reload
+sudo systemctl enable --now mothlight
+journalctl -u mothlight -n 20          # prints the local URL: http://127.0.0.1:4280
+```
+
+The shipped `ExecStart=` is:
+
+```
+/usr/bin/node /opt/mothlight/mothlight.js --logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open
+```
+
+Adjust the paths (and `/usr/bin/node` if Node.js lives elsewhere) to match your host. The cleanest way is a drop-in rather than editing the unit in place: `systemctl edit mothlight` creates `/etc/systemd/system/mothlight.service.d/override.conf`. An empty `ExecStart=` first clears the shipped command:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/node /opt/mothlight/mothlight.js --no-open --logs /var/log/nginx/error.log,/var/log/nginx/access.log --db /srv/app/data/shop.sqlite,/srv/app/data/sessions.sqlite
+# Only needed if the files you watch live in /home, /root or /run/user:
+ProtectHome=false
+```
+
+The unit listens on loopback only (`127.0.0.1:4280`), so reach it with an SSH tunnel as described above. Read the comments at the top of `packaging/mothlight.service` for the full notes. In short:
+
+- `ProtectSystem=strict` makes the filesystem read-only for the service, which costs mothlight nothing. `ReadOnlyPaths=` lists `/opt/mothlight`, `/var/log/nginx` and `/srv/app/data`; if your logs or databases live elsewhere, add those directories in your drop-in (prefix an optional path with `-` so a missing directory is not fatal).
+- `ProtectHome=read-only` hides `/home`, `/root` and `/run/user`; set `ProtectHome=false` in the drop-in if you watch files there.
+- The unit does not read an environment file by default. If you want to bind a wider address, add `--host 0.0.0.0 --port 4280` to `ExecStart` and supply the token from a root-readable environment file instead of the command line:
+
+  ```ini
+  [Service]
+  EnvironmentFile=/etc/mothlight/mothlight.env
+  ```
+
+  with `/etc/mothlight/mothlight.env` owned by root, mode `0600`, containing `MOTHLIGHT_TOKEN=<long random secret>`. The banner in the journal will include the token URL unless you pass your own token; treat the journal accordingly.
+- The comments in the unit explain what is deliberately left unset: `ProtectProc=` / `ProcSubset=` would hide other users' processes, and `MemoryDenyWriteExecute=` would stop Node.js from running.
+
+## Docker
+
+The repository ships a `Dockerfile` (on `node:24-alpine`, running as the unprivileged `node` user and containing only the single-file bundle — no `npm install`, no `node_modules`) and a `docker-compose.yml`. The container binds `0.0.0.0`, so a token is always required, and the published port is loopback-only.
+
+### With Compose
+
+```bash
+# 1. put the token in a .env file next to docker-compose.yml (never commit it)
+printf 'MOTHLIGHT_TOKEN=%s\n' "$(openssl rand -hex 24)" > .env
+
+# 2. build and start
+docker compose up -d --build
+
+# 3. open the URL once to receive the cookie
+#    http://127.0.0.1:4280/?token=<the token from .env>
+```
+
+Compose has no default token: if `MOTHLIGHT_TOKEN` is missing, `docker compose up` stops with a message instead of starting without a secret. The service runs with a read-only root filesystem, no capabilities, `no-new-privileges`, a `tmpfs` for `/tmp` and `restart: unless-stopped`.
+
+### With docker run
 
 ```bash
 docker build -t mothlight .
-docker run --rm \
-  -p 127.0.0.1:4280:4280 \
-  -v /var/log/nginx:/host/logs/nginx:ro \
-  -v /srv/app/data:/host/data:ro \
-  mothlight --no-open --logs /host/logs/nginx/error.log --db /host/data/shop.sqlite
+docker run --rm -p 127.0.0.1:4280:4280 \
+  -e MOTHLIGHT_TOKEN="$(openssl rand -hex 16)" \
+  mothlight
+# open http://127.0.0.1:4280/?token=<the token you passed>
 ```
 
-Flags after the image name are passed to mothlight. The container sees host paths only through the mounted directories, so always name the paths as they appear inside the container (`/host/...` above). To look from another machine, keep `-p 127.0.0.1:4280:4280` and use an SSH tunnel, or publish `-p 4280:4280` with `--host 0.0.0.0 --token ...` and a TLS proxy in front.
+If you leave out `-e MOTHLIGHT_TOKEN`, the CLI generates a token at startup and prints the full URL in the container logs: `docker logs <container>`.
 
-### systemd (when the unit lands)
+### Watching host logs and databases from the container
 
-The unit is expected at `packaging/mothlight.service` and to read its options from `/etc/mothlight/mothlight.env`. A copy of the intended unit, for reference:
-
-```ini
-[Unit]
-Description=mothlight - read-only view of this server
-Documentation=https://github.com/k1yr5/mothlight
-After=network.target
-
-[Service]
-Type=simple
-User=mothlight
-Group=mothlight
-EnvironmentFile=/etc/mothlight/mothlight.env
-ExecStart=/usr/bin/node /usr/local/bin/mothlight.js --no-open --host 127.0.0.1 --port 4280
-Restart=on-failure
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-```
-
-with `/etc/mothlight/mothlight.env` along these lines:
+The container sees host paths only through mounted directories, so mount them read-only and name them as they appear inside the container. Add `--logs` / `--db` flags after the image name, or uncomment the `volumes:` and `command:` blocks in `docker-compose.yml`:
 
 ```bash
-MOTHLIGHT_HOST=127.0.0.1
-MOTHLIGHT_PORT=4280
-MOTHLIGHT_TOKEN=paste-a-long-random-token-here
+docker run --rm -p 127.0.0.1:4280:4280 \
+  -e MOTHLIGHT_TOKEN="$(openssl rand -hex 16)" \
+  -v /var/log/nginx:/host/logs/nginx:ro \
+  -v /srv/app/data:/host/data:ro \
+  mothlight --no-open --logs /host/logs/nginx/error.log,/host/logs/nginx/access.log --db /host/data/shop.sqlite,/host/data/sessions.sqlite
 ```
 
-The shipped unit may differ in details; read it before installing. Put extra options such as `--logs` and `--db` directly in `ExecStart` — either in a copy of the unit or in a drop-in created with `systemctl edit mothlight` — without editing `/usr/local/bin/mothlight.js`. `ProtectSystem=strict` makes the whole filesystem read-only for the service, which costs mothlight nothing since it never writes. `ProtectHome=true` hides `/home`, `/root` and `/run/user`; if the files you watch live there, set `ProtectHome=false` in the drop-in. Then open an SSH tunnel to `127.0.0.1:4280` as described above.
+Notes that apply to any container setup:
+
+- Keep the host-side publish on loopback (`-p 127.0.0.1:4280:4280`) and reach it through an SSH tunnel, or put a TLS reverse proxy in front. Do not publish the port on all interfaces without TLS.
+- Mount logs and databases read-only (`:ro`). SQLite databases in WAL mode need their `-wal` and `-shm` siblings readable next to the database file, which a directory mount gives you.
+- Never bake the token into an image or compose file. Pass it at run time through the environment.
+- In containers without a readable `/proc` or `ss`, some Network or Processes details will be empty; the rest of the page keeps working.
 
 ## HTTP endpoints
 

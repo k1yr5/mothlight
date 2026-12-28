@@ -1,22 +1,40 @@
-## What this changes
+## What changed
 
-<!-- One or two sentences: what is different, and why. Link the issue it closes if there is one. -->
+<!-- One or two sentences. What does this do, and why? If it closes an issue, write "Closes #123". -->
 
-## How it was checked
+## Type
 
-- [ ] `npm test` passes
-- [ ] `npm run build` was run after changing files under `src/`, and the rebuilt `src/ui/bundle.js` / `mothlight.js` are included
-- [ ] `npm run check` passes
-- [ ] Tried by hand with `node mothlight.js --demo` (or describe what you ran instead)
+- [ ] Bug fix (`fix(...)`)
+- [ ] New feature (`feat(...)`)
+- [ ] Documentation (`docs`)
+- [ ] Tests (`test(...)`)
+- [ ] Build, packaging or maintenance (`chore(...)`)
 
-## Screenshots
+## How it was tested
 
-<!-- For changes visible in the page: before and after at desktop width. Delete this section if it does not apply. -->
+<!-- Commands you ran and what you saw. Paste relevant output if it helps. -->
+
+- [ ] `npm run build` (if `src/ui/*` or anything affecting the bundle changed)
+- [ ] `npm test`
+- [ ] `npm run check`
+- [ ] Tried it by hand: <!-- e.g. node mothlight.js --demo, opened Logs -->
+
+## Platforms checked
+
+- [ ] Linux
+- [ ] macOS
+- [ ] Windows
+- [ ] Not platform-specific
 
 ## Checklist
 
-- [ ] The change stays focused on one thing.
-- [ ] No npm dependencies, no CDN, and no external fonts or images.
-- [ ] Read-only and loopback-by-default still hold: nothing writes to logs or databases, no outbound requests, and a non-loopback bind still requires a token.
-- [ ] Docs are updated where flags, behaviour or insight thresholds changed (README, USAGE, INSIGHTS, FAQ, CHANGELOG).
-- [ ] Interface text and docs are plain, with no hype.
+- [ ] Only files relevant to this change are touched.
+- [ ] Zero npm dependencies added; Node.js built-ins only.
+- [ ] Nothing writes to logs, databases or local files beyond the build outputs that `npm run build` writes.
+- [ ] No external fonts, scripts, images or network calls added to the page.
+- [ ] Read-only behaviour and localhost-by-default (token gate for non-loopback) are preserved.
+- [ ] `docs/SPEC.md` updated if behaviour it describes has changed.
+- [ ] Tests added or updated for new behaviour.
+- [ ] Commit messages follow the conventional style (`feat(scope): ...`, `fix(scope): ...`, `docs: ...`).
+- [ ] I did not hand-edit `mothlight.js` or `src/ui/bundle.js`.
+- [ ] I read `CONTRIBUTING.md` and agree to follow the Code of Conduct.

@@ -1,11 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Security issue
+  - name: Report a security vulnerability
     url: https://github.com/k1yr5/mothlight/security/advisories/new
-    about: Report a vulnerability privately instead of opening a public issue.
-  - name: Usage, flags and troubleshooting
+    about: Please report suspected vulnerabilities privately through GitHub Security Advisories, not as a public issue.
+  - name: Read the usage guide
     url: https://github.com/k1yr5/mothlight/blob/main/docs/USAGE.md
-    about: Every flag and environment variable, remote mode, SSH tunnels, reverse proxies and permissions.
-  - name: Frequently asked questions
+    about: Every flag, environment variable, remote mode, tokens, permissions and service examples.
+  - name: Read the FAQ
     url: https://github.com/k1yr5/mothlight/blob/main/docs/FAQ.md
-    about: Short, honest answers about safety, storage, platforms and uninstalling.
+    about: Short answers about safety, memory use, supported systems and uninstalling.

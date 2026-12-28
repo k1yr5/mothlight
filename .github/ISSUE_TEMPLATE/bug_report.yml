@@ -1,72 +1,81 @@
 name: Bug report
-description: Something is broken, wrong, or confusing. Crashes, wrong numbers, views that misbehave.
+description: Something in mothlight is broken or shows the wrong thing.
 title: "bug: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to write this up. Please leave out tokens, passwords and private log lines; replace them with lookalikes. Security problems should not be filed here: use the private link on the new-issue page instead.
+        Thanks for taking the time to report this. Please do not include secrets, tokens, private log lines or personal data — reduce paths, commands and process names where needed.
+
+        Found a security problem? Do not open a public issue. Report it privately through [GitHub Security Advisories](https://github.com/k1yr5/mothlight/security/advisories/new) as described in [SECURITY.md](https://github.com/k1yr5/mothlight/blob/main/SECURITY.md).
   - type: textarea
     id: what-happened
     attributes:
-      label: What happened?
-      description: What did you see, and what did you expect instead?
+      label: What happened
+      description: A clear description of the problem and what you expected instead.
+      placeholder: The Logs view stayed empty after I passed --logs ...
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
       label: Steps to reproduce
-      description: The exact command you ran, then what you opened or clicked.
+      description: The exact command you ran and what you clicked or opened.
       placeholder: |
-        1. node mothlight.js --demo --no-open
-        2. Open http://127.0.0.1:4280
-        3. Click Logs, filter by "warn"
-        4. ...
-      render: bash
+        1. Run `node mothlight.js --demo --port 4281`
+        2. Open http://127.0.0.1:4281
+        3. Switch to Network
     validations:
       required: true
   - type: dropdown
     id: mode
     attributes:
-      label: How were you running mothlight?
+      label: Mode
       options:
-        - --demo (simulated host)
-        - Live, localhost (default bind)
-        - Live, remote mode (--host with a token)
-        - --json (one snapshot, no server)
-        - Something else, or not sure
+        - Live (real machine)
+        - Demo (--demo)
+        - JSON output (--json)
+        - Build or tests (npm run build / npm test)
+        - Not sure
     validations:
       required: true
   - type: input
     id: version
     attributes:
       label: mothlight version
-      description: Output of `node mothlight.js --version`.
-      placeholder: "mothlight 0.1.0"
+      description: Output of `node mothlight.js --version`, or the commit hash if running from a checkout.
+      placeholder: mothlight 0.1.0
     validations:
       required: true
   - type: input
-    id: node-version
+    id: node
     attributes:
       label: Node.js version
       description: Output of `node --version`.
-      placeholder: "v22.5.0"
+      placeholder: v22.5.0
     validations:
       required: true
   - type: input
-    id: os
+    id: platform
     attributes:
       label: Operating system
-      placeholder: Ubuntu 24.04, Debian 12, macOS 15, Windows 11, ...
+      description: Name and version, for example Ubuntu 24.04, Debian 12, macOS 15, Windows 11.
+      placeholder: Ubuntu 24.04
     validations:
       required: true
-  - type: textarea
-    id: extra
+  - type: input
+    id: browser
     attributes:
-      label: Anything else that helps
-      description: Terminal output, browser console errors, the `errors` list from `/api/snapshot`, or a screenshot. Remove tokens and private data first.
+      label: Browser (if the problem is in the page)
+      placeholder: Firefox 133, Safari 18
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      description: Terminal output from the startup banner, any error messages, or the relevant part of `/api/snapshot`. Remove tokens and anything private first.
       render: text
     validations:
       required: false
@@ -75,7 +84,7 @@ body:
     attributes:
       label: Before submitting
       options:
-        - label: I searched the existing issues and this has not been reported yet.
+        - label: I searched existing issues and this is not a duplicate.
           required: true
-        - label: This is not a security vulnerability.
+        - label: I removed tokens and private data from everything pasted above.
           required: true

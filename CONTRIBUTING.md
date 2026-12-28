@@ -1,93 +1,82 @@
 # Contributing to mothlight
 
-Thanks for wanting to help. mothlight is small on purpose, and contributions that keep it small are the most welcome: a clear bug report, a parser fixture, a missing test, a paragraph of docs that finally makes sense.
-
-## Ways to help
-
-- **Report bugs.** Use the bug report form. The exact command, your Node version, your platform and what you saw go a long way.
-- **Improve the docs.** README, USAGE, INSIGHTS and FAQ live in this repository. If something was unclear to you, it will be unclear to someone else.
-- **Add tests and fixtures.** Parsers are pure functions and easy to test with realistic text. A log format or `ps` output that breaks things makes a great fixture.
-- **Write parsers and collectors** for platforms and formats that are not covered well yet.
-- **Request features** through the feature request form. Tell us the problem first; the solution is easier to discuss once the problem is clear.
+Thanks for wanting to help. mothlight is small on purpose, and the best contributions keep it that way: a fix that removes code is as welcome as one that adds a view.
 
 ## Ground rules
 
-These are not negotiable while v0.x is being built. They are what makes mothlight worth trusting.
-
-1. **Zero npm dependencies.** `package.json` has no `dependencies`, and there is no `node_modules` to install. Everything runs on the Node.js 22.5 standard library.
-2. **No CDN, no external fonts or images.** The page ships only its own bundled HTML, CSS, JS and inline SVG icons. The Content-Security-Policy allows `'self'` and nothing else.
-3. **CommonJS in `src/`.** `require` and `module.exports`, relative paths with explicit `.js` extensions. `scripts/build.mjs` is the one ESM file.
-4. **Read-only, loopback by default.** Nothing may write to logs or databases, change configuration, restart processes, create files on disk, or open a non-loopback address without a token. No outbound network requests.
-5. **Built files are built, never edited.** `mothlight.js` and `src/ui/bundle.js` change only through `npm run build`. Run it, check the diff, commit the result.
-6. **Plain language.** In docs, interface text, error messages and commit subjects: short sentences, real numbers, no hype.
+- **Zero runtime dependencies.** `package.json` has no `dependencies` and does not need any. Only Node.js built-ins.
+- **Node.js 22.5 or newer**, CommonJS in `src/`, ESM only in `scripts/build.mjs`.
+- **One page, nothing external.** No CDN, no external fonts, no remote images, no analytics, no outbound requests.
+- **Read-only.** Nothing in `src/` may write to logs or databases, or create files outside the build outputs.
+- **No accounts, no cloud, no telemetry.** The page works on `127.0.0.1` with nothing else installed.
+- **Plain language.** Commit messages, code comments, docs and UI text describe what the code does. No hype, no vague claims, and keep everything factual and working.
+- **Only touch your files.** While the project is in its build phase, `docs/SPEC.md` §2 lists who owns which path. Outside that phase, still avoid drive-by changes to unrelated files.
 
 ## Getting set up
 
 ```bash
 git clone https://github.com/k1yr5/mothlight.git
 cd mothlight
-node mothlight.js --demo      # opens http://127.0.0.1:4280
-npm test
-npm run build
-npm run check
+node --version        # needs v22.5.0 or newer
+npm run build         # bundles src/ into mothlight.js and src/ui/bundle.js
+npm test              # node --test tests/
+npm run check         # verifies the committed bundle is up to date
 ```
 
-There is no `npm install` step, because there is nothing to install.
+There is nothing to install. `npm install` is not needed and should not be.
 
-## Where things live
+## How the code is laid out
 
-| Path | What it is |
-| --- | --- |
-| `src/cli.js` | Argument and environment parsing, startup banner, exit codes. |
-| `src/server.js` | HTTP and SSE server, sampling loop, snapshot assembly, token gate, security headers. |
-| `src/collectors/` | System, network, processes, logs and SQLite collectors. Each takes injectable dependencies so it can be tested. |
-| `src/parse/` | Pure parsers: text in, structured data out. Unit-tested without touching the host. |
-| `src/insights.js` | The observation rules and their thresholds. |
-| `src/demo.js` | The simulated host `kestrel-vps` behind `--demo`. |
-| `src/ui/` | Page structure, styles, client code and icon. All bundled into the single file. |
-| `scripts/build.mjs` | The single-file build. |
-| `tests/` | `node --test` suites. |
-| `docs/` | `SPEC.md` (the contract), plus WHY, USAGE, INSIGHTS, FAQ and screenshots. |
+- `src/cli.js` — argument and environment parsing, startup banner, exit codes.
+- `src/server.js` — sampling loop, HTTP endpoints, SSE stream, token gate, security headers.
+- `src/collectors/*.js` — read-only collectors for system, network, processes, logs and SQLite.
+- `src/parse/*.js` — pure parsers (text in, structured data out), unit-tested against fixtures.
+- `src/insights.js` — pure rule evaluation for the observations on the Pulse view.
+- `src/demo.js` — the simulated host behind `--demo`.
+- `src/ui/` — `index.html` (structure), `app.css` (design system), `app.js` (rendering, SSE, routing), `icon.svg`.
+- `scripts/build.mjs` — inlines the UI and bundles `src/` into the single-file `mothlight.js`.
+- `tests/` — `node --test` suites.
 
-[`docs/SPEC.md`](docs/SPEC.md) is the contract: data shapes, the HTTP API, the command-line flags, the page structure and the ownership map. Read it before changing behaviour. If a change alters the contract, update `SPEC.md` in the same pull request; if code and spec disagree, fix both together. Keep a pull request to the files your change needs, and check the ownership map in SPEC §2 before editing a file that belongs to another area.
+Never hand-edit `mothlight.js` or `src/ui/bundle.js`; both are written by `npm run build`.
 
-## Tests
+`docs/SPEC.md` is the contract: data shapes, API, CLI, DOM ids and visual language. If your change alters behaviour described there, update the spec in the same pull request.
 
-```bash
-npm test                 # node --test tests/
-node --test tests/logs.test.js   # one suite
-```
+## Making a change
 
-- Parsers are pure functions. Test them with fixtures in `tests/`, never against the live system.
-- Collectors accept injected `platform`, `readFile`, `exec` and similar dependencies so their tests never depend on the machine running them.
-- When you fix a bug, add the case that would have caught it first.
-- Server and integration suites start the server on port `0`, read the actual port from the result, and always stop it again.
+1. Open an issue or start from an existing one if it helps to agree on the shape first. For bugs, the issue form asks for your Node version, platform and the command you ran.
+2. Create a branch: `git checkout -b fix/logs-rotation` or `git checkout -b feat/some-view`.
+3. Keep the change focused. One bug or one feature per pull request is much easier to review and to revert.
+4. Add or update tests under `tests/`. Parsers and collectors accept injected hosts, files and command runners, so most behaviour can be tested without touching the real machine.
+5. Run `npm run build` if you touched `src/ui/*` or anything that changes the bundle, then `npm test` and `npm run check`.
+6. Commit with a conventional message, for example `fix(network): keep ports with no owner`, `feat(sqlite): report freelist pages`, `docs: explain token mode`.
+7. Rebase on the latest `main` (`git pull --rebase origin main`), push your branch and open a pull request. Fill in the template: what changed, why, and how you tested it.
 
-## Building
+## What reviewers look for
 
-```bash
-npm run build            # node scripts/build.mjs — writes src/ui/bundle.js and mothlight.js
-npm run check            # node scripts/build.mjs --check — exits 1 if the built files are stale
-```
+- Correctness on Linux, macOS and Windows, or a clear note about what was not tested.
+- Failure handling: a collector that cannot read something reports it in `errors` and keeps going; it never crashes the server.
+- Read-only behaviour and the localhost-by-default posture are preserved.
+- No new dependencies, no external resources, no writing to disk.
+- Tests for new behaviour, and existing tests still passing.
+- Plain, warm, specific wording in docs and UI text.
+- Accessibility is not an afterthought: real buttons, visible focus rings, landmarks, colour never the only signal.
 
-Run the build after changing anything under `src/`, so `mothlight.js` matches the source. `npm run check` is what CI runs, so a stale bundle will be caught there. Never hand-edit `mothlight.js` or `src/ui/bundle.js`.
+## Good first contributions
 
-## Commits and pull requests
+- A parser fixture for a log format or an `ss`/`netstat`/`ps` output you see on your machine.
+- A clearer sentence in the docs, an FAQ entry for a question you actually had.
+- A test for an edge case: a missing log file, a database with zero tables, a port with no process name.
+- Platform details on macOS or Windows where the output is thinner than on Linux.
 
-- Use conventional commit subjects: `feat(logs): follow rotated files`, `fix(network): skip loopback in connection totals`, `docs: explain token cookies`, `test: add systemd fixture`, `chore: ...`.
-- One topic per pull request. Say what changed and why, and how you checked it.
-- UI changes need a screenshot at desktop width, and a note that keyboard focus and reduced motion still behave.
-- New behaviour needs tests and a line in the docs where a user would look for it.
-- Public text stays plain. No hype, no exclamation marks.
+## Reporting bugs and security issues
 
-## Reporting bugs and asking for features
+- Bugs and feature ideas: use the issue forms in `.github/ISSUE_TEMPLATE/`. Include version (`node mothlight.js --version`), OS, Node version, what you ran and what you saw. Reduce log and database names if they are sensitive.
+- Security problems: **do not open a public issue.** Report privately through GitHub Security Advisories as described in [SECURITY.md](SECURITY.md).
 
-Use the issue forms. For a security problem, do not open a public issue; the repository's security policy and GitHub's private vulnerability reporting are the right route.
+## Community
 
-## Code of conduct
-
-Taking part means agreeing to the [Code of Conduct](CODE_OF_CONDUCT.md). Be decent to each other.
+By taking part you agree to the [Code of Conduct](CODE_OF_CONDUCT.md). Be kind, be specific, assume good faith. Maintainers may edit or decline contributions that do not fit the project's scope or constraints; that is not personal.
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the MIT License (see [LICENSE](LICENSE)).
+By contributing you agree that your contributions are licensed under the MIT License (see [LICENSE](LICENSE)).

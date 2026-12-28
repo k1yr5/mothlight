@@ -87,7 +87,28 @@ node mothlight.js --host 0.0.0.0 --token "$(openssl rand -hex 16)"
 
 Any non-loopback bind requires a token. If you don't pass `--token`, mothlight creates one and prints the full URL in its banner. The page itself is plain HTTP, so in remote mode put it behind a TLS reverse proxy or an SSH tunnel — [docs/USAGE.md](docs/USAGE.md) has an nginx example.
 
-Docker and a systemd unit are arriving with the packaging work; the intended snippets are in [docs/USAGE.md](docs/USAGE.md#once-packaging-lands).
+Packaging is included in the repository:
+
+- **systemd** — install the file where the unit expects it and enable the service (it listens on loopback, so reach it through the SSH tunnel above):
+
+  ```bash
+  DEST=/opt/mothlight sh scripts/install.sh      # downloads mothlight.js into /opt/mothlight
+  sudo install -m 0644 packaging/mothlight.service /etc/systemd/system/mothlight.service
+  sudo systemctl daemon-reload && sudo systemctl enable --now mothlight
+  ```
+
+  The unit starts `/opt/mothlight/mothlight.js` as the unprivileged `mothlight` user with `--logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open`. Change the paths to match your server before enabling it; the comments at the top of the unit and [docs/USAGE.md](docs/USAGE.md#systemd) walk through it.
+
+- **Docker** — build the image or use Compose. The container binds `0.0.0.0`, so a token is always required; put it in `.env` as `MOTHLIGHT_TOKEN=...` (Compose refuses to start without it) and open `http://127.0.0.1:4280/?token=<your token>` once.
+
+  ```bash
+  docker build -t mothlight .
+  docker run --rm -p 127.0.0.1:4280:4280 -e MOTHLIGHT_TOKEN="$(openssl rand -hex 16)" mothlight
+  # or
+  docker compose up -d --build
+  ```
+
+  To watch host logs or databases from the container, mount them read-only and pass matching `--logs` / `--db` flags; [docs/USAGE.md](docs/USAGE.md#docker) has the details.
 
 ## What it does not do
 
