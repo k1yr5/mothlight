@@ -1,0 +1,341 @@
+// Deterministic observation rules for mothlight. Pure, no I/O, no AI. See docs/SPEC.md §7.
+// evaluate(input) -> sorted insight objects { id, severity, title, detail, evidence[] }.
+
+"use strict";
+
+const SEVERITY_ORDER = { warn: 0, notice: 1, note: 2 };
+const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
+const TIB = 1024 * GIB;
+
+const THRESHOLDS = {
+  diskNoticePct: 85,
+  diskWarnPct: 92,
+  memNoticePct: 88,
+  memWarnPct: 95,
+  swapNoticePct: 60,
+  loadNoticeFactor: 1,
+  loadWarnFactor: 2,
+  cpuNoticePct: 90,
+  procNoticePct: 95,
+  logErrorsNotice: 5,
+  logErrorsWarn: 25,
+  sqliteWalNoticeBytes: 32 * MIB,
+  sqliteWalWarnBytes: 256 * MIB,
+  sqliteBigTableRows: 1000000,
+  recentBootSec: 600,
+  maxPortInsights: 8,
+};
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function fmtPct(n) {
+  const v = Math.round(num(n) * 10) / 10;
+  return (Number.isInteger(v) ? String(v) : v.toFixed(1)) + "%";
+}
+
+function fmtBytes(bytes) {
+  const n = num(bytes);
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < MIB) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KiB`;
+  if (n < GIB) return `${(n / MIB).toFixed(n < 100 * MIB ? 1 : 0)} MiB`;
+  if (n < TIB) return `${(n / GIB).toFixed(n < 10 * GIB ? 1 : 0)} GiB`;
+  return `${(n / TIB).toFixed(1)} TiB`;
+}
+
+function fmtRows(n) {
+  return Math.round(num(n)).toLocaleString("en-US");
+}
+
+function fmtDuration(sec) {
+  const s = Math.max(0, Math.round(num(sec)));
+  if (s < 60) return `${s} second${s === 1 ? "" : "s"}`;
+  if (s < 3600) {
+    const m = Math.round(s / 60);
+    return `${m} minute${m === 1 ? "" : "s"}`;
+  }
+  if (s < 86400) {
+    const h = Math.floor(s / 3600);
+    const m = Math.round((s % 3600) / 60);
+    return `${h} hour${h === 1 ? "" : "s"}${m ? ` ${m} minute${m === 1 ? "" : "s"}` : ""}`;
+  }
+  const d = Math.floor(s / 86400);
+  const h = Math.round((s % 86400) / 3600);
+  return `${d} day${d === 1 ? "" : "s"}${h ? ` ${h} hour${h === 1 ? "" : "s"}` : ""}`;
+}
+
+function nameOfProcess(p) {
+  if (!p || typeof p !== "object") return "unknown";
+  return String(p.name || p.command || "unknown").split(/\s+/)[0] || "unknown";
+}
+
+function slaveText(proc, withPid) {
+  const name = nameOfProcess(proc);
+  const pid = proc && Number.isFinite(Number(proc.pid)) ? Number(proc.pid) : null;
+  return withPid && pid !== null ? `${name} (pid ${pid})` : name;
+}
+
+function evaluate(input) {
+  const src = input && typeof input === "object" ? input : {};
+  const system = (src.system && typeof src.system === "object" && src.system) || {};
+  const network = (src.network && typeof src.network === "object" && src.network) || {};
+  const processes = Array.isArray(src.processes) ? src.processes.slice() : [];
+  const logs = (src.logs && typeof src.logs === "object" && src.logs) || {};
+  const dbs = Array.isArray(src.dbs) ? src.dbs : [];
+  const logStats = (src.logStats && typeof src.logStats === "object" && src.logStats) || {};
+  const mode = src.mode === "demo" ? "demo" : "live";
+  const justStarted = Boolean(src.justStarted);
+
+  const out = [];
+  const T = THRESHOLDS;
+
+  // ---- system ----
+  const cpu = (system.cpu && typeof system.cpu === "object" && system.cpu) || {};
+  const mem = (system.mem && typeof system.mem === "object" && system.mem) || {};
+  const disks = Array.isArray(system.disks) ? system.disks : [];
+  const cores = num(cpu.cores);
+
+  // disk-high: one insight for the worst disk, evidence lists every disk over the notice line.
+  const highDisks = disks
+    .filter((d) => d && num(d.usedPct) >= T.diskNoticePct)
+    .sort((a, b) => num(b.usedPct) - num(a.usedPct));
+  if (highDisks.length) {
+    const worst = highDisks[0];
+    const pct = num(worst.usedPct);
+    const severity = pct >= T.diskWarnPct ? "warn" : "notice";
+    out.push({
+      id: "disk-high",
+      severity,
+      title: `Disk ${worst.mount || "?"} is ${fmtPct(pct)} full`,
+      detail: `Only ${fmtBytes(worst.availBytes)} is free on ${worst.mount || "that disk"} (${fmtBytes(worst.totalBytes)} total). Clear old logs or move data before it fills up${severity === "warn" ? " — writes can start failing soon" : ""}.`,
+      evidence: highDisks.map(
+        (d) => `${d.mount || "?"} — ${fmtPct(d.usedPct)} used, ${fmtBytes(d.availBytes)} free of ${fmtBytes(d.totalBytes)}`
+      ),
+    });
+  }
+
+  // mem-high
+  const memPct = num(mem.usedPct);
+  if (memPct >= T.memNoticePct) {
+    const severity = memPct >= T.memWarnPct ? "warn" : "notice";
+    const topMem = processes
+      .slice()
+      .sort((a, b) => num(b && b.memPct) - num(a && a.memPct) || num(b && b.rssBytes) - num(a && a.rssBytes))
+      .slice(0, 3)
+      .filter((p) => p && (num(p.memPct) > 0 || num(p.rssBytes) > 0));
+    out.push({
+      id: "mem-high",
+      severity,
+      title: severity === "warn" ? "Memory is almost full" : "Memory is getting full",
+      detail: `${fmtBytes(mem.usedBytes)} of ${fmtBytes(mem.totalBytes)} is in use (${fmtPct(memPct)}).${severity === "warn" ? " The host may start swapping or killing processes." : ""}`,
+      evidence: [
+        `used ${fmtBytes(mem.usedBytes)} · available ${fmtBytes(mem.availableBytes)} · total ${fmtBytes(mem.totalBytes)}`,
+        ...topMem.map((p) => `${slaveText(p, true)} — ${fmtPct(p.memPct || 0)} memory, ${fmtBytes(p.rssBytes || 0)} RSS`),
+      ],
+    });
+  }
+
+  // swap-high
+  if (num(mem.swapTotalBytes) > 0 && num(mem.swapUsedPct) >= T.swapNoticePct) {
+    out.push({
+      id: "swap-high",
+      severity: "notice",
+      title: "Swap is being used heavily",
+      detail: `${fmtBytes(mem.swapUsedBytes)} of ${fmtBytes(mem.swapTotalBytes)} swap is in use (${fmtPct(mem.swapUsedPct)}). Memory pressure is pushing pages to disk, which slows everything down.`,
+      evidence: [`swap used ${fmtBytes(mem.swapUsedBytes)} of ${fmtBytes(mem.swapTotalBytes)}`],
+    });
+  }
+
+  // load-high
+  const load = Array.isArray(system.load) ? system.load : null;
+  if (load && cores > 0 && num(load[0]) > cores) {
+    const l1 = num(load[0]);
+    const severity = l1 > cores * T.loadWarnFactor ? "warn" : "notice";
+    out.push({
+      id: "load-high",
+      severity,
+      title: `Load average is high for ${cores} core${cores === 1 ? "" : "s"}`,
+      detail: `The 1-minute load average is ${l1.toFixed(2)} with ${cores} core${cores === 1 ? "" : "s"} available. More work is waiting to run than the CPU can finish at once.`,
+      evidence: [`load 1m ${num(load[0]).toFixed(2)} · 5m ${num(load[1]).toFixed(2)} · 15m ${num(load[2]).toFixed(2)} · cores ${cores}`],
+    });
+  }
+
+  // cpu-high
+  const usagePct = num(cpu.usagePct);
+  const byCpu = processes.slice().sort((a, b) => num(b && b.cpuPct) - num(a && a.cpuPct));
+  const topProc = byCpu[0] && num(byCpu[0].cpuPct) >= T.procNoticePct ? byCpu[0] : null;
+  if (usagePct >= T.cpuNoticePct || topProc) {
+    const evidence = byCpu.slice(0, 3).map((p) => `${slaveText(p, true)} — ${fmtPct(p.cpuPct || 0)} CPU`);
+    let title = "CPU is busy";
+    let detail;
+    if (topProc) {
+      title = `${nameOfProcess(topProc)} is taking ${fmtPct(topProc.cpuPct)} CPU`;
+      detail = `One process is taking most of a core (overall CPU ${fmtPct(usagePct)} across ${cores || "?"} core${cores === 1 ? "" : "s"}). If it stays there, check whether it is expected work or a loop.`;
+    } else {
+      detail = `Overall CPU use is ${fmtPct(usagePct)} across ${cores || "?"} core${cores === 1 ? "" : "s"}.`;
+    }
+    out.push({ id: "cpu-high", severity: "notice", title, detail, evidence });
+  }
+
+  // port-open: one insight per public port (non-web ports are a notice, 80/443 are a calm note).
+  const ports = Array.isArray(network.ports) ? network.ports : [];
+  const publicPorts = ports.filter((p) => p && p.public === true);
+  if (publicPorts.length) {
+    const groups = new Map();
+    for (const p of publicPorts) {
+      const port = num(p.port);
+      if (port <= 0) continue;
+      if (!groups.has(port)) groups.set(port, []);
+      groups.get(port).push(p);
+    }
+    const list = [...groups.entries()].map(([port, listeners]) => ({ port, listeners }));
+    const isWeb = (port) => port === 80 || port === 443;
+    list.sort((a, b) => {
+      const aw = isWeb(a.port) ? 1 : 0;
+      const bw = isWeb(b.port) ? 1 : 0;
+      return aw - bw || a.port - b.port;
+    });
+    for (const { port, listeners } of list.slice(0, T.maxPortInsights)) {
+      const first = listeners[0];
+      const proc = first.process || null;
+      const pid = first.pid === undefined || first.pid === null ? null : first.pid;
+      const where = listeners
+        .map((l) => `${l.addr || (l.family === "ipv6" ? "::" : "0.0.0.0")}:${port}`)
+        .filter((v, i, arr) => arr.indexOf(v) === i)
+        .join(", ");
+      const who = proc ? `${proc}${pid !== null ? ` (pid ${pid})` : ""}` : "an unknown process";
+      const web = isWeb(port);
+      const evidence = listeners.map((l) => {
+        const pname = l.process || proc || "unknown";
+        const lpid = l.pid === undefined || l.pid === null ? null : l.pid;
+        return `${l.addr || (l.family === "ipv6" ? "::" : "0.0.0.0")}:${port} — ${pname}${lpid !== null ? ` (pid ${lpid})` : ""}`;
+      });
+      out.push({
+        id: `port-open-${port}`,
+        severity: web ? "note" : "notice",
+        title: web ? `Web port ${port} is open to the network` : `Port ${port} is reachable from other machines`,
+        detail: web
+          ? `${port} is a normal port for a web server and is listening on ${where} (${who}). Make sure it is meant to be public.`
+          : `${who} is listening on ${where} and accepts connections from other machines. If only this server needs it, bind it to 127.0.0.1 or put it behind a firewall.`,
+        evidence,
+      });
+    }
+  }
+
+  // log-errors
+  const errors5m = num(logStats.errors5m);
+  if (errors5m >= T.logErrorsNotice) {
+    const severity = errors5m >= T.logErrorsWarn ? "warn" : "notice";
+    const top = logStats.topErrorSource ? String(logStats.topErrorSource) : null;
+    const prev = num(logStats.errorsPrev5m);
+    const evidence = [`error lines in the last 5 minutes: ${errors5m}`];
+    if (prev > 0) evidence.push(`error lines in the 5 minutes before: ${prev}`);
+    if (top) evidence.push(`top source: ${top}`);
+    out.push({
+      id: "log-errors",
+      severity,
+      title: severity === "warn" ? "Error lines are piling up in the logs" : "Error lines are appearing in the logs",
+      detail: `${errors5m} error line${errors5m === 1 ? "" : "s"} in the last 5 minutes${top ? `, most of them from ${top}` : ""}. Open the Logs view and filter by Error to read them${prev > 0 ? ` (the 5 minutes before had ${prev})` : ""}.`,
+      evidence,
+    });
+  }
+
+  // sqlite-wal
+  const walDbs = dbs
+    .filter((d) => d && num(d.walBytes) >= T.sqliteWalNoticeBytes)
+    .sort((a, b) => num(b.walBytes) - num(a.walBytes));
+  if (walDbs.length) {
+    const worst = walDbs[0];
+    const severity = num(worst.walBytes) >= T.sqliteWalWarnBytes ? "warn" : "notice";
+    out.push({
+      id: "sqlite-wal",
+      severity,
+      title: "SQLite write-ahead log is large",
+      detail: `${worst.name || "A database"} has a ${fmtBytes(worst.walBytes)} write-ahead log next to a ${fmtBytes(worst.sizeBytes)} database file. Long-running readers can stop SQLite from checkpointing; it is usually harmless, but worth a look.`,
+      evidence: walDbs.map((d) => `${d.name || "database"} — WAL ${fmtBytes(d.walBytes)}, database ${fmtBytes(d.sizeBytes)}`),
+    });
+  }
+
+  // sqlite-big (tables with a million rows or more)
+  const bigTables = [];
+  for (const db of dbs) {
+    if (!db || db.ok === false || !Array.isArray(db.tables)) continue;
+    for (const t of db.tables) {
+      if (t && num(t.rows) >= T.sqliteBigTableRows) {
+        bigTables.push({ db: db.name || "database", table: t.name || "?", rows: num(t.rows) });
+      }
+    }
+  }
+  if (bigTables.length) {
+    bigTables.sort((a, b) => b.rows - a.rows);
+    const top = bigTables[0];
+    out.push({
+      id: "sqlite-big",
+      severity: "note",
+      title: "Tables with a million rows or more",
+      detail: `${top.db}.${top.table} holds ${fmtRows(top.rows)} rows. Large tables are fine — just remember that counts and backups take longer as they grow.`,
+      evidence: bigTables.slice(0, 5).map((t) => `${t.db}.${t.table} — ${fmtRows(t.rows)} rows`),
+    });
+  }
+
+  // sqlite-error
+  for (const db of dbs) {
+    if (db && db.ok === false) {
+      const name = db.name || db.path || "database";
+      out.push({
+        id: `sqlite-error-${name}`,
+        severity: "notice",
+        title: `Could not read ${name}`,
+        detail: `mothlight could not open ${db.path || name} read-only${db.error ? `: ${db.error}` : "."} Check the path and file permissions.`,
+        evidence: [String(db.path || name)],
+      });
+    }
+  }
+
+  // recent-boot
+  const uptimeSec = num(system.uptimeSec);
+  if (!justStarted && uptimeSec > 0 && uptimeSec < T.recentBootSec) {
+    out.push({
+      id: "recent-boot",
+      severity: "note",
+      title: "Host rebooted a short while ago",
+      detail: `This host has been up for ${fmtDuration(uptimeSec)}. If that is a surprise, check the boot logs.`,
+      evidence: [`uptime ${fmtDuration(uptimeSec)}`],
+    });
+  }
+
+  // no-logs (never in demo mode: the demo always has simulated sources)
+  const sources = Array.isArray(logs.sources) ? logs.sources : [];
+  if (mode !== "demo" && sources.length === 0) {
+    out.push({
+      id: "no-logs",
+      severity: "note",
+      title: "No logs are being watched",
+      detail: "Start mothlight with --logs <file> to follow a log file; new lines will appear in the Logs view as the file grows.",
+      evidence: [],
+    });
+  }
+
+  // all-clear: only when nothing else fired.
+  if (out.length === 0) {
+    const worstDisk = disks.slice().sort((a, b) => num(b.usedPct) - num(a.usedPct))[0];
+    const diskPart = worstDisk ? `disk ${fmtPct(worstDisk.usedPct)} on ${worstDisk.mount || "/"}` : "disk usage not measured";
+    out.push({
+      id: "all-clear",
+      severity: "note",
+      title: "All quiet",
+      detail: `CPU at ${fmtPct(usagePct)}%, memory at ${fmtPct(memPct)}%, ${diskPart}. Nothing crosses a threshold right now.`,
+      evidence: [],
+    });
+  }
+
+  // warn -> notice -> note, then id
+  const order = (i) => (Object.prototype.hasOwnProperty.call(SEVERITY_ORDER, i.severity) ? SEVERITY_ORDER[i.severity] : 9);
+  out.sort((a, b) => order(a) - order(b) || String(a.id).localeCompare(String(b.id)));
+  return out;
+}
+
+module.exports = { evaluate, SEVERITY_ORDER, THRESHOLDS, _format: { fmtPct, fmtBytes, fmtRows, fmtDuration } };
