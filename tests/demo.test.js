@@ -825,3 +825,233 @@ test("long run (2,000 ticks): no drift, finite values, /var caps at 94%, twin in
   assert.deepEqual(twinSnapAt600, ownSnapAt600, "tick-600 snapshots of twin instances match exactly");
   assert.deepEqual(JSON.parse(JSON.stringify(twinSnapAt600)), twinSnapAt600, "tick-600 snapshot survives JSON round-trip");
 });
+
+test("large interval (600 ticks at 60 s): uptime, log spacing and insight rules stay stable", () => {
+  const { evaluate } = require("../src/insights.js");
+  const intervalMs = 60000;
+  const seed = 0x51a7c0de;
+  const demo = createDemo({ intervalMs, seed, now: FIXED_NOW });
+  const twin = createDemo({ intervalMs: 2000, seed, now: FIXED_NOW });
+  const sourceIds = ["nginx-access", "nginx-error", "app"];
+  const totals = {};
+  for (const id of sourceIds) totals[id] = { lineCount: 0, errorCount: 0, warnCount: 0, lastAt: null };
+  const errorEvents = [];
+  const RANK = { warn: 0, notice: 1, note: 2 };
+  const ALWAYS = ["disk-high", "port-open-22", "port-open-5432", "port-open-80", "port-open-443", "sqlite-wal", "sqlite-big"];
+  const NEVER = ["mem-high", "swap-high", "load-high", "recent-boot", "no-logs", "sqlite-error-shop.sqlite", "sqlite-error-sessions.sqlite", "all-clear"];
+  const insightCounts = { warn: 0, notice: 0, note: 0 };
+  let logErrorTicks = 0;
+  let logErrorAbsentTicks = 0;
+  let prevId = 0;
+  let prevAt = -Infinity;
+  let prevRx = -1;
+  let prevTx = -1;
+  let prevOrders = null;
+  let prevVar = -1;
+  let capTick = null;
+  let maxErrors5m = 0;
+
+  const started = performance.now();
+  for (let t = 0; t < 600; t++) {
+    const snap = collectSnapshot(demo);
+    const { system, network, processes, logs, sqlite } = snap;
+    const nowMs = FIXED_NOW + t * intervalMs;
+
+    // system: one minute per tick, so uptime advances 60 s per tick.
+    assert.equal(system.uptimeSec, 86400 * 9 + t * 60, "uptime at tick " + t);
+    if (t >= 8 && t <= 12) assert.ok(system.cpu.usagePct >= 52 && system.cpu.usagePct <= 82, "burst cpu at tick " + t);
+    else assert.ok(system.cpu.usagePct >= 18 && system.cpu.usagePct <= 45, "normal cpu at tick " + t);
+    assert.ok(system.mem.usedPct >= 58 && system.mem.usedPct <= 72);
+    for (const l of system.load) assert.ok(l >= 0.4 && l <= 2.1);
+    for (const temp of system.temps) assert.ok(temp.celsius >= 41 && temp.celsius <= 55);
+    const varDisk = system.disks[1];
+    assert.equal(varDisk.mount, "/var");
+    assert.ok(varDisk.usedPct >= prevVar, "/var usage never shrinks at tick " + t);
+    prevVar = varDisk.usedPct;
+    if (varDisk.usedPct >= 94 && capTick === null) capTick = t;
+    assert.ok(varDisk.usedPct <= 94 && varDisk.availBytes === varDisk.totalBytes - varDisk.usedBytes);
+    assert.equal(system.disks[2].mount, "/boot");
+    assert.ok(Math.abs(system.disks[2].usedPct - 20) < 0.01);
+
+    // network
+    const eth0 = network.interfaces.find((i) => i.name === "eth0");
+    assert.ok(Number.isSafeInteger(eth0.rxBytes) && eth0.rxBytes > prevRx, "rx grows at tick " + t);
+    assert.ok(Number.isSafeInteger(eth0.txBytes) && eth0.txBytes > prevTx, "tx grows at tick " + t);
+    prevRx = eth0.rxBytes;
+    prevTx = eth0.txBytes;
+    if (t >= 16 && t <= 18) assert.ok(eth0.rxBps >= 4 * MIB && eth0.rxBps <= 12 * MIB, "spike at tick " + t);
+    else assert.ok(eth0.rxBps >= 40 * KIB && eth0.rxBps <= 900 * KIB, "normal rx at tick " + t);
+    assert.equal(network.ports.length, 7);
+    const c = network.connections;
+    assert.ok(c.established >= 23 && c.established <= 41 && c.tcp >= 26 && c.tcp <= 48 && c.udp === 6 && c.total === c.tcp + c.udp);
+
+    // processes
+    assert.equal(processes.length, 12);
+    assert.equal(processes[0].name, "node");
+    if (t >= 9 && t <= 11) assert.equal(processes[0].cpuPct, 96);
+    else assert.ok(processes[0].cpuPct >= 38 && processes[0].cpuPct <= 72);
+
+    // logs: contiguous ids, 60 s spacing inside each tick's interval, counters, bursts
+    if (t === 0) assert.equal(logs.newLines.length, 40);
+    else assert.ok(logs.newLines.length >= 2 && logs.newLines.length <= 6, `tick ${t} yields 2-6 lines`);
+    const seenAt = new Set();
+    for (const line of logs.newLines) {
+      assert.equal(line.id, prevId + 1, "contiguous ids at tick " + t);
+      prevId = line.id;
+      const at = Date.parse(line.at);
+      assert.ok(at > prevAt, "log timestamps keep moving forward at tick " + t);
+      prevAt = at;
+      if (t === 0) assert.ok(at < FIXED_NOW, "backlog sits before the run starts");
+      else {
+        assert.ok(at > FIXED_NOW + (t - 1) * intervalMs && at <= FIXED_NOW + t * intervalMs, `tick ${t} line sits in its 60 s interval`);
+        seenAt.add(at);
+      }
+      assert.ok(LEVELS.has(line.level) && typeof line.text === "string" && line.text.length > 0);
+      const tot = totals[line.source];
+      tot.lineCount += 1;
+      if (line.level === "error") tot.errorCount += 1;
+      if (line.level === "warn") tot.warnCount += 1;
+      tot.lastAt = line.at;
+      if (line.level === "error") errorEvents.push({ t: nowMs, source: line.source });
+    }
+    if (t > 0) {
+      assert.ok(seenAt.size >= 2, "lines within one tick are spread across its interval");
+      const errLines = logs.newLines.filter((l) => l.source === "nginx-error").length;
+      if (BURST_TICKS.has(t)) assert.ok(errLines >= 1, "nginx-error burst at tick " + t);
+      else assert.equal(errLines, 0, "no nginx-error outside burst ticks (tick " + t + ")");
+    }
+    for (const s of logs.sources) {
+      const tot = totals[s.id];
+      assert.deepEqual(
+        { lineCount: s.lineCount, errorCount: s.errorCount, warnCount: s.warnCount, lastAt: s.lastAt },
+        tot,
+        `counters for ${s.id} at tick ${t}`
+      );
+    }
+    assert.ok(prevAt <= nowMs, "no log line is dated past its snapshot");
+
+    // sqlite
+    const [sessions, shop] = sqlite.dbs;
+    assert.equal(sessions.name, "sessions.sqlite");
+    assert.equal(shop.name, "shop.sqlite");
+    assert.equal(shop.pageCount, 52352 + t, "pageCount tracks tick " + t);
+    assert.ok(shop.walBytes >= 38 * MIB && shop.walBytes <= 46 * MIB, "WAL in band at tick " + t);
+    const orders = shop.tables[0].rows;
+    if (prevOrders !== null) {
+      const delta = orders - prevOrders;
+      assert.ok(delta >= 3 && delta <= 9, `orders grow 3-9 rows per tick (tick ${t}: ${delta})`);
+    }
+    prevOrders = orders;
+
+    // insights: mirror the server's 5-minute error window over the same snapshot.
+    const windowMs = 5 * 60 * 1000;
+    while (errorEvents.length && errorEvents[0].t < nowMs - 2 * windowMs) errorEvents.shift();
+    let errors5m = 0;
+    let errorsPrev5m = 0;
+    const bySource = new Map();
+    for (const ev of errorEvents) {
+      if (ev.t >= nowMs - windowMs) {
+        errors5m += 1;
+        bySource.set(ev.source, (bySource.get(ev.source) || 0) + 1);
+      } else if (ev.t >= nowMs - 2 * windowMs) errorsPrev5m += 1;
+    }
+    let topErrorSource = null;
+    let topCount = 0;
+    for (const [src, n] of bySource) {
+      if (n > topCount) {
+        topCount = n;
+        topErrorSource = src;
+      }
+    }
+    if (errors5m > maxErrors5m) maxErrors5m = errors5m;
+
+    const insights = evaluate({
+      system,
+      network,
+      processes,
+      logs,
+      dbs: sqlite.dbs,
+      logStats: { errors5m, errorsPrev5m, topErrorSource },
+      mode: "demo",
+      justStarted: t === 0,
+    });
+    assert.ok(Array.isArray(insights) && insights.length > 0, "insights returned at tick " + t);
+    const ids = insights.map((i) => i.id);
+    for (const id of ALWAYS) assert.ok(ids.includes(id), `${id} present at tick ${t}`);
+    for (const id of NEVER) assert.ok(!ids.includes(id), `${id} absent at tick ${t}`);
+    for (let i = 1; i < insights.length; i++) {
+      const a = insights[i - 1];
+      const b = insights[i];
+      assert.ok(RANK[a.severity] <= RANK[b.severity], "severity order warn -> notice -> note at tick " + t);
+      if (a.severity === b.severity) assert.ok(String(a.id).localeCompare(String(b.id)) <= 0, "ids sorted within a severity at tick " + t);
+    }
+    for (const ins of insights) {
+      insightCounts[ins.severity] += 1;
+      assert.ok(typeof ins.title === "string" && ins.title.length > 0 && typeof ins.detail === "string" && ins.detail.length > 0);
+      assert.ok(Array.isArray(ins.evidence));
+    }
+
+    // disk-high: notice while /var is under 92%, warn once it rounds to 92% (tick 256).
+    const diskInsight = insights.find((i) => i.id === "disk-high");
+    assert.equal(diskInsight.severity, varDisk.usedPct >= 92 ? "warn" : "notice", "disk-high severity at tick " + t);
+    if (t === 255) assert.equal(diskInsight.severity, "notice", "tick 255 is still a notice");
+    if (t === 256) assert.equal(diskInsight.severity, "warn", "tick 256 reaches 92% and becomes a warn");
+    assert.ok(diskInsight.evidence.some((e) => e.includes("/var")));
+
+    // cpu-high: only when node spikes to 96% on ticks 9-11; overall CPU never reaches 90%.
+    assert.ok(system.cpu.usagePct < 90);
+    assert.equal(ids.includes("cpu-high"), t >= 9 && t <= 11, "cpu-high at tick " + t);
+
+    // log-errors: follows the 5-minute window and never reaches the 25-error warn level here.
+    const logErrors = insights.find((i) => i.id === "log-errors");
+    if (errors5m >= 5) {
+      assert.ok(logErrors, "log-errors present at tick " + t);
+      assert.equal(logErrors.severity, errors5m >= 25 ? "warn" : "notice", "log-errors severity at tick " + t);
+      assert.ok(logErrors.evidence.some((e) => e.startsWith("error lines in the last 5 minutes: ")));
+      logErrorTicks += 1;
+      if (t === 13) assert.ok(errors5m >= 15, "the tail of the first burst window has 15+ errors");
+    } else {
+      assert.equal(logErrors, undefined, "log-errors absent at tick " + t);
+      logErrorAbsentTicks += 1;
+    }
+
+    // port-open: non-web public ports are notices, 80/443 are notes; WAL is a notice, big table a note.
+    for (const p of [22, 5432]) assert.equal(insights.find((i) => i.id === "port-open-" + p).severity, "notice");
+    for (const p of [80, 443]) assert.equal(insights.find((i) => i.id === "port-open-" + p).severity, "note");
+    assert.equal(insights.find((i) => i.id === "sqlite-wal").severity, "notice");
+    assert.equal(insights.find((i) => i.id === "sqlite-big").severity, "note");
+
+    // Values depend on the tick index, not on the sampling interval.
+    if (t <= 25) {
+      const other = collectSnapshot(twin);
+      assert.deepEqual(system.cpu, other.system.cpu, "cpu at tick " + t + " is independent of intervalMs");
+      assert.deepEqual(processes, other.processes, "processes at tick " + t + " are independent of intervalMs");
+      // Line text carries the tick timestamp (which follows intervalMs), so compare content without it.
+      const content = (line) => {
+        if (line.source === "app") {
+          const o = JSON.parse(line.text);
+          return [o.level, o.msg, o.reqId, o.ms].join("|");
+        }
+        return line.text.replace(/\[[^\]]+\]/, "[time]").replace(/^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}/, "time");
+      };
+      assert.deepEqual(logs.newLines.map(content), other.logs.newLines.map(content), "log content at tick " + t + " is independent of intervalMs");
+      if (t > 0) assert.notEqual(logs.newLines[0].text, other.logs.newLines[0].text, "log timestamps follow intervalMs at tick " + t);
+    }
+  }
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 3000, `600 ticks at 60 s took ${elapsed.toFixed(1)} ms`);
+
+  assert.equal(capTick, 357, "/var reaches its 94% cap at tick 357");
+  assert.equal(prevId, totals["nginx-access"].lineCount + totals["nginx-error"].lineCount + totals.app.lineCount);
+  assert.equal(totals["nginx-error"].lineCount, 6 + 2 * 9, "two backlog bursts plus two nginx-error lines on each of the nine burst ticks");
+  assert.ok(maxErrors5m >= 5 && maxErrors5m < 25, `5-minute error count stays in the notice band (max ${maxErrors5m})`);
+  assert.ok(logErrorTicks >= 40, `log-errors appears across the run (${logErrorTicks} ticks)`);
+  assert.ok(logErrorAbsentTicks >= 500, "a 5-minute window at a 60 s interval mostly holds fewer than 5 errors");
+  // Warn insights: only disk-high from tick 256 on (344 ticks). Notices: disk-high on ticks
+  // 0-255, port-open-22, port-open-5432 and sqlite-wal every tick, cpu-high on ticks 9-11,
+  // and log-errors. Notes: port-open-80, port-open-443 and sqlite-big on every tick.
+  assert.equal(insightCounts.warn, 599 - 256 + 1, "warn insights are exactly the 344 disk-high warnings from tick 256 on");
+  assert.equal(insightCounts.notice, 256 + 600 * 3 + 3 + logErrorTicks, "notice insights add up");
+  assert.equal(insightCounts.note, 600 * 3, "three note insights fire on every tick");
+  assert.ok(insightCounts.warn > 0 && insightCounts.notice > 0 && insightCounts.note > 0, "all three severities occur over the run");
+});

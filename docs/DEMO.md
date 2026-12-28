@@ -42,7 +42,14 @@ anchored to the base time captured when the demo is created.
 ## What you should see
 
 **Host and mode.** The header shows `kestrel-vps`, mode `demo`, and the read-only indicator.
-The demo never reports "All quiet": disk, port, WAL and log observations are always present.
+The demo never reports "All quiet": `disk-high`, `sqlite-wal`, `sqlite-big` and the public-port
+observations (`port-open-22` and `port-open-5432` as notices, `port-open-80` and
+`port-open-443` as notes) fire on every snapshot. `log-errors` appears whenever the last
+5 minutes hold at least 5 error lines — always at the default 2 s interval, and on and off
+with the error bursts at a slower interval. `cpu-high` appears only while `node` sits at 96%
+(ticks 9–11), because overall CPU peaks near 82% and never reaches 90%. `mem-high`,
+`swap-high`, `load-high` and `recent-boot` never fire. `disk-high` is a notice while `/var`
+is under 92% (ticks 0–255) and turns into a warn from tick 256, when `/var` rounds to 92%.
 
 **Pulse.** CPU sits around 18–45% and bursts toward 82% around ticks 8–12; the four per-core
 readings spread around that total, each core carrying its own load. Memory runs at
@@ -129,5 +136,10 @@ returns fresh copies so mutating a snapshot cannot leak into the next one. A 2,0
 long run checks for drift: bounds hold, log ids and timestamps keep moving forward, `/var`
 reaches its 94% cap on tick 357 and stays there, cumulative byte counters stay exact
 integers, WAL and memory waves never wander, late snapshots survive a JSON round-trip, and
-two instances with the same options are still identical at tick 600. A 60-tick run takes
-only a few milliseconds, and the 2,000-tick run well under a second.
+two instances with the same options are still identical at tick 600. A 600-tick run at a
+60 s interval checks uptime (+60 s per tick), log lines spaced inside 60 s intervals, and the
+observation rules over time: no all-clear, `disk-high` a notice through tick 255 and a warn
+from tick 256, `cpu-high` only on ticks 9–11, `log-errors` following the 5-minute error
+window, exact insight counts per severity, and CPU, processes and log content that depend on
+the tick index rather than the interval. A 60-tick run takes only a few milliseconds, and the
+long runs finish in well under a second.
