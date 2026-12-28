@@ -494,6 +494,9 @@ test('--help / -h print all flags, an example and a security note, exit 0', { sk
     }
     assert.ok(/loopback|remote|security/i.test(out), `${flag} output has a security note`);
     assert.ok(/mothlight\.js\s+--demo|example/i.test(out), `${flag} output has examples`);
+    // Regression: 25fefe4 fixed the help example env var (it used to read MothlightToken=, which is ignored).
+    assert.match(out, /\bMOTHLIGHT_TOKEN=/, `${flag} example uses the real MOTHLIGHT_TOKEN env var`);
+    assert.doesNotMatch(out, /\bMothlightToken\b/, `${flag} output must not use the old wrong env var name`);
   }
 });
 
@@ -1016,6 +1019,30 @@ test('negative --interval/--history values in space-separated form are clamped, 
   const snap = JSON.parse(r.stdout);
   assert.equal(snap.meta.intervalMs, 500, 'interval=-5 clamped to 500');
   assert.equal(snap.meta.historySize, 10, 'history=-1 clamped to 10');
+});
+
+// Regression: SPEC §8 says unknown /api/* routes return 404 { error }. Observed at 1a65b75:
+// `POST /api/nope` (and any non-GET method on an unknown /api/* path) returns 405 Method Not
+// Allowed because the router marks every /api/* path as "known". tests/server.test.js currently
+// locks the 405 behavior, so either the router should return 404 for unknown API paths or SPEC
+// should document 405 for non-GET requests on any /api/* path. Unskip once one side changes.
+const SKIP_UNKNOWN_API_METHOD =
+  SKIP_BUNDLE || 'TODO: non-GET on unknown /api/* returns 405 (tests/server.test.js locks it); SPEC §8 says unknown /api/* is 404';
+test('non-GET requests to an unknown /api/* path return 404 JSON, not 405', { skip: SKIP_UNKNOWN_API_METHOD }, async () => {
+  const srv = await startServer(['--demo', '--no-open', '--port', '0']);
+  try {
+    for (const method of ['POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS']) {
+      const res = await get(srv.base, '/api/nope', { method });
+      assert.equal(res.status, 404, `${method} /api/nope is 404 for an unknown API route`);
+      assertSecurityHeaders(res, `${method} /api/nope`);
+      assert.match(res.headers.get('content-type') || '', /application\/json/, `${method} /api/nope is JSON`);
+      assert.equal(res.headers.get('allow'), null, `${method} /api/nope does not advertise Allow for a missing route`);
+      const body = await res.json();
+      assert.ok(isStr(body.error) && body.error.length > 0, `${method} /api/nope carries { error }`);
+    }
+  } finally {
+    await srv.stop();
+  }
 });
 
 // Regression: SPEC §5 runs tickNow every intervalMs. Observed live at 7539663 on Windows:
