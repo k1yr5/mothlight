@@ -80,20 +80,26 @@ read-only data access. If you change the defaults, keep these in mind:
 - **Remote access:** prefer an SSH tunnel (`ssh -L 4280:127.0.0.1:4280 you@server`) over binding a
   non-loopback address. If you bind remotely, use a token and put TLS in front (a reverse proxy or
   a private network such as WireGuard/Tailscale). mothlight itself speaks plain HTTP.
-- **Tokens:** let mothlight create the random token when you bind remotely (it is printed in the
-  banner), or pass `MOTHLIGHT_TOKEN` from a file only your service user can read (mode `0600`).
-  Avoid `--token` on the command line: other local users can see it in `ps`. The banner includes
-  the full URL, so it also lands in terminal scrollback and in the systemd journal — treat those as
-  secret, or read the token from the environment file and skip the journal.
+- **Tokens:** let mothlight create the random token when you bind remotely (it is printed once in the
+  banner, including `?token=...`), or pass `MOTHLIGHT_TOKEN` from the environment or a file only your
+  service user can read (mode `0600`) — a token supplied that way is never echoed back. Avoid
+  `--token` on the command line: other local users can see it in `ps`. The banner for a
+  self-generated token includes the full URL, so it also lands in terminal scrollback, the systemd
+  journal and container logs — treat those as secret, or read the token from the environment file
+  and skip the journal. The variable is spelled `MOTHLIGHT_TOKEN` exactly (environment names are
+  case-sensitive).
 - **One token, all access:** anyone with the token (or the `ml_token` cookie, valid 30 days) sees
   every log line and process command line, which often include credentials. Rotate by restarting
   with a new token; that invalidates all cookies.
 - **Reverse proxies:** a proxy in front of a loopback bind exposes mothlight to everyone who can
   reach the proxy. Always set a token when proxying, redact `?token=` from proxy access logs, and
   forward `X-Mothlight-Token` or rely on the cookie. Do not cache responses.
-- **DNS rebinding:** in no-token loopback mode, a malicious web page can sometimes reach
-  `127.0.0.1` through the browser by rebinding its own hostname. Set a token on shared machines or
-  browsers you do not fully trust.
+- **DNS rebinding:** in no-token loopback mode the server only answers requests whose `Host` header
+  names `localhost`, a `*.localhost` name, a `127.x.x.x` address, `[::1]`, the bind address or this
+  machine's hostname; anything else (including a missing `Host`) gets `403`, which stops a page that
+  rebinds its own domain to `127.0.0.1`. A reverse proxy in front of a token-less loopback bind must
+  forward a loopback `Host` header. When a token is set, the token is the gate and the `Host` check
+  does not apply, so set a token on shared machines or browsers you do not fully trust.
 - **What not to expose:** mothlight shows log lines and process arguments as-is. Do not point it
   at logs or processes whose contents you would not show to every viewer of the page.
 - **Keep watched logs and databases modest:** each poll reads at most 1 MiB of new log bytes (a
