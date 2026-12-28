@@ -296,7 +296,7 @@ function assertLineShape(line) {
 }
 
 function assertSnapshotShape(snap, opts = {}) {
-  const { demo = true, token = false, intervalMs = null, history = null } = opts;
+  const { demo = true, token = false, intervalMs = null, history = null, demoData = demo } = opts;
   assert.ok(snap && typeof snap === "object" && !Array.isArray(snap), "snapshot is an object");
   for (const key of ["meta", "system", "network", "processes", "logs", "dbs", "insights", "history", "errors"]) {
     assert.ok(Object.prototype.hasOwnProperty.call(snap, key), `snapshot.${key} is present`);
@@ -349,7 +349,7 @@ function assertSnapshotShape(snap, opts = {}) {
     sys.load === null || (Array.isArray(sys.load) && sys.load.length === 3 && sys.load.every(isNum)),
     "system.load is [l1, l5, l15] or null"
   );
-  if (demo) assert.ok(Array.isArray(sys.load) && sys.load.length === 3, "demo reports load averages");
+  if (demoData) assert.ok(Array.isArray(sys.load) && sys.load.length === 3, "demo reports load averages");
   assert.ok(isNum(sys.uptimeSec) && sys.uptimeSec >= 0, "system.uptimeSec is a non-negative number");
   assert.ok(Array.isArray(sys.disks), "system.disks is an array");
   for (const d of sys.disks) {
@@ -358,7 +358,7 @@ function assertSnapshotShape(snap, opts = {}) {
     for (const k of ["totalBytes", "usedBytes", "availBytes"]) assert.ok(isBytes(d[k]), `disk.${k} is a non-negative number`);
     assert.ok(isPct(d.usedPct), "disk.usedPct is 0..100");
   }
-  if (demo) assert.ok(sys.disks.length >= 1, "demo reports at least one disk");
+  if (demoData) assert.ok(sys.disks.length >= 1, "demo reports at least one disk");
   assert.ok(Array.isArray(sys.temps), "system.temps is an array");
   for (const t of sys.temps) {
     assert.equal(typeof t.label, "string");
@@ -381,7 +381,7 @@ function assertSnapshotShape(snap, opts = {}) {
       assert.ok(iface[k] === null || isBytes(iface[k]), `interface.${k} is number|null`);
     }
   }
-  if (demo) assert.ok(net.interfaces.length >= 1, "demo reports at least one interface");
+  if (demoData) assert.ok(net.interfaces.length >= 1, "demo reports at least one interface");
   assert.ok(Array.isArray(net.ports), "network.ports is an array");
   for (const p of net.ports) {
     assert.ok(p.proto === "tcp" || p.proto === "udp", `port.proto is tcp|udp (got ${p.proto})`);
@@ -397,7 +397,7 @@ function assertSnapshotShape(snap, opts = {}) {
     const b = net.ports[i];
     assert.ok(a.port < b.port || (a.port === b.port && a.addr <= b.addr), "ports sorted by port asc then addr");
   }
-  if (demo) assert.ok(net.ports.length >= 1, "demo reports at least one listener");
+  if (demoData) assert.ok(net.ports.length >= 1, "demo reports at least one listener");
   const conn = net.connections;
   assert.ok(conn && typeof conn === "object", "network.connections is an object");
   for (const k of ["tcp", "udp", "established", "total"]) {
@@ -430,7 +430,7 @@ function assertSnapshotShape(snap, opts = {}) {
     const b = snap.processes[i].cpuPct ?? -1;
     assert.ok(a >= b, "processes sorted by cpuPct desc");
   }
-  if (demo) assert.ok(snap.processes.length >= 1, "demo reports processes");
+  if (demoData) assert.ok(snap.processes.length >= 1, "demo reports processes");
 
   // ---- logs.sources
   assert.ok(snap.logs && typeof snap.logs === "object", "logs is an object");
@@ -443,7 +443,7 @@ function assertSnapshotShape(snap, opts = {}) {
     }
     assert.ok(s.lastAt === null || isIso(s.lastAt), "logs.sources[].lastAt is ISO or null");
   }
-  if (demo) assert.ok(snap.logs.sources.length >= 3, "demo reports three log sources");
+  if (demoData) assert.ok(snap.logs.sources.length >= 3, "demo reports three log sources");
 
   // ---- dbs
   assert.ok(Array.isArray(snap.dbs), "dbs is an array");
@@ -464,7 +464,7 @@ function assertSnapshotShape(snap, opts = {}) {
   for (let i = 1; i < snap.dbs.length; i++) {
     assert.ok(snap.dbs[i - 1].name <= snap.dbs[i].name, "dbs sorted by name");
   }
-  if (demo) assert.ok(snap.dbs.length >= 2, "demo reports two SQLite databases");
+  if (demoData) assert.ok(snap.dbs.length >= 2, "demo reports two SQLite databases");
 
   // ---- insights
   assert.ok(Array.isArray(snap.insights), "insights is an array");

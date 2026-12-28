@@ -237,6 +237,94 @@ test("a copied mothlight.js --demo --no-open --port 0 serves /api/healthz on the
   }
 });
 
+test("a copied mothlight.js --demo --no-open --port 0 --token enforces the token and never echoes it in the banner", DEMO_BUNDLE_TEST, async () => {
+  const tmp = copyBundleToTemp();
+  const TOKEN = "s3cret-token";
+  let child = null;
+  try {
+    const env = { ...process.env, CI: "1", MOTHLIGHT_PORT: "", MOTHLIGHT_HOST: "", MOTHLIGHT_TOKEN: "", MOTHLIGHT_NO_OPEN: "1" };
+    child = spawn(process.execPath, [tmp.bundle, "--demo", "--no-open", "--port", "0", "--token", TOKEN], {
+      cwd: tmp.dir,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => {
+      stdout += d;
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d;
+    });
+    let spawnError = null;
+    child.on("error", (err) => {
+      spawnError = err;
+    });
+
+    let url = null;
+    try {
+      url = await waitFor(
+        () => {
+          if (spawnError) throw spawnError;
+          const m = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+          return m ? m[0] : null;
+        },
+        { timeoutMs: 8000, intervalMs: 40, label: "token-mode startup banner with the actual URL" }
+      );
+    } catch (err) {
+      assert.fail(`${err.message}\nstdout: ${JSON.stringify(stdout)}\nstderr: ${JSON.stringify(stderr)}`);
+    }
+    // A caller-supplied token is never printed back; the banner only says one is required.
+    assert.ok(!stdout.includes(TOKEN), "banner never echoes a supplied token");
+    assert.ok(!/local\s+http:\/\/\S*\?token=/.test(stdout), "banner local URL has no token query for a supplied token");
+    assert.match(stdout, /token required/i, "banner reminds the operator a token is required");
+    assert.match(stdout, /mode\s+demo/, "banner reports demo mode");
+    assert.equal(stderr, "", "nothing on stderr during a clean start");
+
+    const bare = await httpGet(url + "/api/snapshot");
+    assert.equal(bare.status, 401, "/api/snapshot without a token is 401");
+    assert.deepEqual(bare.json, { error: "A token is required." });
+
+    const viaHeader = await httpGet(url + "/api/snapshot", { headers: { "X-Mothlight-Token": TOKEN } });
+    assert.equal(viaHeader.status, 200);
+    assert.equal(viaHeader.json.meta.remote, true);
+    assert.equal(viaHeader.json.meta.hostname, "kestrel-vps");
+    assert.deepEqual(viaHeader.json.errors, []);
+
+    const wrong = await httpGet(url + "/api/snapshot", { headers: { "X-Mothlight-Token": "wrong" } });
+    assert.equal(wrong.status, 401, "a wrong token is rejected");
+    assert.ok(!wrong.text.includes(TOKEN), "401 body never echoes the configured token");
+
+    const rootNoToken = await httpGet(url + "/");
+    assert.equal(rootNoToken.status, 401, "/ without a token is the token page");
+    assert.match(rootNoToken.headers.get("content-type"), /^text\/html/);
+    assert.match(rootNoToken.text, /name="token"/, "token page carries the form input");
+
+    const exchange = await httpGet(url + "/?token=" + encodeURIComponent(TOKEN));
+    assert.equal(exchange.status, 303, "?token= redirects");
+    assert.equal(exchange.headers.get("location"), "/", "redirect strips the token query");
+    const setCookie = exchange.headers.get("set-cookie");
+    assert.ok(setCookie && setCookie.startsWith(`ml_token=${TOKEN};`), "303 sets the ml_token cookie");
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+
+    const withCookie = await httpGet(url + "/api/snapshot", { headers: { Cookie: setCookie.split(";")[0] } });
+    assert.equal(withCookie.status, 200, "the exchanged cookie authenticates /api/snapshot");
+    assert.equal(withCookie.json.meta.remote, true);
+    assert.equal(child.exitCode, null, "token-mode server child is still alive while serving");
+  } finally {
+    if (child) {
+      killChild(child);
+      await waitForExit(child, 5000);
+    }
+    await sleep(50);
+    tmp.cleanup();
+  }
+});
+
 test("unknown flag and missing flag value exit 2 with an error and short usage on stderr", BUNDLE_TEST, () => {
   const tmp = copyBundleToTemp();
   try {
@@ -247,6 +335,19 @@ test("unknown flag and missing flag value exit 2 with an error and short usage o
       ["--host"],
       ["--interval"],
       ["positional"],
+      ["--port", "70000"],
+      ["--port", "-1"],
+      ["--port", "abc"],
+      ["--interval", "abc"],
+      ["--history", "1.5"],
+      ["--logs", "--demo"],
+      ["--db", "--demo"],
+      ["--token"],
+      ["--token", "--demo"],
+      ["--host", "--demo"],
+      ["--demo=1"],
+      ["--no-open=1"],
+      ["-x"],
     ];
     for (const args of cases) {
       const r = spawnSync(process.execPath, [tmp.bundle, ...args], {

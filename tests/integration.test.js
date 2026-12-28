@@ -5,6 +5,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const os = require("node:os");
 const {
   DEMO_SKIP,
   sleep,
@@ -244,6 +245,37 @@ test("demo run: kestrel-vps snapshot, insights fire, history grows, SSE streams 
     if (sse) sse.close();
     await srv.close();
   }
+});
+
+test("live run: real collectors answer HTTP with a SPEC-shaped snapshot without demo overrides", { timeout: 60000 }, async () => {
+  const srv = await startServer({ demo: false, intervalMs: 60000, history: 10, logs: [], dbs: [] });
+  try {
+    const health = await httpGet(srv.base + "/api/healthz");
+    assert.equal(health.status, 200);
+    assert.equal(health.json.ok, true);
+
+    const r = await httpGet(srv.base + "/api/snapshot");
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get("content-type"), /^application\/json/);
+    const snap = r.json;
+    assertSnapshotShape(snap, { demo: false, token: false, intervalMs: 60000, history: 10 });
+    assert.equal(snap.meta.mode, "live");
+    assert.equal(snap.meta.hostname, os.hostname(), "live mode reports the real hostname");
+    assert.equal(snap.meta.platform, process.platform, "live mode reports the real platform");
+    assert.equal(snap.meta.remote, false);
+    assert.equal(snap.meta.readOnly, true);
+    assert.equal(snap.history.cpu.length, 1, "one history sample after start() at a 60 s interval");
+    assert.ok(snap.insights.every((i) => i.id !== "all-clear") || snap.insights.length === 1, "all-clear only fires on its own");
+
+    // The demo host leaks nowhere into live mode.
+    assert.ok(!JSON.stringify(snap.dbs).includes("/srv/app/data"), "live mode has no simulated databases");
+    const logs = await httpGet(srv.base + "/api/logs");
+    assert.equal(logs.status, 200);
+    assert.ok(Array.isArray(logs.json.lines), "live /api/logs returns a lines array");
+  } finally {
+    await srv.close();
+  }
+  assert.equal(srv.app.server.listening, false, "stop() closes the live listener");
 });
 
 test("demo run: two runtimes on ephemeral ports are independent and stop() is idempotent", RUN, async () => {

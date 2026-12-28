@@ -1480,6 +1480,45 @@ test("GET /api/logs reports lastId as the newest buffered line id, independent o
   });
 });
 
+test("runtime: snapshot() before start() returns an empty SPEC-shaped snapshot and cold tickNow() works before listening", BASE, async () => {
+  const { createMothlight } = require("../src/server.js");
+  const rt = createMothlight({ demo: true, port: 0, host: "127.0.0.1", intervalMs: 200, history: 30, token: "s3cret-token" });
+  try {
+    assert.equal(rt.server.listening, false, "not listening before start()");
+    const cold = rt.snapshot();
+    assertSnapshotShape(cold, { demo: true, token: true, intervalMs: 200, history: 30, demoData: false });
+    assert.equal(cold.meta.mode, "demo");
+    assert.equal(cold.meta.hostname, "kestrel-vps");
+    assert.equal(cold.meta.remote, true);
+    assert.equal(cold.meta.readOnly, true);
+    for (const k of ["cpu", "mem", "rxBps", "txBps"]) assert.deepEqual(cold.history[k], [], `cold history.${k} is empty`);
+    assert.deepEqual(cold.processes, []);
+    assert.deepEqual(cold.dbs, []);
+    assert.deepEqual(cold.insights, []);
+    assert.deepEqual(cold.logs.sources, []);
+    assert.deepEqual(cold.errors, []);
+
+    // tickNow() can be driven without start(); it samples but never binds the port.
+    const ticked = await rt.tickNow();
+    assertSnapshotShape(ticked, { demo: true, token: true, intervalMs: 200, history: 30 });
+    assert.equal(ticked.history.cpu.length, 1, "tickNow() appends one sample");
+    assert.ok(ticked.insights.length >= 1, "a cold demo tick already yields insights");
+    assert.equal(rt.server.listening, false, "tickNow() does not start listening");
+
+    // start() takes its own first sample and binds the ephemeral port afterwards.
+    const info = await rt.start();
+    assert.equal(info.host, "127.0.0.1");
+    assert.ok(Number.isInteger(info.port) && info.port > 0 && info.port < 65536, "start() picks the ephemeral port");
+    assert.equal(rt.server.listening, true);
+    const fresh = rt.snapshot();
+    assert.equal(fresh.history.cpu.length, 2, "start() adds a sample after the cold tick");
+    assertSnapshotShape(fresh, { demo: true, token: true, intervalMs: 200, history: 30 });
+  } finally {
+    await rt.stop();
+  }
+  assert.equal(rt.server.listening, false, "stop() closes the listener");
+});
+
 test("runtime: concurrent tickNow() calls collapse into one tick and snapshot() hands out an isolated copy", BASE, async () => {
   const srv = await startServer({ intervalMs: 60000 });
   try {
