@@ -1,0 +1,20 @@
+{
+  "name": "mothlight",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Hold a light up to your server: a single-file, zero-dependency window into live logs, sockets, resources, processes and SQLite databases.",
+  "license": "MIT",
+  "bin": {
+    "mothlight": "./mothlight.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node mothlight.js",
+    "demo": "node mothlight.js --demo",
+    "test": "node --test tests/",
+    "check": "node scripts/build.mjs --check"
+  }
+}
