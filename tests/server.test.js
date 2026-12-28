@@ -1937,3 +1937,150 @@ test("HEAD /api/stream answers headers only and never consumes one of the 24 SSE
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// per-tick SSE broadcast cap (docs/SPEC.md §5, §8)
+// ---------------------------------------------------------------------------
+
+test("SSE: one tick with 500 new log lines broadcasts only the newest 400, while the buffer keeps them all for /api/logs", DEMO, async () => {
+  const demoMod = require("../src/demo.js");
+  const { createMothlight } = require("../src/server.js");
+  const realCreateDemo = demoMod.createDemo;
+  assert.equal(typeof realCreateDemo, "function", "src/demo.js exports createDemo");
+  const BURST = 500;
+  const SPARE = 3;
+  let logsCalls = 0;
+  let burstReal = 0;
+
+  // Wrap the demo logs component: the first collect (start) is the normal backlog, the second
+  // (the manual tick below) adds 500 synthetic lines and the third adds only 3. Synthetic ids
+  // are dropped so the runtime numbers the mixed batch itself, exactly as it does live.
+  const makeLines = (n, source, sourceName, level, text, hour) =>
+    Array.from({ length: n }, (_, k) => {
+      const i = k + 1;
+      return {
+        at: new Date(Date.UTC(2026, 0, 15, hour, 0, 0) + i * 1000).toISOString(),
+        source,
+        sourceName,
+        level,
+        text: text(i),
+      };
+    });
+  demoMod.createDemo = (opts) => {
+    const d = realCreateDemo(opts);
+    const realLogs = d.logs;
+    d.logs = {
+      collect() {
+        logsCalls += 1;
+        const out = realLogs.collect();
+        if (logsCalls !== 2 && logsCalls !== 3) return out;
+        const sources = out && Array.isArray(out.sources) ? out.sources : [];
+        const realLines = (out && Array.isArray(out.newLines) ? out.newLines : []).map(({ id, ...rest }) => rest);
+        if (logsCalls === 2) {
+          burstReal = realLines.length;
+          const burst = makeLines(BURST, "burst", "burst.log", "info", (i) => `burst line ${String(i).padStart(3, "0")}`, 3);
+          return { sources, newLines: realLines.concat(burst) };
+        }
+        burstReal = 0;
+        const spare = makeLines(SPARE, "spare", "spare.log", "warn", (i) => `spare line ${i}`, 4);
+        return { sources, newLines: realLines.slice(0, 1).concat(spare) };
+      },
+    };
+    return d;
+  };
+
+  let srv = null;
+  let sse = null;
+  try {
+    // 60 s interval: start() takes tick 0 (backlog), and only the manual ticks below add more.
+    srv = await startServer({ intervalMs: 60000, history: 30 });
+    assert.equal(logsCalls, 1, "start() ran the demo logs collect exactly once");
+    const backlog = srv.app.snapshot();
+    const backlogLines = (await httpGet(srv.base + "/api/logs?limit=2000")).json.lines;
+    assert.ok(backlogLines.length >= 1 && backlogLines.length <= 400, `demo backlog fits in one initial frame (got ${backlogLines.length})`);
+    const backlogLastId = backlogLines[backlogLines.length - 1].id;
+    assert.equal(backlogLastId, backlogLines.length, "demo backlog ids are 1..n");
+    assert.ok(backlog.logs.sources.length >= 3, "demo backlog reports its three log sources");
+
+    sse = await openSse(srv.base + "/api/stream");
+    assert.equal(sse.status, 200);
+    await waitFor(() => sse.events.some((e) => e.event === "logs") && sse.events.some((e) => e.event === "snapshot"), {
+      timeoutMs: 3000,
+      label: "initial logs + snapshot frames before the burst",
+    });
+    const initialLogs = sse.events.find((e) => e.event === "logs");
+    assert.deepEqual(idsOf(initialLogs.data.lines), idsOf(backlogLines), "initial frame carries the whole backlog when it is under 400 lines");
+    assert.equal(sse.events.filter((e) => e.event === "logs").length, 1, "no live logs frame before any tick");
+
+    // ---- the 500-line tick
+    const t1 = await srv.app.tickNow();
+    assert.equal(logsCalls, 2, "manual tick ran the burst collect");
+    const realBurst = burstReal;
+    assert.ok(realBurst >= 2 && realBurst <= 6, `demo contributed its usual 2..6 lines alongside the burst (got ${realBurst})`);
+    const liveEv = await waitFor(() => sse.events.filter((e) => e.event === "logs")[1], {
+      timeoutMs: 3000,
+      label: "live logs frame for the burst tick",
+    });
+    const delivered = liveEv.data.lines;
+    assert.ok(Array.isArray(delivered), "live frame carries data.lines");
+    assert.equal(delivered.length, 400, `a tick with more than 400 new lines broadcasts exactly 400 (got ${delivered.length})`);
+    for (const line of delivered) assertLineShape(line);
+    const deliveredIds = idsOf(delivered);
+    assertIncreasingIds(deliveredIds, "burst frame");
+    assert.equal(deliveredIds[0], backlogLastId + realBurst + BURST - 400 + 1, "frame starts at the 101st burst line (the oldest 100 burst lines and the real lines are dropped)");
+    assert.equal(deliveredIds[deliveredIds.length - 1], backlogLastId + realBurst + BURST, "frame ends at the newest line");
+    assert.deepEqual(
+      delivered.map((l) => l.text),
+      Array.from({ length: 400 }, (_, i) => `burst line ${String(BURST - 400 + i + 1).padStart(3, "0")}`),
+      "the newest 400 lines are broadcast, in order (oldest dropped)"
+    );
+
+    // The snapshot frame follows the logs frame, and the HTTP buffer holds every line.
+    const snapAfterBurst = await waitFor(() => sse.events.filter((e) => e.event === "snapshot")[1], {
+      timeoutMs: 3000,
+      label: "snapshot frame after the burst tick",
+    });
+    assertSnapshotShape(snapAfterBurst.data, { demo: true, intervalMs: 60000, history: 30 });
+    const all = await httpGet(srv.base + "/api/logs?limit=2000");
+    assert.equal(all.status, 200);
+    assert.equal(all.json.lines.length, backlogLines.length + realBurst + BURST, "the log buffer keeps every line of the tick, including all 500 burst lines");
+    assert.deepEqual(t1.history.cpu, srv.app.snapshot().history.cpu, "tickNow() returned the snapshot that is now being served");
+    for (const line of all.json.lines) assertLineShape(line);
+    const allIds = idsOf(all.json.lines);
+    assertIncreasingIds(allIds, "buffer after burst");
+    assert.deepEqual(allIds.slice(-400), deliveredIds, "the broadcast lines are exactly the newest 400 buffered lines");
+    assert.equal(all.json.lastId, backlogLastId + realBurst + BURST, "lastId reflects the newest line of the burst");
+    const burstOnly = await httpGet(srv.base + "/api/logs?limit=2000&source=burst");
+    assert.equal(burstOnly.json.total, BURST, "all 500 burst lines are queryable by source");
+    assert.equal(burstOnly.json.lines.length, BURST, "source=burst returns all 500 lines");
+
+    // SSE frames still alternate: second logs frame came before the second snapshot frame.
+    assert.deepEqual(
+      sse.events.filter((e) => e.event === "logs" || e.event === "snapshot").map((e) => e.event),
+      ["logs", "snapshot", "logs", "snapshot"],
+      "burst tick delivers one logs frame followed by one snapshot frame"
+    );
+
+    // ---- a small tick afterwards is sent whole (no leftover cap, no padding)
+    const afterBurstLastId = backlogLastId + realBurst + BURST;
+    const t2 = await srv.app.tickNow();
+    assert.equal(logsCalls, 3, "manual tick ran the small collect");
+    const smallEv = await waitFor(() => sse.events.filter((e) => e.event === "logs")[2], {
+      timeoutMs: 3000,
+      label: "live logs frame for the small tick",
+    });
+    assert.equal(smallEv.data.lines.length, 1 + SPARE, "a tick under the cap broadcasts every new line");
+    for (const line of smallEv.data.lines) assertLineShape(line);
+    const smallIds = idsOf(smallEv.data.lines);
+    assertIncreasingIds(smallIds, "small frame");
+    assert.equal(smallIds[0], afterBurstLastId + 1, "ids continue after the burst");
+    assert.equal(smallIds[smallIds.length - 1], afterBurstLastId + 1 + SPARE, "small frame ends at the newest id");
+    assert.equal(sse.error, null, "stream stayed healthy through the burst");
+    assertSnapshotShape(t2, { demo: true, intervalMs: 60000, history: 30 });
+  } finally {
+    demoMod.createDemo = realCreateDemo;
+    if (sse) sse.close();
+    if (srv) await srv.close();
+    assert.equal(demoMod.createDemo, realCreateDemo, "the demo factory is restored");
+  }
+});
