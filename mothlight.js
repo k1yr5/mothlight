@@ -4180,13 +4180,31 @@ function columnEdges(line) {
   return `${m[1].length}:${m[1].length + m[2].length + m[3].length}`;
 }
 
+// Column titles used by ps header rows (Linux procps and BSD/macOS spellings).
+// A header can show up before the first row, and again between rows when ps is
+// invoked with --headers or two listings are concatenated; it is never part of
+// a command, and a repeated header resets the remembered PID/PPID column edges
+// because the second listing may have different column widths.
+const PS_HEADER_TOKENS = new Set([
+  'PID', 'PPID', 'USER', 'UID', '%CPU', 'CPU', '%MEM', 'MEM', 'RSS', 'VSZ',
+  'ELAPSED', 'TIME', 'STIME', 'START', 'STAT', 'TTY', 'COMMAND', 'CMD', 'ARGS',
+]);
+
+function isPsHeader(line) {
+  const tokens = line.trim().split(/\s+/);
+  if (tokens.length < 4) return false;
+  const upper = tokens.map((t) => t.toUpperCase());
+  if (!upper.includes('PID')) return false;
+  return upper.every((t) => PS_HEADER_TOKENS.has(t));
+}
+
 /**
  * Parse output of `ps -eo pid,ppid,user,pcpu,pmem,rss,etime,args` (with or
- * without `-r`). The header row and any separator lines are skipped. Lines
- * that do not start a new row — or that look like a row but do not line up
- * with the PID/PPID columns of the rows around them (a wrapped command whose
- * continuation happens to begin with numbers) — are treated as wrapped
- * continuations of the previous command.
+ * without `-r`). Header rows (including repeated ones) and separator lines are
+ * skipped. Lines that do not start a new row — or that look like a row but do
+ * not line up with the PID/PPID columns of the rows around them (a wrapped
+ * command whose continuation happens to begin with numbers) — are treated as
+ * wrapped continuations of the previous command.
  *
  * @param {string|Buffer} text
  * @returns {Array<object>}
@@ -4200,6 +4218,10 @@ function parsePs(text) {
   const lines = raw.split(/\r?\n/);
   for (const line of lines) {
     if (!line.trim()) continue;
+    if (isPsHeader(line)) {
+      edges = null;
+      continue;
+    }
     const m = PS_ROW.exec(line);
     const candEdges = m ? columnEdges(line) : null;
     if (m && (edges === null || candEdges === edges)) {

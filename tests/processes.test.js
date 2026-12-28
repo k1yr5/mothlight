@@ -1048,3 +1048,38 @@ test('parseWindowsProcesses: bracket noise is scanned once, not rescanned per op
   assert.equal(recovered[0].pid, 21);
   assert.equal(recovered[0].rssBytes, 2048);
 });
+
+test('parsePs: a header repeated between rows is skipped, not glued to the previous command', () => {
+  const text = [
+    PS_HEADER,
+    '   500     1 app       1.5  0.5  10240       00:42 /usr/bin/node /srv/app/server.js',
+    PS_HEADER,
+    '   501     1 app       9.9  0.2   4096       00:01 /opt/bin/worker --run',
+  ].join('\n');
+  const list = parsePs(text);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].command, '/usr/bin/node /srv/app/server.js');
+  assert.equal(list[1].command, '/opt/bin/worker --run');
+  assert.equal(list[1].name, 'worker');
+});
+
+test('parsePs: BSD-style header and concatenated listings with different column widths', () => {
+  const bsdHeader = '  PID  PPID USER     %CPU %MEM    RSS ELAPSED COMMAND';
+  const narrow = [
+    bsdHeader,
+    '  700     1 root      0.2  0.1   1024    00:05 /usr/sbin/cron -f',
+    '  701   700 www-data  0.4  0.3   2048    00:06 nginx: worker process',
+  ];
+  // A second listing starts with a wider PID/PPID column after its own header.
+  const wide = [
+    '    PID    PPID USER     %CPU %MEM    RSS     ELAPSED COMMAND',
+    ' 123456       1 app       3.0  1.0  16384 2-03:04:05 /opt/app/bin/api --serve',
+    '   --workers 4',
+  ];
+  const list = parsePs([...narrow, ...wide, ''].join('\n'));
+  assert.equal(list.length, 3);
+  assert.deepEqual(list.map((p) => p.pid), [700, 701, 123456]);
+  assert.equal(list[2].command, '/opt/app/bin/api --serve --workers 4');
+  assert.equal(list[2].name, 'api');
+  assert.equal(list[0].command, '/usr/sbin/cron -f');
+});
