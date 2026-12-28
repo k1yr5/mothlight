@@ -54,7 +54,7 @@ Examples
   node mothlight.js --logs /var/log/nginx/error.log,/var/log/nginx/access.log
   node mothlight.js --db /srv/app/data/shop.sqlite --port 8080
   ssh -L ${DEFAULT_PORT}:127.0.0.1:${DEFAULT_PORT} you@server    # then open http://127.0.0.1:${DEFAULT_PORT}
-  node mothlight.js --host 0.0.0.0 --token "$(openssl rand -hex 16)"
+  MothlightToken="$(openssl rand -hex 16)" node mothlight.js --host 0.0.0.0   # env, not argv
 
 Security
   mothlight is read-only: it never writes to your logs or databases, opens SQLite
@@ -246,12 +246,16 @@ function formatBanner(cfg, info) {
   const shownHost = cfg.host === "0.0.0.0" || cfg.host === "::" ? "127.0.0.1" : cfg.host;
   const displayHost = shownHost.includes(":") && !shownHost.startsWith("[") ? `[${shownHost}]` : shownHost;
   const plainUrl = `http://${displayHost}:${info.port}`;
-  const tokenQuery = cfg.token ? `?token=${encodeURIComponent(cfg.token)}` : "";
+  // Only the auto-generated token is echoed (once, so the operator can open the page).
+  // A token supplied via --token/MOTHLIGHT_TOKEN is never printed back.
+  const showToken = Boolean(cfg.token && cfg.tokenGenerated);
+  const tokenQuery = showToken ? `?token=${encodeURIComponent(cfg.token)}` : "";
   const fullUrl = plainUrl + tokenQuery;
   const lines = [];
   lines.push(`mothlight ${VERSION} — hold a light up to your server`);
-  lines.push(`  local     ${cfg.token ? fullUrl : plainUrl}`);
-  if (cfg.token && cfg.tokenGenerated) lines.push("            (token generated because the bind address is not loopback)");
+  lines.push(`  local     ${fullUrl}`);
+  if (showToken) lines.push("            (token generated because the bind address is not loopback; it is shown here once)");
+  if (cfg.token && !showToken) lines.push("            (token required: send it as ?token=..., the ml_token cookie, X-Mothlight-Token, or Authorization: Bearer)");
   lines.push(`  bind      ${cfg.host}:${info.port}`);
   lines.push(`  mode      ${cfg.demo ? "demo (simulated host kestrel-vps — no real system calls)" : "live"}`);
   if (cfg.demo) {

@@ -89,7 +89,7 @@ Examples
   node mothlight.js --logs /var/log/nginx/error.log,/var/log/nginx/access.log
   node mothlight.js --db /srv/app/data/shop.sqlite --port 8080
   ssh -L ${DEFAULT_PORT}:127.0.0.1:${DEFAULT_PORT} you@server    # then open http://127.0.0.1:${DEFAULT_PORT}
-  node mothlight.js --host 0.0.0.0 --token "$(openssl rand -hex 16)"
+  MothlightToken="$(openssl rand -hex 16)" node mothlight.js --host 0.0.0.0   # env, not argv
 
 Security
   mothlight is read-only: it never writes to your logs or databases, opens SQLite
@@ -281,12 +281,16 @@ function formatBanner(cfg, info) {
   const shownHost = cfg.host === "0.0.0.0" || cfg.host === "::" ? "127.0.0.1" : cfg.host;
   const displayHost = shownHost.includes(":") && !shownHost.startsWith("[") ? `[${shownHost}]` : shownHost;
   const plainUrl = `http://${displayHost}:${info.port}`;
-  const tokenQuery = cfg.token ? `?token=${encodeURIComponent(cfg.token)}` : "";
+  // Only the auto-generated token is echoed (once, so the operator can open the page).
+  // A token supplied via --token/MOTHLIGHT_TOKEN is never printed back.
+  const showToken = Boolean(cfg.token && cfg.tokenGenerated);
+  const tokenQuery = showToken ? `?token=${encodeURIComponent(cfg.token)}` : "";
   const fullUrl = plainUrl + tokenQuery;
   const lines = [];
   lines.push(`mothlight ${VERSION} — hold a light up to your server`);
-  lines.push(`  local     ${cfg.token ? fullUrl : plainUrl}`);
-  if (cfg.token && cfg.tokenGenerated) lines.push("            (token generated because the bind address is not loopback)");
+  lines.push(`  local     ${fullUrl}`);
+  if (showToken) lines.push("            (token generated because the bind address is not loopback; it is shown here once)");
+  if (cfg.token && !showToken) lines.push("            (token required: send it as ?token=..., the ml_token cookie, X-Mothlight-Token, or Authorization: Bearer)");
   lines.push(`  bind      ${cfg.host}:${info.port}`);
   lines.push(`  mode      ${cfg.demo ? "demo (simulated host kestrel-vps — no real system calls)" : "live"}`);
   if (cfg.demo) {
@@ -4944,6 +4948,8 @@ const { VERSION } = require("./cli.js");
 const NAME = "mothlight";
 const MAX_LOG_BUFFER = 2000;
 const MAX_LINES_PER_TICK = 400;
+const MAX_SSE_CLIENTS = 24;
+const MAX_CONNECTIONS = 256;
 const MAX_ERRORS = 10;
 const HEARTBEAT_MS = 15000;
 const COOKIE_NAME = "ml_token";
@@ -4973,6 +4979,30 @@ function defaultUi() {
     js: "",
     icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="6" fill="#F2B13C"/></svg>',
   };
+}
+
+function allowedLoopbackHosts(bindHost) {
+  const set = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+  set.add(String(bindHost || "").toLowerCase());
+  try {
+    set.add(os.hostname().toLowerCase());
+  } catch {
+    // ignore
+  }
+  return set;
+}
+
+// Strip the port from a Host header value: "127.0.0.1:4280" -> "127.0.0.1", "[::1]:4280" -> "[::1]".
+function hostHeaderName(value) {
+  const v = String(value || "").trim().toLowerCase();
+  if (!v) return "";
+  if (v.startsWith("[")) {
+    const end = v.indexOf("]");
+    return end > 0 ? v.slice(0, end + 1) : v;
+  }
+  const colon = v.lastIndexOf(":");
+  if (colon > 0 && v.indexOf(":") === colon) return v.slice(0, colon);
+  return v;
 }
 
 function loadUi() {
@@ -5494,7 +5524,22 @@ function createMothlight(config = {}) {
     return sendJson(res, 200, { lines, total, lastId });
   }
 
+  const allowedHosts = allowedLoopbackHosts(cfg.host);
+  const isLoopbackBind = cfg.host === "127.0.0.1" || cfg.host === "localhost" || cfg.host === "::1" || /^127\./.test(cfg.host);
+  function hostAllowed(req) {
+    // DNS-rebinding guard: without a token, only answer requests addressed to loopback or this host.
+    const name = hostHeaderName(req.headers.host);
+    if (!name) return false;
+    if (allowedHosts.has(name)) return true;
+    if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(name)) return true;
+    if (/^[a-z0-9.-]+\.localhost$/.test(name)) return true;
+    return false;
+  }
+
   function handleStream(req, res, url) {
+    if (state.clients.size >= MAX_SSE_CLIENTS) {
+      return sendJson(res, 503, { error: "Too many live connections. Close another mothlight tab and retry." }, { "Retry-After": "5" });
+    }
     res.writeHead(200, {
       ...SECURITY_HEADERS,
       "Content-Type": "text/event-stream; charset=utf-8",
@@ -5527,6 +5572,13 @@ function createMothlight(config = {}) {
     const method = (req.method || "GET").toUpperCase();
     const pathname = url.pathname;
     const isApi = pathname.startsWith("/api/");
+
+    // DNS-rebinding guard: in token-less loopback mode only accept the hostnames a local
+    // browser would use. (With a token configured, the token itself is the gate.)
+    if (!cfg.token && !hostAllowed(req)) {
+      if (isApi) return sendJson(res, 403, { error: "Host is not allowed." });
+      return send(res, 403, "Host is not allowed.", { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+    }
 
     const auth = authenticate(req, url);
     if (!auth.ok) {
@@ -5597,6 +5649,9 @@ function createMothlight(config = {}) {
   }
 
   const server = http.createServer(handler);
+  server.maxConnections = MAX_CONNECTIONS;
+  server.headersTimeout = 20000;
+  server.requestTimeout = 30000;
   let closedResolve;
   const closed = new Promise((resolve) => {
     closedResolve = resolve;

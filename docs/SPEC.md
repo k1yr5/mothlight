@@ -97,7 +97,9 @@ code. Auto-run only when `require.main === module`.
 
 Unknown flag or missing value → print error + short usage to stderr, exit 2. In remote mode
 without `--token`/env token: generate `crypto.randomBytes(18).toString("base64url")`, print the
-full URL including `?token=...` in the startup banner. Startup banner (stdout):
+full URL including `?token=...` in the startup banner. A token supplied with `--token` or
+`MOTHLIGHT_TOKEN` is never echoed in the banner (the banner prints the plain URL and a reminder
+that a token is required). Startup banner (stdout):
 ```
 mothlight 0.1.0 — hold a light up to your server
   local     http://127.0.0.1:4280
@@ -256,6 +258,12 @@ factory returning `{ collect(prevData) }`. Parsers live in `src/parse/*.js` as p
   `X-Frame-Options: DENY`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`,
   `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`.
   No CORS headers. No directory listing, no file serving from disk beyond the four bundled assets.
+- DNS-rebinding guard (token-less mode, i.e. loopback default): requests whose `Host` header
+  names anything other than `localhost`, a `*.localhost` name, a `127.x.x.x` address, `[::1]`,
+  the bound loopback host or this machine's hostname get 403 (JSON for `/api/*`, text otherwise).
+  When a token is configured the token is the gate and this check does not apply.
+- Resource limits: at most 24 concurrent SSE clients (503 `{ error }` + `Retry-After: 5` beyond
+  that), `server.maxConnections = 256`, `headersTimeout = 20 s`, `requestTimeout = 30 s`.
 - Tokens (only when `config.token` is set): accept `?token=<secret>` (sets HttpOnly,
   SameSite=Strict cookie `ml_token` for 30 days and redirects 303 to the same URL without the
   query), `X-Mothlight-Token` header, `Authorization: Bearer <secret>`, or the cookie. Missing or
