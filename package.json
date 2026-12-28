@@ -1,6 +1,6 @@
 {
   "name": "@k1yr5/mothlight",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Hold a light up to your server: a single-file, zero-dependency window into live logs, sockets, resources, processes and SQLite databases.",
   "license": "MIT",
   "author": "k1yr5",

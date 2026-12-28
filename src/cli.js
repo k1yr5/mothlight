@@ -10,7 +10,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const DEFAULT_PORT = 4280;
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_INTERVAL = 2000;

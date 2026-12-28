@@ -2,6 +2,13 @@
 
 All notable changes to mothlight are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] — 2026-12-28
+
+### Changed
+
+- **README images and links on package registries.** Replaced relative image and documentation paths in `README.md` with absolute GitHub URLs so the hero artwork, screenshots and doc links render on GitHub Packages (`github.com/k1yr5/mothlight/pkgs/npm/mothlight`), `npmjs.org`, GHCR and Docker Hub.
+- **Multi-registry publishing.** Extended `.github/workflows/publish.yml` to publish `@k1yr5/mothlight` to both GitHub Packages and `registry.npmjs.org` (`--access public --provenance`) and container images to both `ghcr.io` and Docker Hub, and normalized `package.json` (`publishConfig.access = "public"`, `bin.mothlight = "mothlight.js"`).
+
 ## [0.1.0] — 2026-12-28
 
 The first release. One file, one page, read-only.
@@ -32,4 +39,5 @@ The first release. One file, one page, read-only.
 - No alerts, notifications or long-term storage; history is in memory only.
 - No log redaction: anyone who can open the page sees log lines and process arguments as they are.
 
+[0.1.1]: https://github.com/k1yr5/mothlight/releases/tag/v0.1.1
 [0.1.0]: https://github.com/k1yr5/mothlight/releases/tag/v0.1.0

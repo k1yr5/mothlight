@@ -1,4 +1,4 @@
-<img src="docs/assets/hero.png" alt="mothlight: a small moth circling a warm lamp above a quiet server rack at night" width="100%">
+<img src="https://raw.githubusercontent.com/k1yr5/mothlight/main/docs/assets/hero.png" alt="mothlight: a small moth circling a warm lamp above a quiet server rack at night" width="100%">
 
 # mothlight
 
@@ -35,16 +35,16 @@ Real captures of `node mothlight.js --demo` against the simulated host `kestrel-
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/desktop-pulse.png" alt="Pulse view: status tiles, observations and sparklines"></td>
-    <td width="50%"><img src="docs/screenshots/desktop-logs.png" alt="Logs view: live lines with level and source filters"></td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/k1yr5/mothlight/main/docs/screenshots/desktop-pulse.png" alt="Pulse view: status tiles, observations and sparklines"></td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/k1yr5/mothlight/main/docs/screenshots/desktop-logs.png" alt="Logs view: live lines with level and source filters"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/desktop-network.png" alt="Network view: interfaces, listening ports and connections"></td>
-    <td><img src="docs/screenshots/desktop-processes.png" alt="Processes view: top processes by CPU"></td>
+    <td><img src="https://raw.githubusercontent.com/k1yr5/mothlight/main/docs/screenshots/desktop-network.png" alt="Network view: interfaces, listening ports and connections"></td>
+    <td><img src="https://raw.githubusercontent.com/k1yr5/mothlight/main/docs/screenshots/desktop-processes.png" alt="Processes view: top processes by CPU"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/desktop-databases.png" alt="Databases view: SQLite files, sizes and tables"></td>
-    <td><img src="docs/screenshots/mobile-pulse.png" alt="Pulse view on a phone-sized screen"></td>
+    <td><img src="https://raw.githubusercontent.com/k1yr5/mothlight/main/docs/screenshots/desktop-databases.png" alt="Databases view: SQLite files, sizes and tables"></td>
+    <td><img src="https://raw.githubusercontent.com/k1yr5/mothlight/main/docs/screenshots/mobile-pulse.png" alt="Pulse view on a phone-sized screen"></td>
   </tr>
 </table>
 
@@ -87,7 +87,7 @@ TOKEN="$(openssl rand -hex 16)"
 node mothlight.js --host 0.0.0.0 --token "$TOKEN"
 ```
 
-Open `http://<server>:4280/?token=$TOKEN` once; the token is exchanged for a cookie and dropped from the address. Any non-loopback bind requires a token. If you leave `--token` out, mothlight creates one for you and prints the full URL once in its banner. A token you pass yourself is never printed. The page is plain HTTP, so in remote mode put it behind a TLS reverse proxy (add `--cookie-secure` so the token cookie is only sent over HTTPS) or use an SSH tunnel — [docs/USAGE.md](docs/USAGE.md) has an nginx example.
+Open `http://<server>:4280/?token=$TOKEN` once; the token is exchanged for a cookie and dropped from the address. Any non-loopback bind requires a token. If you leave `--token` out, mothlight creates one for you and prints the full URL once in its banner. A token you pass yourself is never printed. The page is plain HTTP, so in remote mode put it behind a TLS reverse proxy (add `--cookie-secure` so the token cookie is only sent over HTTPS) or use an SSH tunnel — [docs/USAGE.md](https://github.com/k1yr5/mothlight/blob/main/docs/USAGE.md) has an nginx example.
 
 Packaging is included in the repository:
 
@@ -101,7 +101,7 @@ Packaging is included in the repository:
   sudo systemctl daemon-reload && sudo systemctl enable --now mothlight
   ```
 
-  The unit starts `/opt/mothlight/mothlight.js` as the unprivileged `mothlight` user with `--logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open`. That user needs read access to whatever you watch (on Debian and Ubuntu, `sudo usermod -aG adm mothlight` covers nginx logs). The unit also reads optional overrides from `/etc/mothlight/mothlight.env` (token, bind host, port, `MOTHLIGHT_COOKIE_SECURE=1`), which is where a token belongs if you bind beyond loopback. Change the paths to match your server before enabling it; the comments at the top of the unit and [docs/USAGE.md](docs/USAGE.md#systemd) walk through the rest.
+  The unit starts `/opt/mothlight/mothlight.js` as the unprivileged `mothlight` user with `--logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open`. That user needs read access to whatever you watch (on Debian and Ubuntu, `sudo usermod -aG adm mothlight` covers nginx logs). The unit also reads optional overrides from `/etc/mothlight/mothlight.env` (token, bind host, port, `MOTHLIGHT_COOKIE_SECURE=1`), which is where a token belongs if you bind beyond loopback. Change the paths to match your server before enabling it; the comments at the top of the unit and [docs/USAGE.md](https://github.com/k1yr5/mothlight/blob/main/docs/USAGE.md#systemd) walk through the rest.
 
 - **Docker** — build the image or use Compose. The container binds `0.0.0.0`, so a token is always required; put it in `.env` as `MOTHLIGHT_TOKEN=...` (Compose refuses to start without it) and open `http://127.0.0.1:4280/?token=<your token>` once.
 
@@ -115,11 +115,11 @@ Packaging is included in the repository:
   docker compose up -d --build
   ```
 
-  To watch host logs or databases from the container, mount them read-only and pass matching `--logs` / `--db` flags; [docs/USAGE.md](docs/USAGE.md#docker) has the details.
+  To watch host logs or databases from the container, mount them read-only and pass matching `--logs` / `--db` flags; [docs/USAGE.md](https://github.com/k1yr5/mothlight/blob/main/docs/USAGE.md#docker) has the details.
 
 ### Packages & Containers
 
-Every release is published by [`.github/workflows/publish.yml`](.github/workflows/publish.yml) from the same commit as the release tag:
+Every release is published by [`.github/workflows/publish.yml`](https://github.com/k1yr5/mothlight/blob/main/.github/workflows/publish.yml) from the same commit as the release tag:
 
 - **npm (npmjs.org)** — install directly without extra registry config:
 
@@ -146,13 +146,13 @@ Every release is published by [`.github/workflows/publish.yml`](.github/workflow
 
   The tarball carries `mothlight.js` (as the `mothlight` binary), this README, the changelog and the screenshots it shows. There are still no dependencies. Package page: <https://github.com/k1yr5/mothlight/pkgs/npm/mothlight>.
 
-- **Container image (GHCR & Docker Hub)** — `ghcr.io/k1yr5/mothlight` (and `docker.io/k1yr5/mothlight` when Docker Hub credentials are configured), built for `linux/amd64` and `linux/arm64`, tagged `0.1.0`, `0.1`, `latest` and `sha-<short>`:
+- **Container image (GHCR & Docker Hub)** — `ghcr.io/k1yr5/mothlight` (and `docker.io/k1yr5/mothlight` when Docker Hub credentials are configured), built for `linux/amd64` and `linux/arm64`, tagged `0.1.1`, `0.1`, `latest` and `sha-<short>`:
 
   ```bash
   TOKEN="$(openssl rand -hex 16)"
   docker run --rm -p 127.0.0.1:4280:4280 \
     -e MOTHLIGHT_TOKEN="$TOKEN" \
-    ghcr.io/k1yr5/mothlight:0.1.0
+    ghcr.io/k1yr5/mothlight:0.1.1
   # open http://127.0.0.1:4280/?token=$TOKEN once
   ```
 
@@ -179,15 +179,15 @@ Every release is published by [`.github/workflows/publish.yml`](.github/workflow
 
 ## Docs
 
-- [Why mothlight](docs/WHY.md) — the thinking behind a small, quiet tool.
-- [Usage](docs/USAGE.md) — every flag and environment variable, remote mode, tunnels, reverse proxy, permissions, systemd and Docker.
-- [Insights](docs/INSIGHTS.md) — every observation rule, its thresholds and what to do about it.
-- [FAQ](docs/FAQ.md) — honest answers to the questions people actually ask.
-- [Security](docs/SECURITY.md) — the security posture in plain terms.
-- [Demo host](docs/DEMO.md) — what `--demo` simulates on `kestrel-vps` and how its numbers drift.
-- [Contributing](CONTRIBUTING.md) — how to help, and the rules that keep mothlight small.
-- [Changelog](CHANGELOG.md)
+- [Why mothlight](https://github.com/k1yr5/mothlight/blob/main/docs/WHY.md) — the thinking behind a small, quiet tool.
+- [Usage](https://github.com/k1yr5/mothlight/blob/main/docs/USAGE.md) — every flag and environment variable, remote mode, tunnels, reverse proxy, permissions, systemd and Docker.
+- [Insights](https://github.com/k1yr5/mothlight/blob/main/docs/INSIGHTS.md) — every observation rule, its thresholds and what to do about it.
+- [FAQ](https://github.com/k1yr5/mothlight/blob/main/docs/FAQ.md) — honest answers to the questions people actually ask.
+- [Security](https://github.com/k1yr5/mothlight/blob/main/docs/SECURITY.md) — the security posture in plain terms.
+- [Demo host](https://github.com/k1yr5/mothlight/blob/main/docs/DEMO.md) — what `--demo` simulates on `kestrel-vps` and how its numbers drift.
+- [Contributing](https://github.com/k1yr5/mothlight/blob/main/CONTRIBUTING.md) — how to help, and the rules that keep mothlight small.
+- [Changelog](https://github.com/k1yr5/mothlight/blob/main/CHANGELOG.md)
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/k1yr5/mothlight/blob/main/LICENSE).
