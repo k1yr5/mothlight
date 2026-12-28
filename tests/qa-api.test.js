@@ -675,6 +675,17 @@ test('demo server: HTTP contract, security headers, logs filters, SSE and 404s',
         assert.equal(l.source, 'nginx-access');
         assert.ok(l.text.toLowerCase().includes('502'));
       }
+      // Positive intersection: 502 access lines are level=error in the demo backlog, so a
+      // filter combo that matches nothing must not be mistaken for working filters.
+      const comboHit = await (await get(srv.base, '/api/logs?level=error&source=nginx-access&q=502&limit=5')).json();
+      assert.ok(comboHit.lines.length > 0 && comboHit.lines.length <= 5, 'combined filters return matching 502 error access lines');
+      assert.ok(comboHit.total >= comboHit.lines.length, 'combined filters total reflects all matches, not the limit');
+      for (const l of comboHit.lines) {
+        assert.equal(l.level, 'error');
+        assert.equal(l.source, 'nginx-access');
+        assert.ok(l.text.toLowerCase().includes('502'));
+        assertLogLine(l);
+      }
     });
 
     await t.test('SSE /api/stream raw frames', async () => {
@@ -891,9 +902,12 @@ test('remote bind without token: generates a token, prints URL with ?token=, enf
   }
 });
 
-test('MOTHLIGHT_TOKEN env enforces tokens too', { skip: SKIP_BUNDLE }, async () => {
+test('MOTHLIGHT_TOKEN env enforces tokens too, and a supplied token is never echoed in the banner', { skip: SKIP_BUNDLE }, async () => {
   const srv = await startServer(['--demo', '--no-open', '--port', '0'], { env: { MOTHLIGHT_TOKEN: 'env-secret-42' } });
   try {
+    assert.ok(!srv.stdout.includes('env-secret-42'), 'supplied env token must not be printed back in the startup banner');
+    assert.match(srv.stdout, /security\s+token required/, 'banner still says token required');
+    assert.match(srv.stdout, /token required: send it as \?token=/, 'banner explains how to supply the token');
     const no = await get(srv.base, '/api/healthz');
     assert.equal(no.status, 401);
     const ok = await get(srv.base, '/api/healthz', { headers: { 'X-Mothlight-Token': 'env-secret-42' } });
@@ -966,4 +980,56 @@ test('port in use: exits nonzero with a clear message instead of hanging', { ski
 test('SIGINT/SIGTERM shuts down cleanly with exit code 0 (TODO: verify heartbeat `: ping` every 15s in a long probe)', { skip: true }, async () => {
   // Heartbeat requires holding an SSE connection for >15s which is too slow for the default suite;
   // the qa-api shift probe script checks it manually and records the result in research/mothlight/qa-api.md.
+});
+
+// Regression: SPEC §4 says an unknown flag or a missing value exits 2. Observed at 7539663:
+// `--logs --demo --json` consumes "--demo" as the log path, runs live and exits 0; `--db --demo`,
+// `--host --demo` and `--token --demo` do the same (the last two just flip remote/token handling).
+// The fix belongs in src/cli.js takeValue (reject option-looking values); unskip once it lands.
+const SKIP_FLAG_VALUE =
+  SKIP_BUNDLE ||
+  'TODO: src/cli.js accepts option-looking tokens (e.g. --demo) as values for --logs/--db/--host/--token; expected exit 2';
+test('flag-like values for value options are rejected as missing values (exit 2)', { skip: SKIP_FLAG_VALUE }, async () => {
+  for (const args of [
+    ['--logs', '--demo', '--json'],
+    ['--db', '--demo', '--json'],
+    ['--host', '--demo', '--json'],
+    ['--token', '--demo', '--json'],
+  ]) {
+    const r = await runCli(args, { timeoutMs: 10000 });
+    assert.equal(r.code, 2, `${args.join(' ')} exits 2 (got ${r.code})\nstdout: ${r.stdout.slice(0, 200)}\nstderr: ${r.stderr}`);
+    assert.equal(r.stdout.trim(), '', `${args.join(' ')} prints nothing on stdout`);
+    assert.match(r.stderr, /needs a value|Unknown option|Unexpected argument/i, `${args.join(' ')} explains the usage error`);
+  }
+});
+
+// Regression: SPEC §5 runs tickNow every intervalMs. Observed live at 7539663 on Windows:
+// `--no-open --port 0 --interval 500` produced SSE snapshot frames ~1.3-1.5 s apart because
+// tickNow runs synchronous collectors (PowerShell Get-Process / netstat via execFileSync) on
+// the event loop. Demo cadence is fixed; live mode still stretches the interval on slow hosts.
+// Unskip once slow collectors no longer block the tick/SSE loop (or the effective interval is
+// documented and enforced).
+const SKIP_LIVE_CADENCE =
+  SKIP_BUNDLE ||
+  'TODO: live collectors run synchronously (execFileSync) inside tickNow, so --interval 500 measures ~1.3-1.5 s SSE gaps on Windows';
+test('live SSE cadence: --interval 500 still emits a snapshot per tick when host collectors are slow', { skip: SKIP_LIVE_CADENCE }, async () => {
+  const dir = tmpDir();
+  const srv = await startServer(
+    ['--no-open', '--port', '0', '--interval', '500', '--logs', path.join(dir, 'missing.log'), '--db', path.join(dir, 'missing.sqlite')],
+    { timeoutMs: 30000 }
+  );
+  try {
+    await sleep(600);
+    const windowMs = 4200;
+    const r = await readSseTimed(srv.port, '/api/stream', windowMs);
+    assert.equal(r.status, 200, 'SSE status');
+    const snaps = r.stamps.filter((s) => s.line === 'event: snapshot').map((s) => s.t);
+    const gaps = snaps.slice(1).map((t, i) => t - snaps[i]);
+    const detail = `live snapshot events at ${JSON.stringify(snaps)}ms (gaps ${JSON.stringify(gaps)}ms) in a ${windowMs}ms window`;
+    assert.ok(snaps.length >= 6, `expected a snapshot roughly every 500ms: ${detail}`);
+    assert.ok(gaps.length > 0 && Math.max(...gaps) <= 1500, `no live snapshot gap above 1500ms at interval 500: ${detail}`);
+  } finally {
+    await srv.stop();
+    rmDir(dir);
+  }
 });
