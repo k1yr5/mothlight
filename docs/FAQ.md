@@ -28,7 +28,7 @@ No. mothlight makes no outbound network connections of any kind: no update check
 
 ### Which platforms does it support?
 
-Linux, macOS, Windows, and anything else that runs Node.js 22.5 or newer. Linux is the best-served: interface traffic comes from `/proc/net/dev`, listening sockets from `ss`, temperatures from `/sys/class/thermal`, and the usual `/var/log` files are followed when no `--logs` is given. macOS works with best-effort network details. On Windows, processes come from PowerShell, sockets and connections from `netstat -ano`, and there are no default log files, so you pass `--logs` yourself. Fields a platform cannot provide show as "—" — load average on Windows, for instance — rather than a misleading zero.
+Linux, macOS, Windows, and anything else that runs Node.js 22.5 or newer. Linux is the best-served: interface traffic comes from `/proc/net/dev`, listening sockets from `ss` (with `netstat -an` and then the kernel's `/proc/net` socket tables as fallbacks when `ss` is missing), temperatures from `/sys/class/thermal`, and the usual `/var/log` files are followed when no `--logs` is given. macOS works with best-effort network details. On Windows, processes come from PowerShell, sockets and connections from `netstat -ano`, and there are no default log files, so you pass `--logs` yourself. Fields a platform cannot provide show as "—" — load average on Windows, for instance — rather than a misleading zero.
 
 ### Why Node.js 22.5 or newer?
 
@@ -56,7 +56,7 @@ On Linux and macOS, whichever of these exist: `/var/log/syslog`, `/var/log/messa
 
 ### Can it show my Docker logs or JSON logs?
 
-Yes, as long as they are files on disk you can pass to `--logs`. JSON lines with `time`, `ts`, `level`, `msg`, `message`, `log` or `severity` fields (among a few close variants) are parsed, and Docker's `-json.log` format is flattened to the message. A JSON access log without a level field but with a numeric HTTP status (`status`, `status_code`, `statusCode` and similar) is levelled by that status: 5xx counts as an error, 4xx as a warning. A docker-wrapped line that is not JSON itself is flattened and parsed like any other log line, so wrapped nginx records keep their timestamps and levels. The Docker container itself is not required; mothlight just reads the file you give it.
+Yes, as long as they are files on disk you can pass to `--logs`. JSON lines with `time`, `ts`, `level`, `msg`, `message`, `log` or `severity` fields (among a few close variants) are parsed, and Docker's `-json.log` format is flattened to the message. A JSON access log without a level field but with a numeric HTTP status (`status`, `status_code`, `statusCode` and similar) is levelled by that status: 5xx counts as an error, 4xx as a warning. A docker-wrapped line that is not JSON itself is flattened and parsed like any other log line, so wrapped nginx records keep their timestamps and levels. Logfmt lines — leading `key=value` fields such as `ts=2026-12-28T04:12:03Z level=error msg="boom"` — are understood too: the timestamp comes from `time`, `ts`, `timestamp` or `@timestamp`, the level from `level`, `severity`, `lvl`, `levelName`, `log.level` or `priority`, and the line is shown as written. A logfmt line without a usable time field is treated like plain text. The Docker container itself is not required; mothlight just reads the file you give it.
 
 ### Can it change or repair my database?
 
