@@ -353,14 +353,19 @@ function evaluate(input) {
     });
   }
 
-  // sqlite-error
+  // sqlite-error: one insight per unreadable database. Two files can share a label (for example
+  // /srv/a/shop.sqlite and /srv/b/shop.sqlite), so later ones get a -2, -3 ... suffix to keep every id unique.
+  const errorIds = new Set();
   for (const db of dbs) {
     if (db.ok === false) {
       const pathText = cleanText(db.path);
       const name = dbLabel(db);
       const errorText = cleanText(db.error).replace(/[.!?\s]+$/, "");
+      let id = `sqlite-error-${name}`;
+      for (let n = 2; errorIds.has(id); n++) id = `sqlite-error-${name}-${n}`;
+      errorIds.add(id);
       out.push({
-        id: `sqlite-error-${name}`,
+        id,
         severity: "notice",
         title: `Could not read ${name}`,
         detail: `mothlight could not open ${pathText || name} read-only${errorText ? `: ${errorText}` : ""}. Check the path and file permissions.`,

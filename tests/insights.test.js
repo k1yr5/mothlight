@@ -939,6 +939,71 @@ test('sqlite-error: id uses the base name when only a path is given', () => {
   assert.deepEqual(fallback.evidence, ['database']);
 });
 
+test('sqlite-error: unreadable databases sharing a file name each keep a unique id', () => {
+  const dbs = [
+    { name: 'shop.sqlite', path: '/srv/a/shop.sqlite', ok: true, error: null, tables: [] },
+    { name: 'shop.sqlite', path: '/srv/a/shop.sqlite', ok: false, error: 'File not found' },
+    { path: '/srv/b/shop.sqlite', ok: false, error: 'database is locked' },
+    { name: 'shop.sqlite', path: '/srv/c/shop.sqlite', ok: false, error: 'access denied' },
+    { name: 'other.sqlite', path: '/srv/a/other.sqlite', ok: false, error: 'File not found' },
+  ];
+  const out = evaluateChecked(makeInput({ dbs }));
+  const errors = out.filter((i) => i.id.startsWith('sqlite-error-'));
+  assert.deepEqual(errors.map((i) => i.id), [
+    'sqlite-error-other.sqlite',
+    'sqlite-error-shop.sqlite',
+    'sqlite-error-shop.sqlite-2',
+    'sqlite-error-shop.sqlite-3',
+  ]);
+  assert.equal(new Set(errors.map((i) => i.id)).size, errors.length, 'ids are unique');
+  // Input order decides suffixes, so the first unreadable shop.sqlite keeps the plain id.
+  assert.deepEqual(errors.map((i) => i.evidence[0]), [
+    '/srv/a/other.sqlite',
+    '/srv/a/shop.sqlite',
+    '/srv/b/shop.sqlite',
+    '/srv/c/shop.sqlite',
+  ]);
+  const shop = errors.filter((i) => i.id.startsWith('sqlite-error-shop.sqlite'));
+  assert.ok(shop.find((i) => i.id === 'sqlite-error-shop.sqlite').detail.includes('/srv/a/shop.sqlite'));
+  assert.ok(shop.find((i) => i.id === 'sqlite-error-shop.sqlite-2').detail.includes('/srv/b/shop.sqlite'));
+  assert.ok(shop.find((i) => i.id === 'sqlite-error-shop.sqlite-3').detail.includes('/srv/c/shop.sqlite'));
+  for (const ins of shop) {
+    assert.equal(ins.severity, 'notice');
+    assert.equal(ins.title, 'Could not read shop.sqlite');
+  }
+  // The readable file with the same name never takes a suffix, and the result is stable.
+  assert.deepEqual(evaluate(makeInput({ dbs })), out);
+});
+
+test('sqlite-error: suffix numbering skips names already in use and stays deterministic', () => {
+  const dbs = [
+    { name: 'shop.sqlite', path: '/srv/a/shop.sqlite', ok: false, error: 'File not found' },
+    { name: 'shop.sqlite', path: '/srv/b/shop.sqlite', ok: false, error: 'File not found' },
+    { name: 'shop.sqlite-2', path: '/srv/c/shop.sqlite-2', ok: false, error: 'File not found' },
+    { name: 'shop.sqlite', path: '/srv/d/shop.sqlite', ok: false, error: 'File not found' },
+  ];
+  const out = evaluateChecked(makeInput({ dbs }));
+  const errors = out.filter((i) => i.id.startsWith('sqlite-error-'));
+  assert.deepEqual(errors.map((i) => i.id), [
+    'sqlite-error-shop.sqlite',
+    'sqlite-error-shop.sqlite-2',
+    'sqlite-error-shop.sqlite-2-2',
+    'sqlite-error-shop.sqlite-3',
+  ]);
+  assert.equal(new Set(errors.map((i) => i.id)).size, 4, 'ids are unique even when a file is literally named with a suffix');
+  const byPath = new Map(errors.map((i) => [i.evidence[0], i.id]));
+  assert.equal(byPath.get('/srv/a/shop.sqlite'), 'sqlite-error-shop.sqlite');
+  assert.equal(byPath.get('/srv/b/shop.sqlite'), 'sqlite-error-shop.sqlite-2');
+  assert.equal(byPath.get('/srv/c/shop.sqlite-2'), 'sqlite-error-shop.sqlite-2-2');
+  assert.equal(byPath.get('/srv/d/shop.sqlite'), 'sqlite-error-shop.sqlite-3');
+  for (const ins of errors) {
+    assert.equal(ins.severity, 'notice');
+    assert.ok(ins.detail.includes(`${ins.evidence[0]} read-only`));
+    assert.ok(!/NaN|undefined|\[object/.test([ins.id, ins.title, ins.detail, ...ins.evidence].join('\n')));
+  }
+  assert.deepEqual(evaluate(makeInput({ dbs })), out);
+});
+
 test('sqlite rules fall back to the file name when a database has no usable name', () => {
   const dbs = [
     {
