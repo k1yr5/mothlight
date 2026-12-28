@@ -11,7 +11,10 @@ mothlight is one file you copy to a machine and run with Node.js. It opens a cal
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-84BE8F?style=flat)
 ![Single file](https://img.shields.io/badge/single%20file-mothlight.js-F2B13C?style=flat)
 ![Read-only](https://img.shields.io/badge/read--only-yes-F2B13C?style=flat)
+[![Live Demo](https://img.shields.io/badge/live%20demo-try%20in%20browser-F2B13C?style=flat)](https://k1yr5.github.io/mothlight/)
 [![Container: ghcr.io](https://img.shields.io/badge/ghcr.io-k1yr5%2Fmothlight-84BE8F?style=flat)](https://github.com/k1yr5/mothlight/pkgs/container/mothlight)
+
+> **Try it right now (no install):** [**Open the live browser demo**](https://k1yr5.github.io/mothlight/) — real ticking Pulse, Logs, Network, Processes and SQLite views running `kestrel-vps` directly in your browser.
 
 ## Why mothlight
 
