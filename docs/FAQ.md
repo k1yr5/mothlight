@@ -56,7 +56,7 @@ On Linux and macOS, whichever of these exist: `/var/log/syslog`, `/var/log/messa
 
 ### Can it show my Docker logs or JSON logs?
 
-Yes, as long as they are files on disk you can pass to `--logs`. JSON lines with `time`, `ts`, `level`, `msg`, `message`, `log` or `severity` fields are parsed, and Docker's `-json.log` format is flattened to the message. The Docker container itself is not required; mothlight just reads the file you give it.
+Yes, as long as they are files on disk you can pass to `--logs`. JSON lines with `time`, `ts`, `level`, `msg`, `message`, `log` or `severity` fields (among a few close variants) are parsed, and Docker's `-json.log` format is flattened to the message. A JSON access log without a level field but with a numeric HTTP status (`status`, `status_code`, `statusCode` and similar) is levelled by that status: 5xx counts as an error, 4xx as a warning. A docker-wrapped line that is not JSON itself is flattened and parsed like any other log line, so wrapped nginx records keep their timestamps and levels. The Docker container itself is not required; mothlight just reads the file you give it.
 
 ### Can it change or repair my database?
 
