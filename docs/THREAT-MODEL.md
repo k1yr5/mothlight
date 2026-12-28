@@ -19,7 +19,13 @@ same-origin` and `X-Permitted-Cross-Domain-Policies: none` added to `SECURITY_HE
 so every response now carries them). Open after this pass: F-05 (cookie has no `Secure`), F-16
 (synchronous SQLite `COUNT(*)`), F-20 (default `main` install still trusted without a checksum),
 F-21 (floating `node:24-alpine` and action major tags), F-27 and F-28 (both low, local or
-display-only). The previous full passes were at `f3f1756`, `a29e9c4`, `c05f1e0` and `8ff4de8`.
+display-only). Four commits landed on `main` while this pass was being pushed and were re-read by
+diff after a rebase: `4255f04` (Windows process-list recovery collects every balanced JSON candidate
+and returns the first with process rows; F-27 still reproduces — 80 KB of `[a` → 9.6 s), `26e724f`
+(UI: cleared log ids move to a bounded 600-entry `mutedIds` set, snapshots keep the reader's scroll
+position, static tooltip text on the total pill; `app.js` re-grepped, no new HTML sink),
+`03bc9a8` (screenshots) and `c93ad4c` (qa-api tests). The previous full passes were at
+`f3f1756`, `a29e9c4`, `c05f1e0` and `8ff4de8`.
 Earlier revisions include the loopback `Host` guard, SSE client cap, server timeouts and banner
 echo fix (`b414f13`), token digest comparison (`3d3f1a0`), SQLite `mode=ro` fallback (`a1e9d33`),
 blank `MOTHLIGHT_HOST` fix (`948bc2a`), `df`/thermal parsing fixes (`f9e10ae`/`31b6e43`), CLI value
@@ -556,7 +562,16 @@ style CSP, CORP/COOP/X-Permitted present, `Cache-Control: no-store`, probe text 
 403 for `evil.example`. Build check OK (16 modules, bundle and `mothlight.js` in sync); F-28
 fixtures confirmed with `parseProcNetSockets` (`::ffff:127.0.0.2` → `::ffff:7f00:2` and
 `::ffff:127.0.0.53` → `::ffff:7f00:35` classified public; `::ffff:127.0.0.1`, `::1`, `::` handled
-correctly).
+correctly). Commits landing during the push, re-read by diff after rebase: `4255f04`
+(`src/parse/processes.js`: `extractEmbeddedJsonCandidates` returns every balanced JSON object and
+`parseWindowsProcesses` takes the first with process rows; the unmatched-`[` path still advances by
+one character and retries, re-measured on Node 26.13.1 with `parseWindowsProcesses('[a'.repeat(n/2))`
+→ 20 KB 464 ms, 40 KB 2.8 s, 80 KB 9.65 s, so F-27 stays open, low, local Windows output only);
+`26e724f` (`src/ui/app.js`: cleared keys move from the unbounded `seenIds` set to a 600-entry
+`mutedIds` set, snapshots no longer force-scroll the Logs view, `aria-current` handled for the two
+About links and static `title` text on the total pill; re-grep confirms zero HTML sinks, no
+`innerHTML`/dynamic `href`/`src`/cookie access added); `03bc9a8` (demo screenshots only) and
+`c93ad4c` (qa-api tests only). No new finding.
 
 ### Review status
 
