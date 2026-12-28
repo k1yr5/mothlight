@@ -177,10 +177,20 @@ function parseWindowsProcesses(textOrJson) {
 }
 
 // Image Name, PID, Session Name, Session#, Mem Usage. Memory is printed with
-// locale-specific grouping: "12,345 K" (en-US), "12.345 K" (de/fr), "12 345 K"
-// or narrow/no-break spaces. No-break spaces are normalised to plain spaces
-// before matching so `\s` accepts every variant.
-const TASKLIST_ROW = /^\s*(.+?)\s+(\d+)\s+(.+?)\s+(\d+)\s+([\d.,\s]+?)\s*K\s*$/;
+// locale-specific grouping: "12,345 K" (en-US), "40.536 K" (de/tr/es),
+// "40'536 K" (de-CH/it-CH), "12 345 K" or narrow/no-break spaces. No-break
+// space variants are normalised to plain spaces and typographic apostrophes
+// to "'" before matching, and the unit accepts the Cyrillic K/KB spellings
+// some localized builds print. Builds that cannot read a working set print
+// "N/A"; such rows are kept with rssBytes 0.
+const TASKLIST_ROW =
+  /^\s*(.+?)\s+(\d+)\s+(.+?)\s+(\d+)\s+(?:N\/A(?:\s*(?:K|\u041A)\s*[B\u0411\u0431]?)?|([\d.,'\s]+?)\s*(?:K|\u041A)\s*[B\u0411\u0431]?)\s*$/i;
+
+function normalizeTasklistText(input) {
+  return toText(input)
+    .replace(/[\u00A0\u2007\u202F\u2009]/g, ' ')
+    .replace(/[\u2018\u2019\u02BC]/g, "'");
+}
 
 /**
  * Parse the default table output of Windows `tasklist` as a fallback source
@@ -191,7 +201,7 @@ const TASKLIST_ROW = /^\s*(.+?)\s+(\d+)\s+(.+?)\s+(\d+)\s+([\d.,\s]+?)\s*K\s*$/;
  * @returns {Array<object>}
  */
 function parseTasklist(text) {
-  const raw = toText(text).replace(/[\u00A0\u202F\u2009]/g, ' ');
+  const raw = normalizeTasklistText(text);
   if (!raw.trim()) return [];
   const out = [];
   for (const line of raw.split(/\r?\n/)) {
@@ -201,7 +211,7 @@ function parseTasklist(text) {
     const pid = toFiniteNumber(m[2], NaN);
     if (!Number.isFinite(pid)) continue;
     const image = m[1].trim();
-    const memDigits = m[5].replace(/[^\d]/g, '');
+    const memDigits = m[5] == null ? '' : m[5].replace(/[^\d]/g, '');
     const memKiB = toFiniteNumber(memDigits, 0);
     out.push({
       pid: Math.trunc(pid),

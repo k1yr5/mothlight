@@ -157,6 +157,37 @@ test('parsePs: comma decimal separators are accepted', () => {
   assert.equal(list[0].name, 'worker');
 });
 
+test('parsePs: multi-core pcpu above 100 stays raw, negatives clamp to 0, long user names parse', () => {
+  const text = [
+    PS_HEADER,
+    psRow({
+      pid: 500,
+      user: 'systemd-network',
+      cpu: 250.5,
+      mem: 12.5,
+      rss: 4096,
+      etime: '1-02:03:04',
+      command: '/usr/lib/systemd/systemd-networkd --flag',
+    }),
+    psRow({ pid: 501, cpu: 99.9, mem: 1.5, rss: 2048, etime: '03:04', command: '/usr/bin/node /srv/app/server.js' }),
+    psRow({ pid: 502, user: 'root', cpu: -1, mem: -0.5, rss: 0, etime: '00:00', command: '/bin/true' }),
+  ].join('\n');
+  const list = parsePs(text);
+  assert.equal(list.length, 3);
+  assert.equal(list[0].pid, 500);
+  assert.equal(list[0].user, 'systemd-network');
+  assert.equal(list[0].cpuPct, 250.5);
+  assert.equal(list[0].memPct, 12.5);
+  assert.equal(list[0].rssBytes, 4096 * 1024);
+  assert.equal(list[0].elapsed, '1-02:03:04');
+  assert.equal(list[0].name, 'systemd-networkd');
+  assert.equal(list[1].cpuPct, 99.9);
+  assert.equal(list[2].cpuPct, 0);
+  assert.equal(list[2].memPct, 0);
+  assert.equal(list[2].rssBytes, 0);
+  assert.equal(list[2].name, 'true');
+});
+
 test('processNameFromCommand: shapes', () => {
   assert.equal(processNameFromCommand('/usr/sbin/sshd -D'), 'sshd');
   assert.equal(processNameFromCommand('sshd: /usr/sbin/sshd -D [listener]'), 'sshd');
@@ -420,6 +451,53 @@ test('parseTasklist: space-grouped and no-break-space memory units', () => {
   assert.equal(spaced[0].rssBytes, 51200 * 1024);
 });
 
+test('parseTasklist: dot and apostrophe grouping, Cyrillic unit and N/A memory', () => {
+  const text = [
+    'Image Name                     PID Session Name        Session#    Mem Usage',
+    '========================= ======== ================ =========== ============',
+    'Secure System                   88 Services                   0     40.536 K',
+    "swiss.exe                     7001 Console                    1     40'536 K",
+    'quebec.exe                    7002 Console                    1     12\u2019345 K',
+    'russian.exe                   7003 Console                    1     7\u00A0891 \u041A',
+    'big.exe                       7004 Console                    1     1.234.567 K',
+    'capped.exe                    7005 Console                    1    12 345 \u041A\u0411',
+    'System Idle Process              0 Services                   0          8 K',
+  ].join('\r\n');
+  const list = parseTasklist(text);
+  assert.deepEqual(list.map((p) => [p.pid, p.name]), [
+    [88, 'Secure System'],
+    [7001, 'swiss.exe'],
+    [7002, 'quebec.exe'],
+    [7003, 'russian.exe'],
+    [7004, 'big.exe'],
+    [7005, 'capped.exe'],
+    [0, 'System Idle Process'],
+  ]);
+  assert.deepEqual(list.map((p) => p.rssBytes), [
+    40536 * 1024,
+    40536 * 1024,
+    12345 * 1024,
+    7891 * 1024,
+    1234567 * 1024,
+    12345 * 1024,
+    8 * 1024,
+  ]);
+  assert.equal(list[0].command, 'Secure System');
+  assert.equal(list[0].cpuPct, null);
+  assert.equal(list[0].memPct, null);
+  assert.equal(list[0].ppid, null);
+  assert.equal(list[0].user, null);
+  assert.equal(list[0].elapsed, null);
+
+  const na = parseTasklist('scvhost.exe  1444  Services  0  N/A\napp.exe 55 Console 1 N/A K');
+  assert.deepEqual(na.map((p) => [p.pid, p.name, p.rssBytes]), [
+    [1444, 'scvhost.exe', 0],
+    [55, 'app.exe', 0],
+  ]);
+  // Rows without a readable memory column are skipped, not guessed.
+  assert.deepEqual(parseTasklist('app.exe 55 Console 1 ??? K'), []);
+});
+
 function tasklistFixture(rows) {
   const lines = [
     'Image Name                     PID Session Name        Session#    Mem Usage',
@@ -664,4 +742,51 @@ test('collector: each collect() call returns a fresh array', () => {
   assert.equal(second.length, 1);
   assert.equal(second[0].name, 'sh');
   assert.equal(exec.calls.length, 2);
+});
+
+test('collector (win32): keeps PowerShell order even when RSS disagrees, and caps at 15', () => {
+  const rows = [
+    { Id: 11, ProcessName: 'cpu-heavy', CPU: 900.5, WorkingSet64: 10 * 1024 * 1024 },
+    { Id: 12, ProcessName: 'mem-heavy', CPU: 12, WorkingSet64: 900 * 1024 * 1024 },
+    { Id: 13, ProcessName: 'idle', CPU: null, WorkingSet64: 0 },
+  ];
+  for (let i = 0; i < 20; i += 1) {
+    rows.push({ Id: 100 + i, ProcessName: `extra-${i}`, CPU: 1, WorkingSet64: (i + 1) * 1024 * 1024 });
+  }
+  const exec = makeExec(JSON.stringify(rows));
+  const list = createProcessCollector({
+    platform: 'win32',
+    exec,
+    totalmem: 2 * 1024 * 1024 * 1024,
+  }).collect();
+
+  assert.equal(exec.calls.length, 1);
+  assert.equal(exec.calls[0].file, 'powershell');
+  assert.equal(exec.calls[0].options.encoding, 'utf8');
+  assert.equal(exec.calls[0].options.windowsHide, true);
+  assert.equal(list.length, 15);
+  assert.deepEqual(list.slice(0, 3).map((p) => [p.pid, p.name]), [
+    [11, 'cpu-heavy'],
+    [12, 'mem-heavy'],
+    [13, 'idle'],
+  ]);
+  assert.equal(list[0].cpuPct, null);
+  assert.equal(list[0].rssBytes, 10 * 1024 * 1024);
+  assert.equal(list[0].memPct, 0.49); // 10 MiB of 2 GiB = 0.48828125
+  assert.equal(list[1].rssBytes, 900 * 1024 * 1024);
+  assert.equal(list[1].memPct, 43.95); // 900 MiB of 2 GiB = 43.9453125
+  assert.equal(list[2].rssBytes, 0);
+  assert.equal(list[2].memPct, 0);
+  assert.deepEqual(list.slice(3).map((p) => p.pid), [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111]);
+});
+
+test('collector (linux): exec options pin utf8 output, no stdin and hidden window', () => {
+  const text = [PS_HEADER, psRow({ pid: 9, cpu: 1, command: '/bin/sh' })].join('\n');
+  const exec = makeExec(text);
+  createProcessCollector({ platform: 'linux', exec }).collect();
+  const call = exec.calls[0];
+  assert.equal(call.options.encoding, 'utf8');
+  assert.equal(call.options.windowsHide, true);
+  assert.deepEqual(call.options.stdio, ['ignore', 'pipe', 'ignore']);
+  assert.ok(call.options.maxBuffer >= 1024 * 1024);
 });
