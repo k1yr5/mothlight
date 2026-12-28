@@ -401,6 +401,53 @@ test("collecting a cleanly closed WAL-mode file leaves the main file untouched",
   for (const name of dirBefore) assert.ok(listDir(dir).includes(name), `file disappeared: ${name}`);
 });
 
+test(
+  "reads a cleanly closed WAL database inside a read-only directory without creating sidecars",
+  {
+    skip:
+      process.platform === "win32" ||
+      (typeof process.getuid === "function" && process.getuid() === 0)
+        ? "needs a non-root POSIX account; root ignores directory permissions"
+        : false,
+  },
+  (t) => {
+    const dir = tempDir(t);
+    const roDir = path.join(dir, "ro");
+    fs.mkdirSync(roDir);
+    const file = path.join(roDir, "walclean.sqlite");
+    createDb(
+      file,
+      "PRAGMA journal_mode = WAL; CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes (body) VALUES ('a'), ('b'), ('c');",
+      { transaction: false }
+    );
+    // Closing the only connection checkpoints and removes -wal / -shm; the header stays WAL-mode.
+    assert.deepEqual(listDir(roDir), ["walclean.sqlite"]);
+    const before = snapshotFile(file);
+
+    // With the directory unwritable SQLite cannot create -wal / -shm and must fall back to
+    // reading the database from its heap-resident WAL index (no sidecars are ever created).
+    fs.chmodSync(roDir, 0o555);
+    let record;
+    let listing;
+    try {
+      record = collectOne(file);
+      listing = listDir(roDir);
+    } finally {
+      fs.chmodSync(roDir, 0o755);
+    }
+
+    assert.equal(record.ok, true);
+    assert.equal(record.error, null);
+    assert.equal(record.sizeBytes, before.size);
+    assert.equal(record.walBytes, 0);
+    assert.equal(record.shmBytes, 0);
+    assert.deepEqual(record.tables, [{ name: "notes", rows: 3, columns: 2 }]);
+    assert.equal(record.tableCount, 1);
+    assert.deepEqual(listing, ["walclean.sqlite"]);
+    assert.deepEqual(snapshotFile(file), before);
+  }
+);
+
 test("reports a non-SQLite text file as an error without modifying it", (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, "notes.txt");
