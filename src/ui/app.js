@@ -45,6 +45,7 @@
   var aboutUptime = null;
   var conn = "connecting"; // connecting | live | down
   var currentRoute = "pulse";
+  var lastRoute = null; // last applied route, so navigation (not the initial load) can reset outer scroll
   var query = "";
   var sourceSig = "";
   var logsRendered = false;
@@ -1331,6 +1332,8 @@
   }
   function applyRoute(route) {
     if (VIEWS.indexOf(route) < 0) route = "pulse";
+    var previousRoute = lastRoute;
+    lastRoute = route;
     currentRoute = route;
     var wantHash = "#/" + route;
     if (window.location.hash !== wantHash) {
@@ -1351,13 +1354,20 @@
     var links = document.querySelectorAll("#nav a[data-view], .topbar-actions a.about-link[data-view]");
     for (var l = 0; l < links.length; l++) {
       var link = links[l];
-      // About is reachable from the rail and the top bar. The top-bar link is the one that is
-      // visible at every width (the rail item is hidden on phones), so it alone is announced
-      // as the current page; the rail copy is quieted in CSS.
-      var isCurrent = link.getAttribute("data-view") === route;
-      if (route === "about" && isCurrent && !link.classList.contains("about-link")) isCurrent = false;
-      if (isCurrent) link.setAttribute("aria-current", "page");
+      // About is reachable from both the rail nav and the top bar. Both shortcuts carry
+      // aria-current so the nav landmark and the always-visible header control agree; CSS
+      // keeps a single amber affordance on desktop and the top-bar icon is all that shows on phones.
+      if (link.getAttribute("data-view") === route) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
+    }
+    // Opening another section starts at its top, not at the outer scroll position left behind
+    // by the previous (possibly much longer) view. The initial load keeps the browser's position.
+    if (previousRoute !== null && previousRoute !== route && typeof window.scrollTo === "function") {
+      try {
+        window.scrollTo(0, 0);
+      } catch (_) {
+        /* ignore */
+      }
     }
     if (route === "logs") safe(function () { renderRoute("logs", { force: true }); });
     else if (route === "pulse") {
