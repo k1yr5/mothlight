@@ -481,7 +481,11 @@ carries the hashed style CSP with `X-Frame-Options: DENY` and CORP/COOP still ab
 `POST /api/healthz` with cookie → 405 `Allow: GET, HEAD`; foreign `Host: evil.example` → 401
 without a token, 200 with a valid `X-Mothlight-Token`; `/api/logs?q=%3Cscript%3E` → 200; `200 /`
 keeps the plain `style-src 'self'` CSP and `Cache-Control: no-cache`; 27 concurrent `/api/stream`
-→ 24 × 200 and 3 × 503 with `Retry-After: 5`; loopback `Host` guard → 403 for `evil.example`.
+→ 24 × 200 and 3 × 503 with `Retry-After: 5`; loopback `Host` guard → 403 for `evil.example`. One commit landed while this pass was being pushed:
+`cc82303` (network collector falls back to `/proc/net/{tcp,tcp6,udp,udp6}` when neither `ss` nor
+`netstat` exists) — read at collector level only: fixed constant paths, read-only, no shell, no
+HTTP input, same sanitising path as the other socket sources; the new `parseProcNetSockets` decoder
+is queued for full review next shift and is not covered by the review status table below.
 
 ### Review status
 
