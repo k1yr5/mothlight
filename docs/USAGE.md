@@ -330,6 +330,20 @@ docker run --rm -p 127.0.0.1:4280:4280 \
 
 If you leave out `-e MOTHLIGHT_TOKEN`, the CLI creates a token at startup and prints the full URL in the container logs: `docker logs <container>`.
 
+### With the published image
+
+[GitHub Container Registry](https://github.com/k1yr5/mothlight/pkgs/container/mothlight) carries the release image for `linux/amd64` and `linux/arm64`, tagged `0.1.0`, `0.1`, `latest` and `sha-<short>`:
+
+```bash
+TOKEN="$(openssl rand -hex 16)"
+docker run --rm -p 127.0.0.1:4280:4280 \
+  -e MOTHLIGHT_TOKEN="$TOKEN" \
+  ghcr.io/k1yr5/mothlight:0.1.0
+# open http://127.0.0.1:4280/?token=$TOKEN
+```
+
+`0.1` and `latest` move with each release; pin `0.1.0` (or a `sha-<short>` tag) when you want one exact build.
+
 ### Watching host logs and databases from the container
 
 The container sees host paths only through mounted directories, so mount them read-only and name them as they appear inside the container. Add `--logs` / `--db` flags after the image name, or uncomment the `volumes:` and `command:` blocks in `docker-compose.yml`:
@@ -350,6 +364,22 @@ Notes that apply to any container setup:
 - Mount logs and databases read-only (`:ro`). SQLite databases in WAL mode need their `-wal` and `-shm` siblings readable next to the database file, which a directory mount gives you.
 - Never bake the token into an image or compose file. Pass it at run time through the environment.
 - In containers without a readable `/proc` or `ss`, some Network or Processes details will be empty; the rest of the page keeps working.
+
+### With npm (GitHub Packages)
+
+The same release is also on GitHub Packages as `@k1yr5/mothlight`, with `mothlight.js` as the `mothlight` binary and no dependencies. GitHub's npm registry asks for a token with `read:packages` even on public packages; put it in `~/.npmrc` once:
+
+```ini
+@k1yr5:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
+```
+
+```bash
+npm install -g @k1yr5/mothlight --registry=https://npm.pkg.github.com
+mothlight --demo --no-open --port 4280
+```
+
+Both packages are built and pushed by `.github/workflows/publish.yml` when a GitHub Release is published. To publish the version currently in `package.json` by hand, run `gh workflow run publish.yml --ref main` and watch it with `gh run watch`.
 
 ## HTTP endpoints
 

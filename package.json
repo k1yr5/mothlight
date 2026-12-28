@@ -1,12 +1,34 @@
 {
-  "name": "mothlight",
+  "name": "@k1yr5/mothlight",
   "version": "0.1.0",
-  "private": true,
   "description": "Hold a light up to your server: a single-file, zero-dependency window into live logs, sockets, resources, processes and SQLite databases.",
   "license": "MIT",
+  "author": "k1yr5",
+  "homepage": "https://github.com/k1yr5/mothlight#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/k1yr5/mothlight.git"
+  },
+  "bugs": {
+    "url": "https://github.com/k1yr5/mothlight/issues"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "bin": {
     "mothlight": "./mothlight.js"
   },
+  "files": [
+    "mothlight.js",
+    "CHANGELOG.md",
+    "docs/assets/hero.png",
+    "docs/screenshots/desktop-pulse.png",
+    "docs/screenshots/desktop-logs.png",
+    "docs/screenshots/desktop-network.png",
+    "docs/screenshots/desktop-processes.png",
+    "docs/screenshots/desktop-databases.png",
+    "docs/screenshots/mobile-pulse.png"
+  ],
   "engines": {
     "node": ">=22.5.0"
   },
