@@ -79,11 +79,14 @@ function toText(value) {
   return String(value);
 }
 
+// Interface addresses mirror the shape os.networkInterfaces() returns (and the
+// demo snapshot): family is "IPv4" | "IPv6". Port objects keep the lowercase
+// "ipv4" | "ipv6" enum that SPEC §6 requires for sockets.
 function normalizeFamily(family) {
-  if (family === 6 || family === '6') return 'ipv6';
+  if (family === 6 || family === '6') return 'IPv6';
   const s = String(family == null ? '' : family).toLowerCase();
-  if (s === 'ipv6' || s === '6') return 'ipv6';
-  return 'ipv4';
+  if (s === 'ipv6' || s === '6') return 'IPv6';
+  return 'IPv4';
 }
 
 function normalizeAddresses(list) {
@@ -123,12 +126,14 @@ function sanitizeConnections(summary) {
 }
 
 function createNetworkCollector(opts = {}) {
-  const platform = opts.platform || process.platform;
-  const readFile = typeof opts.readFile === 'function' ? opts.readFile : defaultReadFile;
-  const exec = typeof opts.exec === 'function' ? opts.exec : defaultExec;
-  const interfaces =
-    typeof opts.interfaces === 'function' ? opts.interfaces : os.networkInterfaces;
-  const now = typeof opts.now === 'function' ? opts.now : Date.now;
+  // Tolerate null / primitive options the same way optional dependency fields
+  // are tolerated: fall back to the real host implementations.
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const platform = o.platform || process.platform;
+  const readFile = typeof o.readFile === 'function' ? o.readFile : defaultReadFile;
+  const exec = typeof o.exec === 'function' ? o.exec : defaultExec;
+  const interfaces = typeof o.interfaces === 'function' ? o.interfaces : os.networkInterfaces;
+  const now = typeof o.now === 'function' ? o.now : Date.now;
 
   // Last sample kept in the closure so rates still work when the server only
   // passes back the previous snapshot.network (which has no bookkeeping keys).

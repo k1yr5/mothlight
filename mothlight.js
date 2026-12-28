@@ -822,11 +822,14 @@ function toText(value) {
   return String(value);
 }
 
+// Interface addresses mirror the shape os.networkInterfaces() returns (and the
+// demo snapshot): family is "IPv4" | "IPv6". Port objects keep the lowercase
+// "ipv4" | "ipv6" enum that SPEC §6 requires for sockets.
 function normalizeFamily(family) {
-  if (family === 6 || family === '6') return 'ipv6';
+  if (family === 6 || family === '6') return 'IPv6';
   const s = String(family == null ? '' : family).toLowerCase();
-  if (s === 'ipv6' || s === '6') return 'ipv6';
-  return 'ipv4';
+  if (s === 'ipv6' || s === '6') return 'IPv6';
+  return 'IPv4';
 }
 
 function normalizeAddresses(list) {
@@ -866,12 +869,14 @@ function sanitizeConnections(summary) {
 }
 
 function createNetworkCollector(opts = {}) {
-  const platform = opts.platform || process.platform;
-  const readFile = typeof opts.readFile === 'function' ? opts.readFile : defaultReadFile;
-  const exec = typeof opts.exec === 'function' ? opts.exec : defaultExec;
-  const interfaces =
-    typeof opts.interfaces === 'function' ? opts.interfaces : os.networkInterfaces;
-  const now = typeof opts.now === 'function' ? opts.now : Date.now;
+  // Tolerate null / primitive options the same way optional dependency fields
+  // are tolerated: fall back to the real host implementations.
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const platform = o.platform || process.platform;
+  const readFile = typeof o.readFile === 'function' ? o.readFile : defaultReadFile;
+  const exec = typeof o.exec === 'function' ? o.exec : defaultExec;
+  const interfaces = typeof o.interfaces === 'function' ? o.interfaces : os.networkInterfaces;
+  const now = typeof o.now === 'function' ? o.now : Date.now;
 
   // Last sample kept in the closure so rates still work when the server only
   // passes back the previous snapshot.network (which has no bookkeeping keys).
@@ -4193,12 +4198,16 @@ function isPublicAddr(addr) {
   const a = raw.toLowerCase();
   if (a === 'localhost' || a === 'ip6-localhost' || a === 'ip6-loopback') return false;
   if (isWildcardAddr(a)) return true;
-  if (a.startsWith('::ffff:')) {
-    const mapped = a.slice(7);
-    if (mapped.startsWith('127.') || mapped === '7f00:1') return false;
+  // Expand the full IPv4-mapped IPv6 prefix ("0:0:0:0:0:ffff:127.0.0.1") to
+  // the compressed form so every spelling of ::ffff:127.* stays loopback.
+  const expandedMapped = /^(?:0:){5}ffff:(.+)$/.exec(a);
+  const mappedAddr = expandedMapped ? `::ffff:${expandedMapped[1]}` : a;
+  if (mappedAddr.startsWith('::ffff:')) {
+    const mapped = mappedAddr.slice(7);
+    if (mapped.startsWith('127.') || mapped === '7f00:1' || /^7f00:0*1$/.test(mapped)) return false;
     return true;
   }
-  if (a === '::1' || a === '0:0:0:0:0:0:0:1' || a === '::0.0.0.1') return false;
+  if (mappedAddr === '::1' || a === '0:0:0:0:0:0:0:1' || mappedAddr === '::0.0.0.1') return false;
   if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(a)) return false;
   return true;
 }
@@ -4431,7 +4440,10 @@ function finalizePorts(ports) {
   for (const p of Array.isArray(ports) ? ports : []) {
     if (!p || typeof p !== 'object') continue;
     if (p.proto !== 'tcp' && p.proto !== 'udp') continue;
-    if (!Number.isInteger(p.port) || p.port < 0 || p.port > 65535) continue;
+    // Port 0 is what the kernel hands out for an unbound socket; it never
+    // accepts connections and is not a listening port (netstat rows already
+    // drop it the same way).
+    if (!Number.isInteger(p.port) || p.port < 1 || p.port > 65535) continue;
     const bareAddr = normalizeAddr(p.addr);
     const family = p.family === 'ipv6' || p.family === 'ipv4' ? p.family : familyOf('', bareAddr);
     const addr = formatPortAddr(bareAddr, family);

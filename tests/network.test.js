@@ -644,7 +644,7 @@ test('collector (linux): interfaces merged with /proc/net/dev and rate math from
   assert.equal(first.interfaces.length, 2);
   assert.deepEqual(first.interfaces[0], {
     name: 'lo',
-    addresses: [{ family: 'ipv4', address: '127.0.0.1', internal: true }],
+    addresses: [{ family: 'IPv4', address: '127.0.0.1', internal: true }],
     rxBytes: 1000,
     txBytes: 1000,
     rxBps: null,
@@ -653,8 +653,8 @@ test('collector (linux): interfaces merged with /proc/net/dev and rate math from
   assert.deepEqual(first.interfaces[1], {
     name: 'eth0',
     addresses: [
-      { family: 'ipv4', address: '10.0.0.5', internal: false },
-      { family: 'ipv6', address: 'fe80::1', internal: false },
+      { family: 'IPv4', address: '10.0.0.5', internal: false },
+      { family: 'IPv6', address: 'fe80::1', internal: false },
     ],
     rxBytes: 1000000,
     txBytes: 500000,
@@ -1087,4 +1087,79 @@ test('collector (linux): keeps the rate baseline across a transient /proc/net/de
   assert.equal(eth.rxBytes, 1030000);
   assert.equal(eth.rxBps, 15000);
   assert.equal(eth.txBps, 400);
+});
+
+test('collector: tolerates null and primitive options', () => {
+  for (const bad of [null, 42, 'linux', true]) {
+    const collector = createNetworkCollector(bad);
+    assert.equal(typeof collector.collect, 'function');
+  }
+  // null behaves like the default options: collect() still yields the shape.
+  const res = createNetworkCollector(null).collect();
+  assert.ok(Array.isArray(res.interfaces));
+  assert.ok(Array.isArray(res.ports));
+  assert.deepEqual(Object.keys(res.connections).sort(), ['established', 'tcp', 'top', 'total', 'udp']);
+  assert.ok(Array.isArray(res.connections.top));
+});
+
+test('collector: interface address families match os.networkInterfaces (IPv4/IPv6)', () => {
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: () => ({
+      eth0: [
+        { address: '10.0.0.5', family: 'IPv4', internal: false },
+        { address: 'fe80::1', family: 'IPv6', internal: false },
+        { address: '2001:db8::5', family: 6, internal: false },
+        { address: '192.168.1.2', family: 4, internal: false },
+        { address: 'odd', family: 'IPv8', internal: 0 },
+        null,
+      ],
+      empty: null,
+    }),
+    readFile: () => PROC_NET_DEV_T0,
+    exec: fakeLinuxExec([]),
+    now: () => 1000,
+  });
+  const res = collector.collect();
+  const eth0 = res.interfaces.find((i) => i.name === 'eth0');
+  assert.deepEqual(eth0.addresses, [
+    { family: 'IPv4', address: '10.0.0.5', internal: false },
+    { family: 'IPv6', address: 'fe80::1', internal: false },
+    { family: 'IPv6', address: '2001:db8::5', internal: false },
+    { family: 'IPv4', address: '192.168.1.2', internal: false },
+    { family: 'IPv4', address: 'odd', internal: false },
+  ]);
+  assert.deepEqual(res.interfaces.find((i) => i.name === 'empty').addresses, []);
+  // ports keep the SPEC §6 lowercase enum
+  assert.ok(res.ports.some((p) => p.family === 'ipv6'));
+  assert.ok(res.ports.every((p) => p.family === 'ipv4' || p.family === 'ipv6'));
+});
+
+test('parseSs / finalizePorts: port 0 is not a listening port', () => {
+  const text = [
+    'tcp   LISTEN 0 4096 0.0.0.0:0 0.0.0.0:* users:(("node",pid=10,fd=3))',
+    'udp   UNCONN 0 0 [::]:0 [::]:* users:(("node",pid=10,fd=4))',
+    'udp   UNCONN 0 0 0.0.0.0:68 0.0.0.0:* users:(("dhclient",pid=11,fd=5))',
+    '',
+  ].join('\n');
+  assert.deepEqual(parseSs(text).map((p) => `${p.port}/${p.proto}`), ['68/udp']);
+  assert.deepEqual(
+    finalizePorts([
+      { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 0, public: true, process: null, pid: null },
+      { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 1, public: true, process: null, pid: null },
+    ]).map((p) => p.port),
+    [1]
+  );
+});
+
+test('isPublicAddr: expanded IPv4-mapped IPv6 spellings of loopback', () => {
+  for (const a of [
+    '0:0:0:0:0:ffff:127.0.0.1', '0:0:0:0:0:ffff:7f00:1', '[0:0:0:0:0:ffff:127.0.0.1]',
+    '::ffff:7f00:1', '0:0:0:0:0:0:0:1',
+  ]) {
+    assert.equal(isPublicAddr(a), false, a);
+  }
+  for (const a of ['0:0:0:0:0:ffff:10.0.0.5', '0:0:0:0:0:ffff:808:808']) {
+    assert.equal(isPublicAddr(a), true, a);
+  }
 });
