@@ -96,12 +96,15 @@ read-only data access. If you change the defaults, keep these in mind:
   browsers you do not fully trust.
 - **What not to expose:** mothlight shows log lines and process arguments as-is. Do not point it
   at logs or processes whose contents you would not show to every viewer of the page.
-- **Keep watched logs and databases modest:** a log burst is read in full before each line is
-  trimmed to 4000 characters, and an unterminated line is buffered until its newline arrives, so
-  rotate and size-limit the files you follow. Row counts for SQLite are exact `COUNT(*)` queries
-  run every sample; on very large or slow disks they delay every tick.
+- **Keep watched logs and databases modest:** each poll reads at most 1 MiB of new log bytes (a
+  larger burst keeps only its last 64 KB, and a line without a newline is capped at 64 KiB before
+  extra bytes are dropped until the newline), but a log that grows by 1 MiB every sample still
+  costs that much parsing on every tick, so rotate and size-limit the files you follow. Row counts
+  for SQLite are exact `COUNT(*)` queries run every sample; on very large or slow disks they delay
+  every tick.
 - **Container images / packages:** never bake a token into an image or unit file; pass it at run
-  time through the environment.
+  time through the environment. If you put `MOTHLIGHT_TOKEN` in a `.env` file next to
+  `docker-compose.yml`, keep it out of version control (`.gitignore` does not yet list `.env`).
 
 The full model — assets, actors, controls, non-goals and residual risks — is in
 [docs/THREAT-MODEL.md](THREAT-MODEL.md).

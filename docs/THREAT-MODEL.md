@@ -1,7 +1,9 @@
 # mothlight threat model (v0.1)
 
-Status: living document, reviewed against `main` at commit `aae1c9e` (core server, CLI, processes, logs, SQLite and system collectors, and `src/ui/index.html` + `src/ui/app.js` statically — `src/ui/app.css`, the
-network collector, insights, demo and packaging files were not on `main` yet — see [Review status](#review-status)).
+Status: living document, reviewed against `main` at commit `0ce9be7` (core server, CLI, processes,
+logs, SQLite and system collectors, `src/ui/index.html`, `src/ui/app.js`, `src/ui/app.css`,
+`src/insights.js`, `src/demo.js` and the packaging files — see [Review status](#review-status)).
+The network collector (`src/collectors/network.js`, `src/parse/sockets.js`) is not on `main` yet.
 Line numbers refer to the files as of that commit.
 
 mothlight is a read-only window into a single machine: live logs, listening ports and connections,
@@ -110,8 +112,11 @@ opening at startup.
   Anything that is not a regular file at the moment of `stat` is refused (`not a regular file`), so device nodes,
   directories and FIFOs configured by mistake are skipped instead of blocking. Each line's text goes through
   `truncateText` (4000 characters, no split surrogate pair) on every parse path, including the JSON and fallback
-  branches; the ring holds at most 2000 lines. Growth between polls is read in one unbounded allocation and an
-  unterminated line is buffered without limit — see findings F-14 / F-15 in the working notes.
+  branches; the ring holds at most 2000 lines. Reads are bounded per poll: at most 1 MiB is read from a growing
+  file in one sample (`maxReadBytes`, `logs.js:112`). A larger burst skips the middle of the delta, reads only the
+  last 64 KB tail and counts the skipped bytes (`logs.js:157-163`). An unterminated line is capped at 64 KiB
+  (`maxPendingBytes`, `logs.js:114`, `91-105`, `195-221`): further bytes are discarded until its newline and
+  counted as dropped. The dropped-byte count is kept in memory only and is not shown in the UI in 0.1.
 - **Processes and system** (`src/collectors/processes.js`, `src/collectors/system.js`): external commands are called
   through `execFileSync` with fixed argument arrays and no shell — `ps -eo …`, `tasklist /NH`, a constant
   PowerShell `-Command`, and `df -kP` — each with a timeout (1.5–2.5 s) and a bounded `maxBuffer` (4 MB / 1 MB),
@@ -146,12 +151,13 @@ opening at startup.
   are deduped and capped at 10 (`src/server.js:13-16`, `153-176`).
 - Slow SSE clients are skipped once more than 4 MB is queued for them (`src/server.js:493`);
   disconnected clients are removed on request close/error.
-- **Log text is bounded per line but not per read.** The ring, per-tick broadcast (400 lines) and
-  4000-character line limit bound what is stored and sent. They do not bound how much the log
-  collector reads from a file that grew between polls (one allocation per delta) or how long a line
-  without a newline may grow before it is parsed (findings F-14 / F-15). A burst in a watched log
-  therefore costs memory and event-loop time proportional to the burst. Keep watched logs rotated
-  and size-capped.
+- **Log reads are bounded per line, per poll and per partial line.** The ring holds 2000 lines, each
+  line is trimmed to 4000 characters, and at most 400 lines are broadcast per tick. Each poll reads at
+  most 1 MiB of new bytes; a bigger burst skips its middle and keeps only the final 64 KB tail, and a
+  line without a newline is capped at 64 KiB before extra bytes are dropped until the newline. What
+  remains unbounded is frequency: a log that receives 1 MiB every interval is still read and parsed
+  on every tick (the synchronous cost lands on the event loop), so keep watched logs rotated and
+  size-capped.
 - **No cap on the number of SSE clients** and no connection limit on the HTTP server (finding
   F-04). Every connected client holds a socket open indefinitely and receives a snapshot each tick;
   the heartbeat (`: ping` every 15 s) keeps idle connections alive.
@@ -204,26 +210,31 @@ mothlight 0.1.x is **not**:
 
 Reviewed `src/cli.js`, `src/server.js`, `src/collectors/processes.js`, `src/parse/processes.js`,
 `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js`, `src/collectors/sqlite.js`,
-`src/collectors/system.js`, `src/parse/system.js`, `src/ui/index.html` (static), `scripts/build.mjs`,
-`package.json`, `docs/SPEC.md` and the live probe report. Checked: XSS in server-rendered HTML,
+`src/collectors/system.js`, `src/parse/system.js`, `src/insights.js`, `src/demo.js`,
+`src/ui/index.html`, `src/ui/app.js`, `src/ui/app.css`, `scripts/build.mjs`, `package.json`,
+`docs/SPEC.md`, `Dockerfile`, `docker-compose.yml`, `packaging/mothlight.service`,
+`scripts/install.sh`, `.github/workflows/ci.yml` and the live probe report. Checked: XSS in
+server-rendered HTML and in the client (log lines, process names, table names, error messages),
 open redirect on `?token=`, header injection via `Host` or the redirect target, token comparison
 timing, cookie flags, CSRF, method handling, path traversal, command injection in the process,
 system and log collectors, ReDoS in the process, system and log-line parsers (timed on
 adversarial 200–300 KB inputs), SQL identifier quoting and read-only enforcement, SSE and memory
-limits, CSP and related headers, cache headers, and clickjacking. Concrete findings are recorded
-in the working notes (`security-findings.md`, kept outside the public repository); items are
-listed there until the fix lands on `main`.
+limits, CSP and related headers, cache headers, clickjacking, external references in CSS/HTML,
+and the container, unit-file and installer defaults. Concrete findings are recorded in the
+working notes (`security-findings.md`, kept outside the public repository); items are listed
+there until the fix lands on `main`.
 
 ### Review status
 
 | Area | Files | Status |
 | --- | --- | --- |
-| Core | `src/server.js`, `src/cli.js`, `scripts/build.mjs` | reviewed at `f127ace` (unchanged since `c290717`; findings F-01…F-11 open) |
-| Processes | `src/collectors/processes.js`, `src/parse/processes.js` | reviewed at `f127ace` (`tasklist /NH` fallback uses a fixed arg array, 1.5 s timeout, 4 MB cap, stderr ignored) |
-| Logs | `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js` | reviewed at `f127ace`; F-14 / F-15 open (unbounded per-poll read, unbounded unterminated line) |
+| Core | `src/server.js`, `src/cli.js`, `scripts/build.mjs` | reviewed at `0ce9be7` (unchanged since `c290717`; F-01 fixed; F-02…F-11 open) |
+| Processes | `src/collectors/processes.js`, `src/parse/processes.js` | reviewed at `f127ace` (`tasklist /NH` fallback uses a fixed arg array, 1.5 s timeout, 4 MB cap, stderr ignored); F-18 info note on `PATH` lookup |
+| Logs | `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js` | reviewed at `0ce9be7`; F-14 / F-15 fixed (per-poll read capped at 1 MiB, bursts tail-read with dropped-byte count, unterminated lines capped at 64 KiB) |
 | SQLite | `src/collectors/sqlite.js` | reviewed at `aae1c9e`; F-16 / F-17 open (synchronous `COUNT(*)` around line 171 blocks the loop; write-capable fallback open at line 65 on runtimes without `readOnly`) |
-| System | `src/collectors/system.js`, `src/parse/system.js` | reviewed at `f127ace`; `df -kP` via `execFileSync` with fixed args, 1.5 s timeout, 1 MB cap; no findings beyond info note on `df` resolved via `PATH` |
-| UI | `src/ui/index.html`, `src/ui/icon.svg` | `index.html` / `icon.svg` reviewed statically at `f127ace`: one local deferred script, one local stylesheet, inline SVG only, no `style=` attributes, no `on*` handlers, no `javascript:`/`data:` URLs; only external URL is a navigational GitHub link with `rel="noopener noreferrer"` |
-| UI (dynamic) | `src/ui/app.js`, `src/ui/app.css` | `app.js` (1371 lines) reviewed statically at `31133d8`: all server strings via `textContent`/`createElement`, no `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`, no `eval`/`new Function`, no dynamic `href`/`src`, no `localStorage`/`document.cookie`, `EventSource("/api/stream")` carries no token, `JSON.parse` in try/catch, no findings. Still to verify live with hostile log fixtures when `app.css` lands and the bundle is rebuilt |
-| Network / insights / demo | `src/collectors/network.js`, `src/parse/sockets.js`, `src/insights.js`, `src/demo.js` | awaiting merge; verify `ss`/`netstat` via fixed arg arrays with timeouts and caps, parser ReDoS, no shell, evidence strings plain text |
-| Packaging | `Dockerfile`, `docker-compose.yml`, `packaging/mothlight.service`, `scripts/install.sh`, workflow | awaiting merge; verify token is not baked into images, env files are 0600, journal banner exposure is documented, container binds explicitly, no `curl | sh` self-pipe |
+| System | `src/collectors/system.js`, `src/parse/system.js` | reviewed at `f127ace`; `df -kP` via `execFileSync` with fixed args, 1.5 s timeout, 1 MB cap; no findings beyond the info note on `df` resolved via `PATH` |
+| UI (shell) | `src/ui/index.html`, `src/ui/icon.svg` | reviewed at `f127ace`: one local deferred script, one local stylesheet, inline SVG only, no `style=` attributes, no `on*` handlers, no `javascript:`/`data:` URLs; only external URL is a navigational GitHub link with `rel="noopener noreferrer"` |
+| UI (dynamic) | `src/ui/app.js`, `src/ui/app.css` | `app.js` (1371 lines) reviewed statically at `31133d8`: all server strings via `textContent`/`createElement`, no `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`, no `eval`/`new Function`, no dynamic `href`/`src`, no `localStorage`/`document.cookie`, `EventSource("/api/stream")` carries no token, `JSON.parse` in try/catch. `app.css` reviewed at `62b6cfb`: no `@import`, no `url()`/`expression()`, no `javascript:`, only local system fonts and inline data-free rules. No findings. Live DOM check with hostile fixtures is still recommended for QA |
+| Insights / demo | `src/insights.js`, `src/demo.js` | reviewed at `0989a52`: `insights.js` is pure string formatting from collector values (UI renders it as text); `demo.js` uses no filesystem, process, network or SQLite APIs and touches no real host state |
+| Packaging | `Dockerfile`, `docker-compose.yml`, `packaging/mothlight.service`, `scripts/install.sh`, `.github/workflows/ci.yml` | reviewed at `0989a52` / `7f236c4`: token supplied at runtime via env (compose `.env`, root-owned env file in the unit comments), container runs as `node` with `read_only`, `cap_drop: ALL`, `no-new-privileges` and publishes on `127.0.0.1` only, unit has `NoNewPrivileges`, `ProtectSystem=strict`, `ReadOnlyPaths`, no `--token` on `ExecStart`, installer does not self-pipe curl into sh, CI sets `permissions: contents: read`. Open notes: F-19 (`.gitignore` does not ignore `.env`), F-20 (installer has no checksum and does not validate `VERSION`), F-21 (floating `node:24-alpine` and `@v4` action tags), F-22 (healthcheck token in `wget` arguments) |
+| Network | `src/collectors/network.js`, `src/parse/sockets.js` | not on `main` yet; when merged verify `ss`/`netstat` via fixed arg arrays with timeouts and caps (no shell), parser ReDoS bounds, and that failure messages stay plain text |
