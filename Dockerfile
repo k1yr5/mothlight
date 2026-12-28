@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 #
 # mothlight — hold a light up to your server.
 # The image ships only the single-file bundle (mothlight.js): no npm install, no node_modules,
@@ -15,7 +14,10 @@
 # If -e MOTHLIGHT_TOKEN is omitted, the CLI creates a token at startup and prints the full
 # URL (including ?token=...) in the container logs: `docker logs <container>`.
 
-FROM node:24-alpine
+# Base image pinned by digest: the multi-arch index of node:24-alpine, so every rebuild uses the
+# same bytes. Refresh it deliberately, then re-run the container CI job:
+#   docker buildx imagetools inspect node:24-alpine --format '{{.Manifest.Digest}}'
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
 
 LABEL org.opencontainers.image.title="mothlight" \
       org.opencontainers.image.description="Hold a light up to your server: a read-only window into logs, sockets, resources, processes and SQLite." \

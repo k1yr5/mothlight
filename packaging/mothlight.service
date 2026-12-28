@@ -14,12 +14,17 @@
 #
 # The service listens on loopback only. Reach it from your workstation with an SSH tunnel:
 #   ssh -L 4280:127.0.0.1:4280 you@server
-# or put a TLS reverse proxy in front of it. For a non-loopback bind, add --host to ExecStart
-# and supply the shared secret from a root-readable env file instead of the command line:
-#   # /etc/mothlight/mothlight.env  (chmod 600, owned by root)
-#   # MOTHLIGHT_TOKEN=<long random secret>
-#   EnvironmentFile=/etc/mothlight/mothlight.env
-#   ExecStart=/usr/bin/node /opt/mothlight/mothlight.js --host 0.0.0.0 --port 4280 --logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open
+# or put a TLS reverse proxy in front of it. Optional overrides are read from
+# /etc/mothlight/mothlight.env (systemd skips that file when it does not exist):
+#   install -d -m 0755 /etc/mothlight
+#   printf 'MOTHLIGHT_TOKEN=%s\n' "$(openssl rand -hex 24)" > /etc/mothlight/mothlight.env
+#   chown root:root /etc/mothlight/mothlight.env && chmod 600 /etc/mothlight/mothlight.env
+# Keys understood there: MOTHLIGHT_TOKEN, MOTHLIGHT_HOST, MOTHLIGHT_PORT and
+# MOTHLIGHT_COOKIE_SECURE=1 (behind a TLS proxy). To bind beyond loopback, set
+# MOTHLIGHT_HOST=0.0.0.0 and MOTHLIGHT_TOKEN in that file instead of putting the secret on
+# ExecStart's command line, where other local users could read it from the process list. When
+# MOTHLIGHT_HOST is non-loopback and no token is set, the CLI generates one and prints the full
+# URL once in `journalctl -u mothlight`.
 
 [Unit]
 Description=mothlight — read-only server watch (logs, sockets, resources, processes, SQLite)
@@ -32,6 +37,8 @@ User=mothlight
 Group=mothlight
 WorkingDirectory=/opt/mothlight
 Environment=NODE_ENV=production
+# Optional overrides (token, bind host, port, cookie-secure); ignored when the file is absent.
+EnvironmentFile=-/etc/mothlight/mothlight.env
 ExecStart=/usr/bin/node /opt/mothlight/mothlight.js --logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open
 Restart=on-failure
 RestartSec=3
