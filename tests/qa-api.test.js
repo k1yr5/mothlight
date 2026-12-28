@@ -1364,3 +1364,39 @@ test('live SSE cadence: --interval 500 still emits a snapshot per tick when host
     rmDir(dir);
   }
 });
+
+test('--json --db lists user tables whose names merely begin with sqlite and hides internal sqlite_* tables', { skip: SKIP_BUNDLE }, async () => {
+  const dir = tmpDir();
+  const dbPath = path.join(dir, 'prefix.sqlite');
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(dbPath);
+    db.exec(
+      "CREATE TABLE SQLiteUsers (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT);" +
+        "INSERT INTO SQLiteUsers (email) VALUES ('a@example.test'), ('b@example.test'), ('c@example.test');" +
+        "CREATE TABLE sqliteXlog (a); INSERT INTO sqliteXlog VALUES (1);" +
+        "CREATE TABLE sqlite3 (a, b, c);" +
+        "CREATE TABLE sqliteZ (a, b);" +
+        "CREATE TABLE items (id INTEGER PRIMARY KEY);" +
+        "ANALYZE;"
+    );
+    db.close();
+    const r = await runCli(['--json', '--db', dbPath]);
+    assert.equal(r.code, 0, `exit 0 (stderr: ${r.stderr})`);
+    const snap = JSON.parse(r.stdout);
+    assertSnapshot(snap, { mode: 'live' });
+    assert.equal(snap.dbs.length, 1, 'one db requested');
+    const d = snap.dbs[0];
+    assert.equal(d.ok, true, `db ok (error: ${d.error})`);
+    const names = d.tables.map((t) => t.name);
+    for (const want of ['SQLiteUsers', 'sqliteXlog', 'sqlite3', 'sqliteZ', 'items']) {
+      assert.ok(names.includes(want), `user table ${want} is listed: ${names}`);
+    }
+    assert.ok(!names.some((n) => /^sqlite_/i.test(n)), `internal sqlite_* tables stay hidden (sqlite_sequence, sqlite_stat1): ${names}`);
+    assert.equal(d.tables.find((t) => t.name === 'SQLiteUsers').rows, 3, 'rows counted for SQLiteUsers');
+    assert.equal(d.tables.find((t) => t.name === 'SQLiteUsers').columns, 2, 'columns counted for SQLiteUsers');
+    assert.equal(d.tableCount, names.length, 'tableCount matches listed tables');
+  } finally {
+    rmDir(dir);
+  }
+});
