@@ -7,6 +7,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const {
   DEMO_SKIP,
+  sleep,
   startServer,
   httpGet,
   openSse,
@@ -218,6 +219,16 @@ test("demo run: kestrel-vps snapshot, insights fire, history grows, SSE streams 
     await stopping;
     assert.equal(stopResolved, true, "stop() resolved");
     assert.equal(srv.app.server.listening, false, "HTTP server is no longer listening");
+
+    // stop() clears the sampling timer too: no further ticks land after shutdown.
+    await sleep(50);
+    const frozen = srv.app.snapshot();
+    await sleep(650);
+    const later = srv.app.snapshot();
+    assert.equal(later.meta.now, frozen.meta.now, "no tick runs after stop()");
+    assert.equal(later.history.cpu.length, frozen.history.cpu.length, "history stops growing after stop()");
+    assert.deepEqual(later.history, frozen.history, "history samples are frozen after stop()");
+
     await waitFor(
       async () => {
         try {

@@ -470,6 +470,40 @@ test("GET /api/stream with fetch delivers event: logs then event: snapshot withi
   });
 });
 
+test("GET /api/stream sends a lone `: ping` keepalive comment on a ~15 s cadence without disturbing events", { timeout: 30000, skip: DEMO_SKIP }, async () => {
+  // A 4 s sampling interval keeps tick traffic rare, so the 15 s heartbeat is unambiguous.
+  const srv = await startServer({ intervalMs: 4000 });
+  const connectedAt = Date.now();
+  const sse = await openSse(srv.base + "/api/stream");
+  try {
+    await waitFor(() => sse.events.some((e) => e.event === "snapshot"), { timeoutMs: 3000, label: "initial SSE snapshot" });
+    assert.equal(sse.raw.includes(": ping"), false, "no heartbeat comment is sent on connect");
+    await waitFor(() => sse.raw.includes(": ping\n\n"), { timeoutMs: 18000, intervalMs: 50, label: "heartbeat comment `: ping`" });
+    const elapsed = Date.now() - connectedAt;
+    assert.ok(elapsed >= 13000, `heartbeat waits for the 15 s interval (arrived after ${elapsed} ms)`);
+    assert.ok(elapsed <= 18000, `heartbeat arrives on the 15 s cadence (arrived after ${elapsed} ms)`);
+    // The comment is its own frame, carries no data: line, and never breaks the JSON payloads.
+    const pingFrame = sse.raw.split("\n\n").find((f) => f.trim() === ": ping");
+    assert.ok(pingFrame, "`: ping` is a standalone SSE frame");
+    assert.equal(sse.raw.includes(": ping\ndata:"), false, "heartbeat comment carries no data line");
+    for (const ev of sse.events) {
+      assert.ok(ev.event === "logs" || ev.event === "snapshot", `only logs/snapshot events after the heartbeat frame (got ${ev.event})`);
+      assert.notEqual(ev.data, undefined, `${ev.event} payload is still valid JSON`);
+    }
+    const before = sse.events.filter((e) => e.event === "snapshot").length;
+    assert.ok(before >= 1, "snapshots kept arriving before the heartbeat");
+    await waitFor(() => sse.events.filter((e) => e.event === "snapshot").length > before, {
+      timeoutMs: 6000,
+      label: "snapshot event after the heartbeat",
+    });
+    assert.equal(sse.error, null, "stream stays healthy after the heartbeat");
+    assertSnapshotShape(sse.events.filter((e) => e.event === "snapshot").pop().data, { demo: true, intervalMs: 4000, history: 30 });
+  } finally {
+    sse.close();
+    await srv.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // token mode
 // ---------------------------------------------------------------------------
