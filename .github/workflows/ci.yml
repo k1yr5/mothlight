@@ -16,10 +16,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 24
 
@@ -38,21 +38,20 @@ jobs:
         run: |
           set -euo pipefail
           dest="$(mktemp -d)"
-          installed=0
-          for attempt in 1 2 3 4 5; do
-            # raw.githubusercontent.com can trail a fresh push by a few seconds.
-            if DEST="$dest" VERSION=main sh scripts/install.sh; then
-              installed=1
-              break
-            fi
-            sleep 4
-          done
-          if [ "$installed" -ne 1 ]; then
-            echo "::error::scripts/install.sh could not install the bundle from main"
-            exit 1
-          fi
+          # Install the exact commit that was just pushed. raw.githubusercontent.com can keep
+          # serving the previous main bundle for a while after a push, so the default branch is
+          # checked separately below and the byte-for-byte comparison uses the commit SHA.
+          DEST="$dest" VERSION="$GITHUB_SHA" sh scripts/install.sh
           cmp -s "$dest/mothlight.js" mothlight.js
           "$dest/mothlight.js" --version
+
+          # The documented default (VERSION=main) must install and run; the bundle it serves may
+          # trail the head commit by a few seconds.
+          dest_main="$(mktemp -d)"
+          DEST="$dest_main" sh scripts/install.sh
+          cmp -s "$dest_main/mothlight.js" "$dest/mothlight.js" \
+            || echo "note: main still serves an earlier bundle than $GITHUB_SHA"
+          "$dest_main/mothlight.js" --version
 
       - name: Validate docker-compose.yml
         env:
@@ -76,10 +75,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 24
 
@@ -139,7 +138,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Build image
         run: docker build --tag mothlight:ci .
