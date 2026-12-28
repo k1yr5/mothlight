@@ -703,6 +703,61 @@ test("collector: tail window without any newline emits nothing", () => {
   });
 });
 
+test("collector: tail window aligned to a line start keeps its first complete line", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "aligned.log");
+    // 12 bytes: "aaa\n" + "bbb\n" + "ccc\n". A 8-byte tail starts exactly at "bbb".
+    fs.writeFileSync(file, "aaa\nbbb\nccc\n");
+    const col = createLogCollector({ files: [file], tailBytes: 8 });
+    const r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["bbb", "ccc"]);
+    assert.equal(r.sources[0].lineCount, 2);
+
+    // One byte further in: the window starts inside "bbb", so the partial first line is dropped.
+    const file2 = path.join(dir, "midline.log");
+    fs.writeFileSync(file2, "aaa\nbbb\nccc\n");
+    const r2 = createLogCollector({ files: [file2], tailBytes: 7 }).collect();
+    assert.deepEqual(r2.newLines.map((l) => l.text), ["ccc"]);
+  });
+});
+
+test("collector: tail window aligned after a CRLF newline keeps the line, split CRLF still drops cleanly", () => {
+  withTmpDir((dir) => {
+    // 15 bytes: "aaa\r\n" + "bbb\r\n" + "ccc\r\n".
+    const aligned = path.join(dir, "crlf-aligned.log");
+    fs.writeFileSync(aligned, "aaa\r\nbbb\r\nccc\r\n");
+    const r = collectOnce(aligned, 10); // starts at "bbb\r\n"
+    assert.deepEqual(r.newLines.map((l) => l.text), ["bbb", "ccc"]);
+    assert.ok(r.newLines.every((l) => !l.text.includes("\r")));
+
+    // Window starts on the LF of the first CRLF pair: prev byte is CR, so the partial line is dropped.
+    const split = path.join(dir, "crlf-split.log");
+    fs.writeFileSync(split, "aaa\r\nbbb\r\nccc\r\n");
+    const r2 = collectOnce(split, 11); // window is "\nbbb\r\nccc\r\n"
+    assert.deepEqual(r2.newLines.map((l) => l.text), ["bbb", "ccc"]);
+    assert.ok(r2.newLines.every((l) => !l.text.includes("\r")));
+  });
+});
+
+test("collector: rotation onto a larger file also respects the tail-window line boundary", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "app.log");
+    fs.writeFileSync(file, "seed\n");
+    const col = createLogCollector({ files: [file], tailBytes: 8 });
+    col.collect();
+
+    fs.renameSync(file, `${file}.1`);
+    fs.writeFileSync(file, "aaa\nbbb\nccc\n");
+    const r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["bbb", "ccc"]);
+    assert.deepEqual(r.newLines.map((l) => l.id), [2, 3]);
+  });
+});
+
+function collectOnce(file, tailBytes) {
+  return createLogCollector({ files: [file], tailBytes }).collect();
+}
+
 test("collector: maxInitialLines keeps the newest lines and counts only emitted ones", () => {
   withTmpDir((dir) => {
     const file = path.join(dir, "many.log");

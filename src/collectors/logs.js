@@ -137,12 +137,19 @@ function createLogCollector(options = {}) {
       start = src.offset;
     }
 
+    const tailRead = first || rotated;
     const length = Math.max(0, size - start);
     let chunk = Buffer.alloc(0);
+    let startsOnLineBoundary = false;
     if (length > 0) {
       let fd;
       try {
         fd = fs.openSync(src.path, "r");
+        if (tailRead && start > 0) {
+          // The window may begin exactly after a newline; keep that first complete line.
+          const prev = readRange(fd, start - 1, 1);
+          startsOnLineBoundary = prev.length === 1 && prev[0] === 0x0a;
+        }
         chunk = readRange(fd, start, length);
       } finally {
         if (fd !== undefined) {
@@ -156,8 +163,8 @@ function createLogCollector(options = {}) {
     }
 
     let stream;
-    if (first || rotated) {
-      stream = start > 0 ? dropPartialFirstLine(chunk) : chunk;
+    if (tailRead) {
+      stream = start > 0 && !startsOnLineBoundary ? dropPartialFirstLine(chunk) : chunk;
     } else if (src.pending.length > 0) {
       stream = Buffer.concat([src.pending, chunk]);
     } else {
