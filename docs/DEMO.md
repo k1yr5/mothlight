@@ -59,8 +59,9 @@ disk notice.
 | `app` | file | `/srv/app/app.log` |
 
 The first snapshot carries a 40-line backlog with normal access traffic, 404s, a few 500
-and 502 responses, two short upstream error bursts, and JSON application lines. After that
-each tick adds 2–6 new lines. Access lines are mostly 200, 204 and 304 with occasional 301
+and 502 responses, two upstream error bursts of three lines each, and JSON application
+lines. After that each tick adds 2–6 new lines, including at least one access line and one
+application line. Access lines are mostly 200, 204 and 304 with occasional 301
 redirects, 404 warnings and 500/502 errors. `nginx-error` reports
 `connect() failed (111: Connection refused) while connecting to upstream` bursts at ticks
 8–12 and 20–23. Application lines are JSON objects with `time`, `level`, `msg`, `reqId`
@@ -92,19 +93,22 @@ fail2ban-server, cron and unattended-upgr.
 - `sessions.sqlite` — `/srv/app/data/sessions.sqlite`, about 1.9 MB, 12 KB WAL, tables
   `sessions` (1,204 rows, 4 columns) and `remember_tokens` (89 rows, 5 columns).
 - `shop.sqlite` — `/srv/app/data/shop.sqlite`, about 214 MB and growing slightly, 4 KiB
-  pages, WAL wavering between 38 and 46 MB, 32 KB shared memory, tables `orders`
-  (1,412,xxx rows, 14 columns, growing 3–9 rows per tick), `order_items`, `products`,
-  `customers` and `schema_migrations`.
+  pages (52,352 pages at the first tick, one more per tick), WAL wavering between 38 and
+  44 MiB (about 40–46 MB), 32 KB shared memory, tables `orders` (1,412,xxx rows, 14 columns,
+  growing 3–9 rows per tick), `order_items`, `products`, `customers` and `schema_migrations`.
 
 ## Ticks and snapshots
 
 There is one shared internal tick, starting at 0. Every component's `collect()` reads the
 current tick. `logs.collect()` returns the lines for the current tick and then advances the
 clock. The runtime calls `system`, `network`, `processes`, `logs` and `sqlite` in order,
-so the `sqlite.collect()` call that immediately follows `logs.collect()` still belongs to
-the tick the logs just closed. The first snapshot is therefore tick 0 for all five
-components, and later snapshots move forward together: for example, /var usage, orders row
-count, node CPU and the log batch in one snapshot all correspond to the same tick.
+so the `sqlite.collect()` calls that follow `logs.collect()` still belong to the tick the logs
+just closed, and repeating `sqlite.collect()` in the same snapshot returns the same tick. The
+next `logs.collect()`, or a call to any other component, starts the following tick. The first
+snapshot is therefore tick 0 for all five components, and later snapshots move forward
+together: for example, /var usage, orders row count, WAL size, node CPU and the log batch in
+one snapshot all correspond to the same tick. Calling `sqlite.collect()` before `logs.collect()`
+in a snapshot is fine too: both see the same tick.
 
 ## Notes for tests
 

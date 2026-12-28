@@ -67,6 +67,7 @@ test("60 ticks: tick 0 first, every value stays realistic, logs and counters acc
   const cpuSeries = [];
   const nodeCpu = [];
   const varPct = [];
+  const walMib = [];
   const burstNode = [];
 
   for (let t = 0; t < 60; t++) {
@@ -197,8 +198,22 @@ test("60 ticks: tick 0 first, every value stays realistic, logs and counters acc
       assert.equal(s.path, sourcePaths[s.id]);
       assert.equal(typeof s.lineCount, "number");
     }
-    if (t === 0) assert.equal(logs.newLines.length, 40, "tick 0 returns the 40-line backlog");
-    else assert.ok(logs.newLines.length >= 2 && logs.newLines.length <= 6, `tick ${t} returns 2-6 lines (got ${logs.newLines.length})`);
+    if (t === 0) {
+      assert.equal(logs.newLines.length, 40, "tick 0 returns the 40-line backlog");
+      const backlogErrors = logs.newLines.filter((l) => l.source === "nginx-error").map((l) => Date.parse(l.at));
+      const groups = [];
+      for (const ts of backlogErrors) {
+        const last = groups.length ? groups[groups.length - 1] : null;
+        if (!last || ts - last[last.length - 1] > 5000) groups.push([ts]);
+        else last.push(ts);
+      }
+      assert.equal(groups.length, 2, "backlog holds two nginx-error bursts");
+      for (const group of groups) assert.equal(group.length, 3, "each backlog burst has three lines");
+    } else {
+      assert.ok(logs.newLines.length >= 2 && logs.newLines.length <= 6, `tick ${t} returns 2-6 lines (got ${logs.newLines.length})`);
+      assert.ok(logs.newLines.some((l) => l.source === "nginx-access"), "tick " + t + " carries an access line");
+      assert.ok(logs.newLines.some((l) => l.source === "app"), "tick " + t + " carries an app line");
+    }
 
     for (const line of logs.newLines) {
       assert.ok(Number.isInteger(line.id) && line.id > prevId, "line ids strictly increase");
@@ -267,6 +282,7 @@ test("60 ticks: tick 0 first, every value stays realistic, logs and counters acc
     assert.ok(shop.sizeBytes > 214_000_000 && shop.sizeBytes < 215_500_000, "shop ~214 MB");
     assert.ok(shop.walBytes >= 38 * MIB && shop.walBytes <= 46 * MIB, "shop WAL 38-46 MiB");
     assert.ok(shop.walBytes >= 38_000_000 && shop.walBytes <= 46_000_000, "shop WAL also inside 38-46 MB decimal");
+    walMib.push(shop.walBytes / MIB);
     assert.equal(shop.shmBytes, 32768);
     assert.equal(shop.freelistCount, 1180);
     assert.equal(shop.tableCount, shop.tables.length);
@@ -307,6 +323,8 @@ test("60 ticks: tick 0 first, every value stays realistic, logs and counters acc
   assert.ok(Math.max(...cpuSeries.slice(8, 13)) >= 80, "CPU burst reaches ~82%");
   assert.ok(Math.max(...cpuSeries.slice(8, 13)) <= 82.5);
   assert.ok(varPct[59] > varPct[0] + 1.0, "/var creeps upward over 60 ticks");
+  assert.ok(Math.max(...walMib) >= 43.5 && Math.min(...walMib) <= 38.5, "shop WAL wavering spans 38-43.8 MiB (about 40-46 MB)");
+  assert.ok(Math.max(...walMib) <= 43.8001 && Math.min(...walMib) >= 38);
 });
 
 test("60-tick run stays well under 300 ms and is safe for repeated calls", () => {
@@ -323,10 +341,42 @@ test("60-tick run stays well under 300 ms and is safe for repeated calls", () =>
   const elapsed = performance.now() - started;
   assert.ok(elapsed < 300, `60 ticks took ${elapsed.toFixed(1)} ms (must be < 300 ms)`);
 
-  // Calling sqlite again in the same snapshot must not throw or go backwards.
+  // Calling sqlite again in the same snapshot must return the same tick, not jump ahead.
   const extra = demo.sqlite.collect();
   assert.equal(extra.dbs.length, 2);
   for (const db of extra.dbs) assert.equal(db.ok, true);
+  const extraShop = extra.dbs.find((d) => d.name === "shop.sqlite");
+  assert.equal(extraShop.pageCount, 52352 + 59, "repeated sqlite.collect() in one snapshot stays on tick 59");
+  assert.equal(demo.system.collect(null).uptimeSec, 86400 * 9 + (60 * 2000) / 1000, "next snapshot starts at tick 60");
+  assert.equal(demo.sqlite.collect().dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352 + 60, "sqlite after the next snapshot reads tick 60");
+});
+
+test("tick contract: sqlite before logs still shares the snapshot tick, and logs.collect() advances it", () => {
+  // Runtime order is system, network, processes, logs, sqlite. A caller that reads sqlite
+  // just before logs must see the same tick as logs for that snapshot as well.
+  const demo = createDemo({ intervalMs: 1000, seed: 7, now: FIXED_NOW });
+  for (let t = 0; t < 4; t++) {
+    const system = demo.system.collect(null);
+    const network = demo.network.collect(null);
+    const processes = demo.processes.collect();
+    const sqlite = demo.sqlite.collect();
+    const logs = demo.logs.collect();
+    assert.equal(system.uptimeSec, 86400 * 9 + t, "system on tick " + t);
+    assert.equal(sqlite.dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352 + t, "sqlite on tick " + t);
+    assert.equal(demo.sqlite.collect().dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352 + t, "sqlite stays on tick " + t);
+    // The closing line of tick t sits at base + t*interval + interval; tick 0's backlog ends before base.
+    if (t === 0) assert.equal(logs.newLines.length, 40);
+    else assert.ok(logs.newLines.every((l) => Date.parse(l.at) > FIXED_NOW + (t - 1) * 1000), "tick " + t + " lines are timestamped in its interval");
+    assert.ok(network.interfaces.length === 2 && processes.length === 12);
+  }
+  // Two logs.collect() calls in a row each advance the clock by one tick.
+  const first = demo.logs.collect();
+  const second = demo.logs.collect();
+  assert.ok(first.newLines.length >= 2 && second.newLines.length >= 2);
+  const lastFirst = Date.parse(first.newLines[first.newLines.length - 1].at);
+  const lastSecond = Date.parse(second.newLines[second.newLines.length - 1].at);
+  assert.ok(lastSecond > lastFirst, "consecutive logs.collect() calls move to the next tick interval");
+  assert.equal(demo.system.collect(null).uptimeSec, 86400 * 9 + 6, "two log calls advanced tick 4 -> 6");
 });
 
 test("determinism: same seed gives identical CPU, logs and full snapshot with a fixed base time", () => {

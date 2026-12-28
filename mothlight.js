@@ -1910,10 +1910,10 @@ __modules["demo.js"] = function (module, exports, require) {
 // Clock contract: `tick` starts at 0. Every component's collect() reads the current tick.
 // logs.collect() returns the lines for the current tick, then increments `tick`. The
 // runtime calls system, network, processes, logs, sqlite in that order, so the
-// sqlite.collect() call right after logs.collect() still belongs to the tick logs just
-// closed. The first system/network/processes (or logs) call of the next snapshot uses
-// the incremented tick. One snapshot therefore never mixes ticks, and the first
-// snapshot is tick 0.
+// sqlite.collect() calls right after logs.collect() still belong to the tick logs just
+// closed (repeating sqlite.collect() in the same snapshot returns the same tick). The
+// first call to any other component, or the next logs.collect(), starts the next tick.
+// One snapshot therefore never mixes ticks, and the first snapshot is tick 0.
 
 "use strict";
 
@@ -2305,7 +2305,7 @@ function accessLevel(status) {
 }
 
 // Tick 0 backlog: 40 lines over the ~4 minutes before the run starts. The scripted list
-// holds 23 access lines, 4 error lines in two short bursts, and 13 app JSON lines.
+// holds 21 access lines, 6 error lines in two short bursts of three, and 13 app JSON lines.
 const BACKLOG = [
   { dt: -228, type: "access", ip: "203.0.113.24", method: "GET", path: "/", status: 200, bytes: 4821, ua: UAS[0] },
   { dt: -221, type: "access", ip: "198.51.100.7", method: "GET", path: "/api/products", status: 200, bytes: 6240, ua: UAS[1] },
@@ -2319,6 +2319,7 @@ const BACKLOG = [
   { dt: -172, type: "access", ip: "203.0.113.24", method: "GET", path: "/api/products", status: 502, bytes: 157, ua: UAS[0] },
   { dt: -171, type: "nginx-error", workerPid: 1205, client: "203.0.113.24", method: "GET", path: "/api/products" },
   { dt: -170, type: "nginx-error", workerPid: 1206, client: "198.51.100.7", method: "GET", path: "/cart" },
+  { dt: -169, type: "nginx-error", workerPid: 1205, client: "203.0.113.61", method: "GET", path: "/api/products" },
   { dt: -168, type: "access", ip: "198.51.100.7", method: "GET", path: "/cart", status: 502, bytes: 157, ua: UAS[3] },
   { dt: -166, type: "app", level: "error", msg: "upstream timeout after 5000ms" },
   { dt: -162, type: "access", ip: "192.0.2.88", method: "GET", path: "/cart", status: 200, bytes: 3910, ua: UAS[2] },
@@ -2331,13 +2332,12 @@ const BACKLOG = [
   { dt: -114, type: "access", ip: "203.0.113.24", method: "GET", path: "/checkout", status: 301, bytes: 178, ua: UAS[0] },
   { dt: -108, type: "app", level: "info", msg: "GET /healthz 200" },
   { dt: -102, type: "access", ip: "198.51.100.7", method: "GET", path: "/healthz", status: 200, bytes: 15, ua: UAS[4] },
-  { dt: -96, type: "access", ip: "203.0.113.24", method: "GET", path: "/assets/app.css", status: 200, bytes: 24180, ua: UAS[0] },
   { dt: -90, type: "app", level: "debug", msg: "cache hit ratio 0.96" },
-  { dt: -84, type: "access", ip: "198.51.100.42", method: "GET", path: "/assets/logo.png", status: 304, bytes: 0, ua: UAS[3] },
   { dt: -79, type: "access", ip: "203.0.113.61", method: "GET", path: "/api/products?page=1", status: 200, bytes: 6412, ua: UAS[1] },
   { dt: -75, type: "access", ip: "192.0.2.88", method: "GET", path: "/cart", status: 200, bytes: 3884, ua: UAS[2] },
   { dt: -71, type: "app", level: "warn", msg: "sqlite busy, retrying (1)" },
   { dt: -66, type: "app", level: "warn", msg: "slow query on orders took 1180ms" },
+  { dt: -62, type: "nginx-error", workerPid: 1206, client: "203.0.113.61", method: "GET", path: "/api/products?page=2" },
   { dt: -61, type: "nginx-error", workerPid: 1205, client: "203.0.113.61", method: "GET", path: "/api/products?page=2" },
   { dt: -60, type: "nginx-error", workerPid: 1206, client: "198.51.100.42", method: "POST", path: "/api/checkout" },
   { dt: -59, type: "access", ip: "203.0.113.61", method: "GET", path: "/api/products?page=2", status: 502, bytes: 157, ua: UAS[1] },
@@ -2364,17 +2364,14 @@ function createDemo(options = {}) {
   }
 
   let tick = 0;
-  let closedTick = null; // tick most recently closed by logs.collect(), for sibling sqlite
+  let closedTick = null; // tick most recently closed by logs.collect(), shared with its sqlite call
 
-  // system/network/processes read the current tick. Any unconsumed closed-tick slot
-  // expires once the next snapshot begins.
+  // system/network/processes read the current tick. sqlite.collect() calls that follow
+  // logs.collect() share the tick those logs just closed, until another component or the
+  // next logs.collect() begins the following snapshot.
   function readTick(component) {
-    if (component === "sqlite" && closedTick !== null) {
-      const t = closedTick;
-      closedTick = null;
-      return t;
-    }
-    if (component !== "sqlite") closedTick = null;
+    if (component === "sqlite" && closedTick !== null) return closedTick;
+    closedTick = null;
     return tick;
   }
 
@@ -2803,7 +2800,8 @@ function createDemo(options = {}) {
     } else {
       const count = 2 + Math.floor(r() * 5); // 2..6
       specs.push({ type: "access", ...pickAccess(r) });
-      for (let i = 1; i < count; i++) {
+      specs.push({ type: "app", ...pickApp(r) });
+      for (let i = 2; i < count; i++) {
         if (r() < 0.58) specs.push({ type: "access", ...pickAccess(r) });
         else specs.push({ type: "app", ...pickApp(r) });
       }
@@ -2867,7 +2865,9 @@ function createDemo(options = {}) {
 
   function buildSqlite(t) {
     const r = rngFor(seed, t, "sqlite-wal");
-    const walMiB = clamp(41 + 2.6 * Math.sin(t * 0.85 + 0.5) + (r() - 0.5) * 1.0, 38, 43.8);
+    // WAL wave: swings across 38-43.8 MiB (39.8-45.9 MB, inside the 38-46 band in either
+    // unit) around 41 MiB as checkpoints and writes trade off.
+    const walMiB = clamp(40.9 + 2.9 * Math.sin(t * 0.85 + 0.5) + (r() - 0.5) * 0.5, 38, 43.8);
     const walBytes = Math.round(walMiB * MIB);
     const pageSize = 4096;
     const pageCount = 52352 + t; // one 4 KiB page per tick: grows slightly, stays coherent
