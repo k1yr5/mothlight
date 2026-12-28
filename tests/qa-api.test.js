@@ -1534,3 +1534,97 @@ test('cookie-secure: --cookie-secure and MOTHLIGHT_COOKIE_SECURE=1 append "; Sec
     }
   }
 });
+
+// Regression (SPEC §8, pinned at 32c5baf): HEAD is accepted wherever GET is and returns the same
+// headers with an empty body; every known route (API and non-API alike) answers other methods
+// with 405 JSON { error } + Allow: GET, HEAD + no-store; unknown paths keep 404 whatever the method.
+test('HEAD mirrors GET on every known route, and non-API known routes answer other methods with 405 JSON', { skip: SKIP_BUNDLE }, async () => {
+  const srv = await startServer(['--demo', '--no-open', '--port', '0', '--interval', '1000']);
+  try {
+    const routes = ['/', '/index.html', '/favicon.ico', '/assets/app.css', '/assets/app.js', '/assets/icon.svg', '/api/healthz', '/api/snapshot', '/api/insights', '/api/logs'];
+    for (const p of routes) {
+      const g = await fetch(srv.base + p);
+      const h = await fetch(srv.base + p, { method: 'HEAD' });
+      assert.equal(h.status, g.status, `HEAD ${p} keeps the GET status`);
+      assert.equal(h.headers.get('content-type'), g.headers.get('content-type'), `HEAD ${p} keeps Content-Type`);
+      assert.equal(h.headers.get('cache-control'), g.headers.get('cache-control'), `HEAD ${p} keeps Cache-Control`);
+      assert.equal(await h.text(), '', `HEAD ${p} has an empty body`);
+      assertSecurityHeaders(h, `HEAD ${p}`);
+    }
+    for (const p of ['/', '/index.html', '/favicon.ico', '/assets/app.css', '/assets/app.js', '/assets/icon.svg']) {
+      for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+        const r = await fetch(srv.base + p, { method });
+        const label = `${method} ${p}`;
+        assert.equal(r.status, 405, `${label} is 405`);
+        assert.equal(r.headers.get('allow'), 'GET, HEAD', `${label} advertises Allow: GET, HEAD`);
+        assert.equal(r.headers.get('cache-control'), 'no-store', `${label} is no-store`);
+        assert.match(r.headers.get('content-type') || '', /^application\/json/, `${label} is JSON`);
+        const body = await r.json();
+        assert.ok(isStr(body.error) && body.error.length > 0, `${label} carries { error }`);
+        assertSecurityHeaders(r, label);
+      }
+    }
+    for (const method of ['POST', 'PUT', 'DELETE']) {
+      const r = await fetch(srv.base + '/nope.txt', { method });
+      assert.equal(r.status, 404, `${method} /nope.txt stays 404`);
+      assert.equal(r.headers.get('allow'), null, `${method} /nope.txt advertises no Allow`);
+      assert.match(r.headers.get('content-type') || '', /^text\/plain/, `${method} /nope.txt stays text/plain`);
+    }
+  } finally {
+    await srv.stop();
+  }
+});
+
+// Regression (787adb2): two missing SQLite files that share a basename (different directories)
+// must each produce their own sqlite-error insight id; ids may not collide and hide one database.
+test('two missing databases with the same file name yield two sqlite-error insights with unique ids', { skip: SKIP_BUNDLE }, async () => {
+  const dir = tmpDir();
+  try {
+    const a = path.join(dir, 'a', 'same.sqlite');
+    const b = path.join(dir, 'b', 'same.sqlite');
+    const r = await runCli(['--json', '--db', a, '--db', b]);
+    assert.equal(r.code, 0, `exit 0 (stderr: ${r.stderr})`);
+    const snap = JSON.parse(r.stdout);
+    assertSnapshot(snap, { mode: 'live' });
+    assert.equal(snap.dbs.length, 2, 'both missing databases are reported');
+    assert.ok(snap.dbs.every((d) => d.ok === false && isStr(d.error)), 'both carry ok:false + error text');
+    const sqliteErrors = snap.insights.filter((i) => /^sqlite-error/.test(i.id));
+    assert.equal(sqliteErrors.length, 2, `one insight per missing database: ${snap.insights.map((i) => i.id)}`);
+    assert.equal(new Set(sqliteErrors.map((i) => i.id)).size, 2, 'sqlite-error ids are unique');
+    assert.ok(!fs.existsSync(a) && !fs.existsSync(b), 'missing database files are never created');
+  } finally {
+    rmDir(dir);
+  }
+});
+
+// Probed live on the real bundle (HEAD 81ffc29): --history 10 caps the history ring after more
+// than 10 ticks, and closing SSE clients frees their slots so a new stream is accepted again.
+test('history ring caps at --history in a long run, and closed SSE clients free their slots', { skip: SKIP_BUNDLE }, async () => {
+  const srv = await startServer(['--demo', '--no-open', '--port', '0', '--interval', '500', '--history', '10']);
+  const holds = [];
+  try {
+    await sleep(6800);
+    const snap = await (await get(srv.base, '/api/snapshot')).json();
+    assertSnapshot(snap, { mode: 'demo', strict: true });
+    assert.equal(snap.meta.historySize, 10, 'meta.historySize honours --history 10');
+    for (const k of ['cpu', 'mem', 'rxBps', 'txBps']) {
+      assert.equal(snap.history[k].length, 10, `history.${k} stays capped at 10 after more than 10 ticks`);
+    }
+    for (let i = 0; i < 24; i++) holds.push(await openSseHold(srv.port, '/api/stream'));
+    const open = holds.filter((h) => h.status === 200).length;
+    assert.ok(open >= 20, `most of 24 concurrent SSE clients are accepted (open=${open})`);
+    const over = await openSseHold(srv.port, '/api/stream');
+    assert.equal(over.status, 503, 'a stream beyond the 24-client cap is refused with 503');
+    assert.equal(over.headers['retry-after'], '5', 'refused stream carries Retry-After: 5');
+    try { over.req.destroy(); } catch (_) {}
+    for (const h of holds) { try { h.req.destroy(); } catch (_) {} }
+    holds.length = 0;
+    await sleep(700);
+    const again = await openSseHold(srv.port, '/api/stream');
+    try { again.req.destroy(); } catch (_) {}
+    assert.equal(again.status, 200, 'after all clients disconnect a new SSE stream is accepted (slots freed)');
+  } finally {
+    for (const h of holds) { try { h.req.destroy(); } catch (_) {} }
+    await srv.stop();
+  }
+});
