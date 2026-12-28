@@ -290,7 +290,7 @@ function formatBanner(cfg, info) {
   // Only the auto-generated token is echoed (once, so the operator can open the page).
   // A token supplied via --token/MOTHLIGHT_TOKEN is never printed back.
   const showToken = Boolean(cfg.token && cfg.tokenGenerated);
-  const tokenQuery = showToken ? `?token=${encodeURIComponent(cfg.token)}` : "";
+  const tokenQuery = showToken ? `/?token=${encodeURIComponent(cfg.token)}` : "";
   const fullUrl = plainUrl + tokenQuery;
   const lines = [];
   lines.push(`mothlight ${VERSION} — hold a light up to your server`);
@@ -1684,7 +1684,16 @@ function createSystemCollector(opts = {}) {
   const readFile = typeof o.readFile === 'function' ? o.readFile : defaultReadFile;
   const readdir = typeof o.readdir === 'function' ? o.readdir : defaultReaddir;
   const statfs = typeof o.statfs === 'function' ? o.statfs : defaultStatfs;
-  const execFn = typeof o.execFn === 'function' ? o.execFn : defaultExecFn;
+  // An execFn that is explicitly provided but not callable (e.g. an Error in tests or a
+  // disabled dependency) means "df is unavailable" — never fall back to running the real binary.
+  const execFn =
+    o.execFn === undefined
+      ? defaultExecFn
+      : typeof o.execFn === 'function'
+        ? o.execFn
+        : () => {
+            throw new Error('execFn unavailable');
+          };
   const procBase = String(o.hostProc === undefined || o.hostProc === null ? '/proc' : o.hostProc).replace(/[\\/]+$/, '');
   const thermalDir =
     String(o.thermalDir === undefined || o.thermalDir === null || o.thermalDir === '' ? THERMAL_DIR : o.thermalDir).replace(/[\\/]+$/, '') ||

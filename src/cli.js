@@ -255,7 +255,7 @@ function formatBanner(cfg, info) {
   // Only the auto-generated token is echoed (once, so the operator can open the page).
   // A token supplied via --token/MOTHLIGHT_TOKEN is never printed back.
   const showToken = Boolean(cfg.token && cfg.tokenGenerated);
-  const tokenQuery = showToken ? `?token=${encodeURIComponent(cfg.token)}` : "";
+  const tokenQuery = showToken ? `/?token=${encodeURIComponent(cfg.token)}` : "";
   const fullUrl = plainUrl + tokenQuery;
   const lines = [];
   lines.push(`mothlight ${VERSION} — hold a light up to your server`);
