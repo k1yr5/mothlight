@@ -108,98 +108,118 @@ test("GET /api/logs supports limit/level/source/q filters over newest-last lines
       { timeoutMs: 6000, label: "demo log lines with errors from several sources" }
     );
 
-    const everything = await httpGet(base + "/api/logs?limit=2000");
-    assert.equal(everything.status, 200);
-    assert.match(everything.headers.get("content-type"), /^application\/json/);
-    assert.equal(typeof everything.json.total, "number");
-    assert.ok(Array.isArray(everything.json.lines));
-    assert.equal(everything.json.total, everything.json.lines.length, "limit=2000 returns every buffered line");
-    const all = everything.json.lines;
-    for (const line of all) assertLineShape(line);
-    assertIncreasingIds(idsOf(all), "all lines");
+    // The runtime keeps ticking while we query, so every request is checked against a full
+    // listing fetched right after it: new lines only ever append, so the lines with id <= the
+    // newest id of a filtered response are exactly the set that response was computed from.
+    async function checkFilter(params, label) {
+      const qs = new URLSearchParams(params).toString();
+      const filtered = await httpGet(base + "/api/logs" + (qs ? "?" + qs : ""));
+      assert.equal(filtered.status, 200, `${label}: status`);
+      assert.match(filtered.headers.get("content-type"), /^application\/json/, `${label}: content-type`);
+      assert.ok(filtered.json && Array.isArray(filtered.json.lines), `${label}: lines is an array`);
+      assert.equal(typeof filtered.json.total, "number", `${label}: total is a number`);
+      const { lines, total } = filtered.json;
+      for (const line of lines) assertLineShape(line);
+      assertIncreasingIds(idsOf(lines), label);
+      if (lines.length === 0) {
+        assert.equal(total, 0, `${label}: no lines means total is 0`);
+        return { lines, total };
+      }
+      const after = await httpGet(base + "/api/logs?limit=2000");
+      assert.equal(after.status, 200);
+      assert.ok(after.json.lines.length < 2000, "log buffer holds fewer than 2000 lines during this test");
+      const newest = lines[lines.length - 1].id;
+      const truth = after.json.lines.filter((l) => l.id <= newest);
+      const limit = params.limit !== undefined ? Math.min(2000, Math.max(1, Math.trunc(Number(params.limit)))) : 300;
+      const matched = truth.filter(
+        (l) =>
+          (params.level === undefined || l.level === params.level) &&
+          (params.source === undefined || l.source === params.source) &&
+          (params.q === undefined || l.text.toLowerCase().includes(String(params.q).toLowerCase()))
+      );
+      assert.equal(total, matched.length, `${label}: total counts every matching line`);
+      assert.deepEqual(idsOf(lines), idsOf(matched.slice(-limit)), `${label}: returns the newest matching lines`);
+      return { lines, total };
+    }
 
-    // default limit is 300, newest-last
-    const def = await httpGet(base + "/api/logs");
-    assert.equal(def.status, 200);
-    assert.ok(def.json.lines.length <= 300, "default limit is 300");
-    assert.equal(def.json.total, all.length);
-    assert.deepEqual(idsOf(def.json.lines), idsOf(all.slice(-300)), "default view is the newest 300 lines");
-    assertIncreasingIds(idsOf(def.json.lines), "default lines");
+    // limit=2000 returns every buffered line, newest-last
+    const everything = await checkFilter({ limit: "2000" }, "limit=2000");
+    const all = everything.lines;
+    assert.equal(everything.total, all.length, "limit=2000 returns every buffered line");
+    assert.ok(all.length >= 25, "demo produced a backlog to filter");
+
+    // default limit is 300
+    const def = await checkFilter({}, "default limit");
+    assert.ok(def.lines.length <= 300, "default limit is at most 300");
+    if (def.total > 300) assert.equal(def.lines.length, 300, "default limit returns 300 lines when more exist");
+    else assert.equal(def.lines.length, def.total, "default limit returns every line when fewer than 300 exist");
 
     // limit
-    const lim = await httpGet(base + "/api/logs?limit=10");
-    assert.equal(lim.status, 200);
-    assert.equal(lim.json.lines.length, 10);
-    assert.equal(lim.json.total, all.length);
-    assert.deepEqual(idsOf(lim.json.lines), idsOf(all.slice(-10)), "limit keeps the newest lines");
+    const lim = await checkFilter({ limit: "10" }, "limit=10");
+    assert.equal(lim.lines.length, Math.min(10, lim.total), "limit=10 returns at most 10 lines");
 
+    // limit=1 returns the single newest line
     const lim1 = await httpGet(base + "/api/logs?limit=1");
-    assert.equal(lim1.json.lines.length, 1);
-    assert.equal(lim1.json.lines[0].id, all[all.length - 1].id, "limit=1 returns the newest line");
+    assert.equal(lim1.status, 200);
+    assert.equal(lim1.json.lines.length, 1, "limit=1 returns exactly one line");
+    assert.ok(lim1.json.total >= 1);
+    const afterLim1 = await httpGet(base + "/api/logs?limit=2000");
+    const newestAtLim1 = lim1.json.lines[0].id;
+    const tailAfter = afterLim1.json.lines[afterLim1.json.lines.length - 1].id;
+    assert.ok(afterLim1.json.lines.some((l) => l.id === newestAtLim1), "limit=1 returns a buffered line");
+    assert.ok(tailAfter >= newestAtLim1, "no older line is newer than the limit=1 line");
+    assert.equal(lim1.json.total, afterLim1.json.lines.filter((l) => l.id <= newestAtLim1).length, "limit=1 total counts all buffered lines");
 
     // limit is capped at 2000
-    const capped = await httpGet(base + "/api/logs?limit=99999");
-    assert.equal(capped.status, 200);
-    assert.ok(capped.json.lines.length <= 2000, "limit max is 2000");
-    assert.equal(capped.json.total, all.length);
+    const capped = await checkFilter({ limit: "99999" }, "limit=99999");
+    assert.ok(capped.lines.length <= 2000, "limit max is 2000");
 
     // level: exact match, every level value is accepted
+    let sawError = false;
+    let sawInfo = false;
     for (const level of LEVELS) {
-      const r = await httpGet(base + "/api/logs?limit=2000&level=" + level);
-      assert.equal(r.status, 200);
-      const expected = all.filter((l) => l.level === level);
-      assert.deepEqual(idsOf(r.json.lines), idsOf(expected), `level=${level} returns exactly the matching lines`);
-      assert.equal(r.json.total, expected.length);
-      for (const line of r.json.lines) assert.equal(line.level, level);
-      assertIncreasingIds(idsOf(r.json.lines), `level=${level}`);
+      const r = await checkFilter({ limit: "2000", level }, `level=${level}`);
+      for (const line of r.lines) assert.equal(line.level, level);
+      if (level === "error" && r.total >= 1) sawError = true;
+      if (level === "info" && r.total >= 1) sawInfo = true;
     }
-    assert.ok(all.some((l) => l.level === "error"), "demo produced error lines to filter");
-    assert.ok(all.some((l) => l.level === "info"), "demo produced info lines to filter");
+    assert.ok(sawError, "demo produced error lines to filter");
+    assert.ok(sawInfo, "demo produced info lines to filter");
 
     // source: exact match on source id
     const sources = [...new Set(all.map((l) => l.source))];
     assert.ok(sources.length >= 2, "demo lines come from at least two sources");
     for (const source of sources) {
-      const r = await httpGet(base + "/api/logs?limit=2000&source=" + encodeURIComponent(source));
-      assert.equal(r.status, 200);
-      const expected = all.filter((l) => l.source === source);
-      assert.deepEqual(idsOf(r.json.lines), idsOf(expected), `source=${source} returns exactly the matching lines`);
-      assert.equal(r.json.total, expected.length);
-      for (const line of r.json.lines) assert.equal(line.source, source);
+      const r = await checkFilter({ limit: "2000", source }, `source=${source}`);
+      for (const line of r.lines) assert.equal(line.source, source);
     }
-    const noSource = await httpGet(base + "/api/logs?source=no-such-source");
-    assert.equal(noSource.status, 200);
-    assert.deepEqual(noSource.json.lines, []);
-    assert.equal(noSource.json.total, 0);
+    const noSource = await checkFilter({ source: "no-such-source" }, "source=no-such-source");
+    assert.deepEqual(noSource.lines, []);
+    assert.equal(noSource.total, 0);
 
     // q: case-insensitive substring on text
-    const sample = all.find((l) => l.text.split(/\s+/).some((w) => /^[a-z]{5,}$/i.test(w))) || all[all.length - 1];
+    const sample = all.find((l) => /[a-z]{5,}/i.test(l.text)) || all[all.length - 1];
     const word = (sample.text.match(/[a-z]{5,}/i) || [sample.text.slice(0, 4) || "x"])[0];
     const needle = word.toUpperCase();
-    const qr = await httpGet(base + "/api/logs?limit=2000&q=" + encodeURIComponent(needle));
-    assert.equal(qr.status, 200);
-    const expectedQ = all.filter((l) => l.text.toLowerCase().includes(word.toLowerCase()));
-    assert.ok(expectedQ.length >= 1, "the chosen needle matches at least one line");
-    assert.deepEqual(idsOf(qr.json.lines), idsOf(expectedQ), "q matches case-insensitively on text");
-    assert.equal(qr.json.total, expectedQ.length);
-    for (const line of qr.json.lines) assert.ok(line.text.toLowerCase().includes(word.toLowerCase()));
+    const qr = await checkFilter({ limit: "2000", q: needle }, "q=uppercase needle");
+    assert.ok(qr.total >= 1, "the chosen needle matches at least one line");
+    for (const line of qr.lines) assert.ok(line.text.toLowerCase().includes(word.toLowerCase()), "q matches text case-insensitively");
 
-    const noQ = await httpGet(base + "/api/logs?q=" + encodeURIComponent("zzz-no-such-log-entry-zzz"));
-    assert.equal(noQ.status, 200);
-    assert.deepEqual(noQ.json.lines, []);
-    assert.equal(noQ.json.total, 0);
+    const noQ = await checkFilter({ q: "zzz-no-such-log-entry-zzz" }, "q=no match");
+    assert.deepEqual(noQ.lines, []);
+    assert.equal(noQ.total, 0);
 
     // combined filters + limit apply together
     const errLine = all.find((l) => l.level === "error");
+    assert.ok(errLine, "demo produced an error line for the combined filter");
     const errWord = (errLine.text.match(/[a-z0-9]{4,}/i) || [errLine.text.slice(0, 3) || "e"])[0];
-    const comboParams = new URLSearchParams({ level: "error", source: errLine.source, q: errWord, limit: "2" });
-    const combo = await httpGet(base + "/api/logs?" + comboParams.toString());
-    assert.equal(combo.status, 200);
-    const expectedCombo = all.filter(
-      (l) => l.level === "error" && l.source === errLine.source && l.text.toLowerCase().includes(errWord.toLowerCase())
-    );
-    assert.deepEqual(idsOf(combo.json.lines), idsOf(expectedCombo.slice(-2)), "combined filters then newest-2 limit");
-    assert.equal(combo.json.total, expectedCombo.length);
+    const combo = await checkFilter({ level: "error", source: errLine.source, q: errWord, limit: "2" }, "combined filters");
+    assert.ok(combo.lines.length <= 2, "combined filters honour limit=2");
+    for (const line of combo.lines) {
+      assert.equal(line.level, "error");
+      assert.equal(line.source, errLine.source);
+      assert.ok(line.text.toLowerCase().includes(errWord.toLowerCase()));
+    }
   });
 });
 
