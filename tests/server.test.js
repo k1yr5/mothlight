@@ -1133,3 +1133,113 @@ test("resource limits: 24 live SSE streams are accepted, the 25th gets 503 JSON 
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// concurrency and stream resilience
+// ---------------------------------------------------------------------------
+
+test("concurrent clients during live ticks always get complete, well-formed responses", { timeout: 30000, skip: DEMO_SKIP }, async () => {
+  await withServer({ intervalMs: 100, history: 30 }, async ({ base, app }) => {
+    for (let round = 0; round < 3; round++) {
+      const jobs = [];
+      for (let i = 0; i < 8; i++) {
+        jobs.push(httpGet(base + "/api/snapshot").then((r) => ({ kind: "snapshot", r })));
+        jobs.push(httpGet(base + "/api/logs?limit=50").then((r) => ({ kind: "logs", r })));
+        jobs.push(httpGet(base + "/api/insights").then((r) => ({ kind: "insights", r })));
+        jobs.push(httpGet(base + "/api/healthz").then((r) => ({ kind: "healthz", r })));
+      }
+      const results = await Promise.all(jobs);
+      for (const { kind, r } of results) {
+        assert.equal(r.status, 200, `round ${round} ${kind}: status`);
+        assert.match(r.headers.get("content-type"), /^application\/json/, `round ${round} ${kind}: JSON content-type`);
+        assert.ok(r.json && typeof r.json === "object", `round ${round} ${kind}: complete JSON body`);
+        assertSecurityHeaders(r.headers, `round ${round} ${kind}`);
+        if (kind === "snapshot") {
+          assertSnapshotShape(r.json, { demo: true, intervalMs: 100, history: 30 });
+          assert.deepEqual(r.json.errors, [], `round ${round}: no component errors under load`);
+        } else if (kind === "logs") {
+          assert.ok(Array.isArray(r.json.lines), `round ${round} logs: lines array`);
+          assert.ok(r.json.lines.length <= 50, `round ${round} logs: limit honoured`);
+          assert.ok(r.json.total >= r.json.lines.length, `round ${round} logs: total covers the returned lines`);
+          for (const line of r.json.lines) assertLineShape(line);
+          assertIncreasingIds(idsOf(r.json.lines), `round ${round} logs`);
+        } else if (kind === "insights") {
+          assert.ok(Array.isArray(r.json.insights), `round ${round} insights: insights array`);
+          for (const ins of r.json.insights) assertInsightShape(ins);
+          assertInsightsOrder(r.json.insights);
+        } else {
+          assert.deepEqual(r.json, { ok: true, name: "mothlight", version: PKG.version });
+        }
+      }
+    }
+    // The sampling loop kept ticking throughout and the runtime is still healthy afterwards.
+    const lenNow = app.snapshot().history.cpu.length;
+    await waitFor(() => app.snapshot().history.cpu.length > lenNow, {
+      timeoutMs: 3000,
+      label: "history still growing after concurrent client load",
+    });
+    const health = await httpGet(base + "/api/healthz");
+    assert.equal(health.status, 200);
+  });
+});
+
+test("SSE: every connected client gets broadcasts; an abruptly aborted client never disturbs the others", DEMO, async () => {
+  await withServer({ intervalMs: 150 }, async ({ base }) => {
+    const a = await openSse(base + "/api/stream");
+    const b = await openSse(base + "/api/stream");
+    let c = null;
+    try {
+      for (const [label, s] of [["a", a], ["b", b]]) {
+        assert.equal(s.status, 200, `${label}: status`);
+        await waitFor(() => s.events.some((e) => e.event === "logs") && s.events.some((e) => e.event === "snapshot"), {
+          timeoutMs: 3000,
+          label: `${label}: initial logs + snapshot frames`,
+        });
+      }
+      // Both streams are fed by the same ticks.
+      await waitFor(
+        () => a.events.filter((e) => e.event === "snapshot").length >= 2 && b.events.filter((e) => e.event === "snapshot").length >= 2,
+        { timeoutMs: 4000, label: "broadcast snapshots reaching both streams" }
+      );
+
+      // Abort the first client mid-stream.
+      a.close();
+      await waitFor(() => a.ended, { timeoutMs: 3000, label: "aborted stream to end" });
+
+      const bSnapsBefore = b.events.filter((e) => e.event === "snapshot").length;
+      await waitFor(() => b.events.filter((e) => e.event === "snapshot").length >= bSnapsBefore + 2, {
+        timeoutMs: 4000,
+        label: "remaining stream to keep receiving snapshots after the other client aborted",
+      });
+      assert.equal(b.ended, false, "remaining stream stays open");
+      assert.equal(b.error, null, "remaining stream has no read error");
+
+      // Log ids keep increasing across the remaining client's live batches.
+      const logsB = b.events.filter((e) => e.event === "logs");
+      const backlog = logsB[0].data.lines;
+      let lastId = backlog.length ? backlog[backlog.length - 1].id : 0;
+      for (const ev of logsB.slice(1)) {
+        assert.ok(Array.isArray(ev.data.lines) && ev.data.lines.length >= 1, "live batch carries new lines");
+        for (const line of ev.data.lines) {
+          assertLineShape(line);
+          assert.ok(line.id > lastId, `log id ${line.id} increases past ${lastId}`);
+          lastId = line.id;
+        }
+      }
+      const lastSnap = b.events.filter((e) => e.event === "snapshot").pop().data;
+      assertSnapshotShape(lastSnap, { demo: true, intervalMs: 150, history: 30 });
+
+      // A replacement client can still connect and is served the backlog and a snapshot.
+      c = await openSse(base + "/api/stream");
+      assert.equal(c.status, 200, "new stream accepted after an abort");
+      const cLogs = await waitFor(() => c.events.find((e) => e.event === "logs"), { timeoutMs: 3000, label: "replacement client logs frame" });
+      assert.ok(cLogs.data.lines.length >= 1, "replacement client receives the buffered backlog");
+      await waitFor(() => c.events.some((e) => e.event === "snapshot"), { timeoutMs: 3000, label: "replacement client snapshot frame" });
+      assert.equal(b.ended, false, "original remaining stream is still healthy after a new client joined");
+    } finally {
+      a.close();
+      b.close();
+      if (c) c.close();
+    }
+  });
+});
