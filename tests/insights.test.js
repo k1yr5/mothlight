@@ -8,6 +8,7 @@ const { evaluate, SEVERITY_ORDER, THRESHOLDS, _format } = require('../src/insigh
 const KIB = 1024;
 const MIB = 1024 * KIB;
 const GIB = 1024 * MIB;
+const TIB = 1024 * GIB;
 
 const SEV_RANK = { warn: 0, notice: 1, note: 2 };
 
@@ -735,6 +736,22 @@ test('log-errors: a non-text topErrorSource is ignored instead of leaking an obj
   assert.deepEqual(ins.evidence, ['error lines in the last 5 minutes: 6']);
   assert.ok(!ins.detail.includes('most of them from'));
   assert.ok(!ins.detail.includes('[object'));
+
+  // Numbers are not source names either: 0 must not read as "top source: 0".
+  for (const topErrorSource of [0, 42, true, [], ['app']]) {
+    const odd = find(evaluateChecked(makeInput({ logStats: { errors5m: 6, errorsPrev5m: 2, topErrorSource } })), 'log-errors');
+    assert.ok(odd);
+    assert.deepEqual(odd.evidence, [
+      'error lines in the last 5 minutes: 6',
+      'error lines in the 5 minutes before: 2',
+    ]);
+    assert.ok(!odd.detail.includes('most of them from'), `topErrorSource ${String(topErrorSource)} must be ignored`);
+    assert.ok(!odd.detail.includes('top source'));
+  }
+
+  const padded = find(evaluateChecked(makeInput({ logStats: { errors5m: 6, topErrorSource: '  app  ' } })), 'log-errors');
+  assert.ok(padded.detail.includes('most of them from app.'));
+  assert.ok(padded.evidence.includes('top source: app'));
 });
 
 // ------------------------------------------------------------------ sqlite-wal
@@ -1338,4 +1355,73 @@ test('_format helpers render percentages, bytes, rows and durations clearly at b
   assert.equal(fmtDuration(86399), '1 day');
   assert.equal(fmtDuration(90000), '1 day 1 hour');
   assert.equal(fmtDuration(-3), '0 seconds');
+});
+
+test('_format.fmtBytes: sizes just under a unit step up instead of reading "1024 KiB/MiB/GiB"', () => {
+  const { fmtBytes } = _format;
+  // Exact unit edges stay as they were.
+  assert.equal(fmtBytes(0), '0 B');
+  assert.equal(fmtBytes(1023), '1023 B');
+  assert.equal(fmtBytes(1024), '1.0 KiB');
+  assert.equal(fmtBytes(10240), '10 KiB');
+  assert.equal(fmtBytes(MIB), '1.0 MiB');
+  assert.equal(fmtBytes(100 * MIB), '100 MiB');
+  assert.equal(fmtBytes(GIB), '1.0 GiB');
+  assert.equal(fmtBytes(10 * GIB), '10 GiB');
+  assert.equal(fmtBytes(TIB), '1.0 TiB');
+  assert.equal(fmtBytes(256 * MIB - 1), '256 MiB');
+  // Bytes that round to 1024 move up one unit.
+  assert.equal(fmtBytes(1023.6), '1.0 KiB');
+  assert.equal(fmtBytes(10 * 1024 - 1), '10.0 KiB');
+  assert.equal(fmtBytes(1023.5 * 1024), '1.0 MiB');
+  assert.equal(fmtBytes(MIB - 1), '1.0 MiB');
+  assert.equal(fmtBytes(10 * MIB - 1), '10.0 MiB');
+  assert.equal(fmtBytes(100 * MIB - 1), '100.0 MiB');
+  assert.equal(fmtBytes(1023.5 * MIB), '1.0 GiB');
+  assert.equal(fmtBytes(GIB - 1), '1.0 GiB');
+  assert.equal(fmtBytes(10 * GIB - 1), '10.0 GiB');
+  assert.equal(fmtBytes(1023.5 * GIB), '1.0 TiB');
+  assert.equal(fmtBytes(TIB - 1), '1.0 TiB');
+  assert.equal(fmtBytes(2 * TIB), '2.0 TiB');
+  // Just below the rollover the smaller unit is kept.
+  assert.equal(fmtBytes(1023.5 * 1024 - 1), '1023 KiB');
+  assert.equal(fmtBytes(1023.5 * MIB - 1), '1023 MiB');
+  assert.equal(fmtBytes(1023.5 * GIB - 1), '1023 GiB');
+  for (const bytes of [MIB - 1, 10 * MIB - 1, 100 * MIB - 1, GIB - 1, TIB - 1, 10 * GIB - 1]) {
+    assert.ok(!/^1024(\.0)? /.test(fmtBytes(bytes)), `${bytes} must not render as 1024 of a unit`);
+  }
+});
+
+test('insights show carried byte sizes in plain units at the rollover boundaries', () => {
+  const diskOut = evaluateChecked(makeInput({
+    system: { disks: [disk('/', 95, { totalBytes: 100 * GIB, availBytes: MIB - 1 })] },
+  }));
+  const diskIns = find(diskOut, 'disk-high');
+  assert.ok(diskIns.detail.includes('Only 1.0 MiB is free on / (100 GiB total).'));
+  assert.equal(diskIns.evidence[0], '/ \u2014 95% used, 1.0 MiB free of 100 GiB');
+
+  const walOut = evaluateChecked(makeInput({
+    dbs: [{ name: 'shop.sqlite', ok: true, sizeBytes: GIB - 1, walBytes: 32 * MIB, tables: [] }],
+  }));
+  const walIns = find(walOut, 'sqlite-wal');
+  assert.ok(walIns.detail.includes('next to a 1.0 GiB database file'));
+  assert.deepEqual(walIns.evidence, ['shop.sqlite \u2014 WAL 32.0 MiB, database 1.0 GiB']);
+});
+
+test('exported thresholds and severity order are frozen so one caller cannot change later evaluations', () => {
+  assert.ok(Object.isFrozen(THRESHOLDS));
+  assert.ok(Object.isFrozen(SEVERITY_ORDER));
+  const before = JSON.stringify({ THRESHOLDS, SEVERITY_ORDER });
+  try {
+    THRESHOLDS.diskNoticePct = 1;
+    THRESHOLDS.memWarnPct = 2;
+    THRESHOLDS.logErrorsNotice = 0;
+    SEVERITY_ORDER.note = 0;
+  } catch (_) {
+    // strict mode throws on frozen writes; non-strict callers are silently ignored
+  }
+  assert.equal(JSON.stringify({ THRESHOLDS, SEVERITY_ORDER }), before);
+
+  const out = evaluateChecked(makeInput({ system: { disks: [disk('/', 40)], mem: { usedPct: 25 } } }));
+  assert.deepEqual(out.map((i) => i.id), ['all-clear']);
 });

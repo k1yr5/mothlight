@@ -1,14 +1,14 @@
-// Deterministic observation rules for mothlight. Pure, no I/O, no AI. See docs/SPEC.md §7.
+// Deterministic observation rules for mothlight. Pure, no I/O, no external calls. See docs/SPEC.md §7.
 // evaluate(input) -> sorted insight objects { id, severity, title, detail, evidence[] }.
 
 "use strict";
 
-const SEVERITY_ORDER = { warn: 0, notice: 1, note: 2 };
+const SEVERITY_ORDER = Object.freeze({ warn: 0, notice: 1, note: 2 });
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const TIB = 1024 * GIB;
 
-const THRESHOLDS = {
+const THRESHOLDS = Object.freeze({
   diskNoticePct: 85,
   diskWarnPct: 92,
   memNoticePct: 88,
@@ -25,7 +25,7 @@ const THRESHOLDS = {
   sqliteBigTableRows: 1000000,
   recentBootSec: 600,
   maxPortInsights: 8,
-};
+});
 
 function finiteNum(v) {
   if (v === null || v === undefined || typeof v === "boolean" || typeof v === "symbol") return null;
@@ -80,10 +80,21 @@ function fmtPct(n) {
 
 function fmtBytes(bytes) {
   const n = num(bytes);
-  if (n < 1024) return `${Math.round(n)} B`;
-  if (n < MIB) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KiB`;
-  if (n < GIB) return `${(n / MIB).toFixed(n < 100 * MIB ? 1 : 0)} MiB`;
-  if (n < TIB) return `${(n / GIB).toFixed(n < 10 * GIB ? 1 : 0)} GiB`;
+  if (Math.round(n) < 1024) return `${Math.round(n)} B`;
+  // A size that would round up to 1024 of a unit steps up to the next unit instead
+  // (1048575 bytes is "1.0 MiB", not "1024 KiB"; 256 MiB - 1 byte stays "256 MiB").
+  if (n < MIB) {
+    if (n >= 1023.5 * 1024) return "1.0 MiB";
+    return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KiB`;
+  }
+  if (n < GIB) {
+    if (n >= 1023.5 * MIB) return "1.0 GiB";
+    return `${(n / MIB).toFixed(n < 100 * MIB ? 1 : 0)} MiB`;
+  }
+  if (n < TIB) {
+    if (n >= 1023.5 * GIB) return "1.0 TiB";
+    return `${(n / GIB).toFixed(n < 10 * GIB ? 1 : 0)} GiB`;
+  }
   return `${(n / TIB).toFixed(1)} TiB`;
 }
 
@@ -290,7 +301,7 @@ function evaluate(input) {
   const errors5m = num(logStats.errors5m);
   if (errors5m >= T.logErrorsNotice) {
     const severity = errors5m >= T.logErrorsWarn ? "warn" : "notice";
-    const top = cleanText(logStats.topErrorSource) || null;
+    const top = typeof logStats.topErrorSource === "string" ? logStats.topErrorSource.trim() : "";
     const prev = num(logStats.errorsPrev5m);
     const evidence = [`error lines in the last 5 minutes: ${errors5m}`];
     if (prev > 0) evidence.push(`error lines in the 5 minutes before: ${prev}`);
