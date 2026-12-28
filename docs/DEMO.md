@@ -88,7 +88,10 @@ base time.
 
 **Network.** `eth0` has `10.0.0.24` and a `fe80::` link-local address; `lo` has the loopback
 addresses. Receive rates are 40–900 KB/s with a 4–12 MB/s spike around ticks 16–18, and
-cumulative byte counters grow with every tick. Listening ports are `0.0.0.0:22` (sshd,
+cumulative byte counters grow with every tick. Tick 0 is the baseline total; from tick 1 on,
+each interface's counter increases by exactly its reported rate × the sampling interval, so
+the delta between two samples divided by `intervalMs` matches the `rxBps` / `txBps` shown on
+the later sample (including the receive spike on ticks 16–18). Listening ports are `0.0.0.0:22` (sshd,
 pid 812), `0.0.0.0:80` and `0.0.0.0:443` (nginx, pid 1204), `[::]:80` (nginx),
 `0.0.0.0:5432` (postgres, pid 1533, public), `127.0.0.1:6379` (redis-server, pid 1477) and
 `127.0.0.1:3000` (node, pid 23119). Connections vary between 23 and 41 established inside
@@ -132,7 +135,9 @@ and counters, database fields, determinism across two instances and the absence 
 filesystem, OS or module access. It also checks the documented bounds across 24 seeds,
 drives the host through `logs.collect()` alone (60 calls, clock, ids and counters), checks
 that a missing or invalid `intervalMs` falls back to 2000, and confirms every `collect()`
-returns fresh copies so mutating a snapshot cannot leak into the next one. A 2,000-tick
+returns fresh copies so mutating a snapshot cannot leak into the next one. A dedicated check
+confirms that each tick's cumulative interface byte deltas equal the reported rates times the
+interval for `eth0` and `lo` at 500 ms, 1500 ms and 2000 ms. A 2,000-tick
 long run checks for drift: bounds hold, log ids and timestamps keep moving forward, `/var`
 reaches its 94% cap on tick 357 and stays there, cumulative byte counters stay exact
 integers, WAL and memory waves never wander, late snapshots survive a JSON round-trip, and

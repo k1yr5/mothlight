@@ -2614,12 +2614,15 @@ function createDemo(options = {}) {
     return Math.round(loRxRate(t) * (0.88 + r() * 0.08));
   }
 
+  // Cumulative counters start at the tick-0 baseline. Every later tick adds exactly
+  // rate(t) * intervalMs / 1000 bytes, so (bytes[t] - bytes[t-1]) / dt equals the rate
+  // reported at tick t for every interface, just like a live counter delta.
   function cumulativeReader(startBytes, rateFn) {
     const totals = [];
     let sum = startBytes;
     return function bytesAt(t) {
       while (totals.length < t) {
-        sum += Math.round((rateFn(totals.length) * intervalMs) / 1000);
+        sum += Math.round((rateFn(totals.length + 1) * intervalMs) / 1000);
         totals.push(sum);
       }
       return t === 0 ? startBytes : totals[t - 1];

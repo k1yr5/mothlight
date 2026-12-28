@@ -360,6 +360,36 @@ test("60-tick run stays well under 300 ms and is safe for repeated calls", () =>
   assert.equal(demo.sqlite.collect().dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352 + 60, "sqlite after the next snapshot reads tick 60");
 });
 
+test("network cumulative byte deltas match the rate reported at each tick", () => {
+  for (const intervalMs of [500, 1500, 2000]) {
+    const demo = createDemo({ intervalMs, seed: 42, now: FIXED_NOW });
+    let prev = null;
+    for (let t = 0; t < 25; t++) {
+      const { network } = collectSnapshot(demo);
+      const current = {};
+      for (const iface of network.interfaces) {
+        current[iface.name] = { rxBytes: iface.rxBytes, txBytes: iface.txBytes };
+        assert.ok(Number.isSafeInteger(iface.rxBytes) && Number.isSafeInteger(iface.txBytes), "byte counters are safe integers");
+        if (prev) {
+          const before = prev[iface.name];
+          assert.equal(
+            iface.rxBytes - before.rxBytes,
+            Math.round((iface.rxBps * intervalMs) / 1000),
+            `${iface.name} rx delta matches rxBps at tick ${t} (interval ${intervalMs})`
+          );
+          assert.equal(
+            iface.txBytes - before.txBytes,
+            Math.round((iface.txBps * intervalMs) / 1000),
+            `${iface.name} tx delta matches txBps at tick ${t} (interval ${intervalMs})`
+          );
+          assert.ok(iface.rxBytes > before.rxBytes && iface.txBytes > before.txBytes, "counters grow every tick");
+        }
+      }
+      prev = current;
+    }
+  }
+});
+
 test("tick contract: sqlite before logs still shares the snapshot tick, and logs.collect() advances it", () => {
   // Runtime order is system, network, processes, logs, sqlite. A caller that reads sqlite
   // just before logs must see the same tick as logs for that snapshot as well.
