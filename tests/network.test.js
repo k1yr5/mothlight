@@ -1160,12 +1160,34 @@ test('isPublicAddr: expanded IPv4-mapped IPv6 spellings of loopback', () => {
   for (const a of [
     '0:0:0:0:0:ffff:127.0.0.1', '0:0:0:0:0:ffff:7f00:1', '[0:0:0:0:0:ffff:127.0.0.1]',
     '::ffff:7f00:1', '0:0:0:0:0:0:0:1',
+    // IPv4-mapped loopback beyond 127.0.0.1 (hex-group form from /proc/net/tcp6).
+    '::ffff:7f00:2', '::ffff:7f00:35', '::ffff:7f01:203', '::ffff:7fff:ffff',
+    '[::ffff:7f00:35]', '0:0:0:0:0:ffff:7f00:35',
   ]) {
     assert.equal(isPublicAddr(a), false, a);
   }
-  for (const a of ['0:0:0:0:0:ffff:10.0.0.5', '0:0:0:0:0:ffff:808:808']) {
+  for (const a of [
+    '0:0:0:0:0:ffff:10.0.0.5', '0:0:0:0:0:ffff:808:808',
+    '::ffff:8000:1', '::ffff:7e00:1', '::ffff:7f00:10000',
+  ]) {
     assert.equal(isPublicAddr(a), true, a);
   }
+});
+
+test('parseProcNetSockets: IPv4-mapped loopback listeners other than 127.0.0.1 are not public', () => {
+  const hex = (addr, port) => `${addr}:${port.toString(16).toUpperCase().padStart(4, '0')}`;
+  const tcp6 = [
+    '  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
+    `   0: ${hex('0000000000000000FFFF00000200007F', 54)} 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1001 1 0000000000000000 100 0 0 10 0`,
+    `   1: ${hex('0000000000000000FFFF00003500007F', 53)} 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1002 1 0000000000000000 100 0 0 10 0`,
+  ].join('\n');
+  const { ports } = parseProcNetSockets({ tcp6 });
+  const byPort = new Map(ports.map((p) => [p.port, p]));
+  assert.equal(byPort.get(54).addr, '[::ffff:7f00:2]');
+  assert.equal(byPort.get(54).proto, 'tcp');
+  assert.equal(byPort.get(54).public, false);
+  assert.equal(byPort.get(53).addr, '[::ffff:7f00:35]');
+  assert.equal(byPort.get(53).public, false);
 });
 
 test('summarizeConnections: TIME_WAIT rows never inflate an established peer count', () => {

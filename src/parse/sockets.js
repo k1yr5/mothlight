@@ -79,7 +79,7 @@ function isPublicAddr(addr) {
   const mappedAddr = expandedMapped ? `::ffff:${expandedMapped[1]}` : a;
   if (mappedAddr.startsWith('::ffff:')) {
     const mapped = mappedAddr.slice(7);
-    if (mapped.startsWith('127.') || mapped === '7f00:1' || /^7f00:0*1$/.test(mapped)) return false;
+    if (mapped.startsWith('127.') || /^7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(mapped)) return false;
     return true;
   }
   if (mappedAddr === '::1' || a === '0:0:0:0:0:0:0:1' || mappedAddr === '::0.0.0.1') return false;
