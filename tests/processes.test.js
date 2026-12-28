@@ -1351,3 +1351,69 @@ test('parsePs: non-ASCII users, commands and paths map to readable names', () =>
   assert.equal(list[0].memPct, 1);
   assert.equal(list[1].elapsed, '00:02');
 });
+
+test('parsePs: "-" placeholders for processes that vanished mid-scan stay separate rows', () => {
+  const text = [
+    PS_HEADER,
+    '   500     1 app       1.5  0.5  10240       00:42 /usr/bin/node /srv/app/server.js --serve',
+    '   501     1 app         -    -      -           - [worker]',
+    '   502     1 app       3.0  0.2   4096       00:07 /opt/bin/api --listen 8080',
+    '   503     1 app         -  1.5  81920       01:02:03 /usr/bin/redis-server *:6379',
+    '   504     1 app       9.9    -      0           - [kworker/0:1-events]',
+    '   505     1 app         -    -      -           -',
+    '   506     1 app       2,5    -   2048       00:09 /bin/sh -c sleep 10',
+  ].join('\n');
+  const list = parsePs(text);
+  assert.deepEqual(list.map((p) => p.pid), [500, 501, 502, 503, 504, 505, 506]);
+
+  // The row after the first placeholder row is not glued onto pid 500's command.
+  assert.equal(list[0].command, '/usr/bin/node /srv/app/server.js --serve');
+  assert.equal(list[0].cpuPct, 1.5);
+
+  assert.deepEqual(list[1], {
+    pid: 501,
+    ppid: 1,
+    user: 'app',
+    name: 'worker',
+    command: '[worker]',
+    cpuPct: null,
+    memPct: null,
+    rssBytes: 0,
+    elapsed: null,
+  });
+
+  assert.equal(list[2].command, '/opt/bin/api --listen 8080');
+  assert.equal(list[2].cpuPct, 3);
+  assert.equal(list[2].memPct, 0.2);
+
+  assert.equal(list[3].cpuPct, null);
+  assert.equal(list[3].memPct, 1.5);
+  assert.equal(list[3].rssBytes, 81920 * 1024);
+  assert.equal(list[3].elapsed, '01:02:03');
+  assert.equal(list[3].name, 'redis-server');
+
+  assert.equal(list[4].cpuPct, 9.9);
+  assert.equal(list[4].memPct, null);
+  assert.equal(list[4].rssBytes, 0);
+  assert.equal(list[4].elapsed, null);
+  assert.equal(list[4].name, 'kworker/0:1-events');
+
+  // A dash row without any command keeps an empty command/name.
+  assert.equal(list[5].command, '');
+  assert.equal(list[5].name, '');
+  assert.equal(list[5].cpuPct, null);
+  assert.equal(list[5].memPct, null);
+  assert.equal(list[5].rssBytes, 0);
+  assert.equal(list[5].elapsed, null);
+
+  // Comma decimals still parse on rows that mix numbers and placeholders.
+  assert.equal(list[6].cpuPct, 2.5);
+  assert.equal(list[6].memPct, null);
+  assert.equal(list[6].rssBytes, 2048 * 1024);
+  assert.equal(list[6].command, '/bin/sh -c sleep 10');
+  assert.equal(list[6].name, 'sh');
+
+  // Junk rows with dashes in the pid columns are still ignored / folded, never parsed as processes.
+  const junk = parsePs(['  PID  PPID USER %CPU %MEM RSS ELAPSED COMMAND', '   -     - app    -    -   -       - [gone]'].join('\n'));
+  assert.deepEqual(junk, []);
+});

@@ -63,8 +63,11 @@ function processNameFromCommand(command) {
   return base || token.replace(/:+$/, '') || token;
 }
 
-// pid, ppid, user, pcpu, pmem, rss, etime, args (args may be empty; pid/ppid/user/... are numeric)
-const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+([+-]?[\d.,]+)\s+([+-]?[\d.,]+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/;
+// pid, ppid, user, pcpu, pmem, rss, etime, args (args may be empty; pid/ppid/user/... are numeric).
+// When a process vanishes while ps is walking /proc, procps prints "-" for the
+// columns it could not read (CPU, memory, RSS, elapsed). Such a line is still a
+// real row and must never be folded into the previous process's command.
+const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+([+-]?[\d.,]+|-)\s+([+-]?[\d.,]+|-)\s+(\d+|-)\s+(\S+)(?:\s+(.*))?$/;
 
 // Width signature of the first two numeric columns. `ps` right-aligns PID and
 // PPID to a fixed column across every row of one listing, so the column edges
@@ -96,7 +99,9 @@ function isPsHeader(line) {
 /**
  * Parse output of `ps -eo pid,ppid,user,pcpu,pmem,rss,etime,args` (with or
  * without `-r`). Header rows (including repeated ones) and separator lines are
- * skipped. Lines that do not start a new row — or that look like a row but do
+ * skipped. Rows whose numeric columns are "-" (a process that vanished while ps
+ * was reading it) are kept with null percentages / elapsed and rssBytes 0.
+ * Lines that do not start a new row — or that look like a row but do
  * not line up with the PID/PPID columns of the rows around them (a wrapped
  * command whose continuation happens to begin with numbers) — are treated as
  * wrapped continuations of the previous command.
@@ -124,21 +129,24 @@ function parsePs(text) {
       const pid = Number(m[1]);
       const ppid = Number(m[2]);
       const command = (m[8] || '').trim();
-      const rssKiB = Number(m[6]);
-      const cpuRaw = m[4].replace(/,/g, '.');
-      const memRaw = m[5].replace(/,/g, '.');
-      const cpuPct = toFiniteNumber(cpuRaw, 0);
-      const memPct = toFiniteNumber(memRaw, 0);
+      // A "-" placeholder means "not readable for this row": percentages and
+      // elapsed become null, rssBytes 0 (byte counts stay numbers, SPEC §6).
+      const cpuRaw = m[4] === '-' ? null : m[4].replace(/,/g, '.');
+      const memRaw = m[5] === '-' ? null : m[5].replace(/,/g, '.');
+      const rssValue = m[6] === '-' ? 0 : Number(m[6]);
+      const rssKiB = Number.isFinite(rssValue) ? rssValue : 0;
+      const cpuPct = cpuRaw === null ? null : toFiniteNumber(cpuRaw, 0);
+      const memPct = memRaw === null ? null : toFiniteNumber(memRaw, 0);
       out.push({
         pid: Number.isFinite(pid) ? pid : 0,
         ppid: Number.isFinite(ppid) ? ppid : 0,
         user: m[3],
         name: processNameFromCommand(command),
         command,
-        cpuPct: cpuPct < 0 ? 0 : cpuPct,
-        memPct: memPct < 0 ? 0 : memPct,
-        rssBytes: (Number.isFinite(rssKiB) && rssKiB > 0 ? rssKiB : 0) * 1024,
-        elapsed: m[7],
+        cpuPct: cpuPct === null ? null : Math.max(0, cpuPct),
+        memPct: memPct === null ? null : Math.max(0, memPct),
+        rssBytes: (rssKiB > 0 ? rssKiB : 0) * 1024,
+        elapsed: m[7] === '-' ? null : m[7],
       });
       continue;
     }
