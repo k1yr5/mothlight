@@ -16,6 +16,8 @@ const {
   shortError,
   MAX_TABLES,
   MAX_ERROR_LENGTH,
+  COUNT_TTL_MS,
+  COUNT_REFRESH_PER_COLLECT,
 } = require("../src/collectors/sqlite.js");
 
 const RECORD_KEYS = [
@@ -1064,4 +1066,157 @@ test("reports a non-default page size and reads a UTF-16 encoded database", (t) 
   assert.equal(record.tableCount, 1);
   assert.deepEqual(snapshotFile(file), before);
   assert.deepEqual(listDir(dir), dirBefore);
+});
+
+test("caches row counts for COUNT_TTL_MS and refreshes expired counts round-robin within a budget", (t) => {
+  assert.equal(COUNT_TTL_MS, 30000);
+  assert.ok(Number.isInteger(COUNT_REFRESH_PER_COLLECT) && COUNT_REFRESH_PER_COLLECT >= 1);
+  assert.ok(COUNT_REFRESH_PER_COLLECT < 60);
+
+  const dir = tempDir(t);
+  const file = path.join(dir, "cached.sqlite");
+  // More tables than one collect() may refresh, fewer than the 60-table cap.
+  const tableCount = COUNT_REFRESH_PER_COLLECT + 4;
+  const names = [];
+  const statements = [];
+  for (let i = 0; i < tableCount; i += 1) {
+    const name = "t_" + String(i).padStart(2, "0");
+    names.push(name);
+    statements.push(`CREATE TABLE "${name}" (a INTEGER); INSERT INTO "${name}" (a) VALUES (0);`);
+  }
+  names.sort();
+  createDb(file, statements.join("\n"));
+
+  let clock = 1_000_000;
+  const collector = createSqliteCollector({ files: [file], now: () => clock });
+  const rowsByName = (dbs) => Object.fromEntries(dbs[0].tables.map((tbl) => [tbl.name, tbl.rows]));
+
+  // First collect(): nothing is cached yet, so every table is counted immediately.
+  const cold = collector.collect().dbs;
+  assert.equal(cold[0].ok, true);
+  assert.equal(cold[0].tableCount, tableCount);
+  assert.deepEqual(cold[0].tables.map((tbl) => tbl.name), names);
+  for (const [name, rows] of Object.entries(rowsByName(cold))) {
+    assert.equal(rows, 1, `${name} should be counted on the first collect`);
+  }
+
+  // A writer adds a second row to every table between ticks.
+  createDb(file, names.map((name) => `INSERT INTO "${name}" (a) VALUES (1);`).join("\n"));
+
+  // Still inside the TTL: cached counts are served without recounting.
+  clock += COUNT_TTL_MS - 1;
+  const warm = collector.collect().dbs;
+  assert.equal(warm[0].ok, true);
+  assert.equal(warm[0].sizeBytes, fs.statSync(file).size);
+  for (const [name, rows] of Object.entries(rowsByName(warm))) {
+    assert.equal(rows, 1, `${name} should still show its cached count before the TTL expires`);
+  }
+
+  // TTL expired: this collect() redoes at most COUNT_REFRESH_PER_COLLECT tables, oldest first.
+  clock += 1;
+  const firstPass = rowsByName(collector.collect().dbs);
+  for (const name of names.slice(0, COUNT_REFRESH_PER_COLLECT)) {
+    assert.equal(firstPass[name], 2, `${name} should be refreshed in the first pass`);
+  }
+  for (const name of names.slice(COUNT_REFRESH_PER_COLLECT)) {
+    assert.equal(firstPass[name], 1, `${name} should keep its cached count until a later tick`);
+  }
+
+  // The next tick picks up where the first pass stopped: the remaining tables are refreshed.
+  clock += 2000;
+  const secondPass = rowsByName(collector.collect().dbs);
+  for (const name of names) {
+    assert.equal(secondPass[name], 2, `${name} should be refreshed by the second pass`);
+  }
+
+  // Fresh again and inside the TTL, so the next tick changes nothing.
+  clock += 2000;
+  const settled = rowsByName(collector.collect().dbs);
+  for (const name of names) assert.equal(settled[name], 2);
+});
+
+test("counts new tables immediately, drops removed ones from the cache, and forgets everything on error", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "changing.sqlite");
+  createDb(file, "CREATE TABLE keep (a); INSERT INTO keep VALUES (1);");
+
+  let clock = 5_000_000;
+  const collector = createSqliteCollector({ files: [file], now: () => clock });
+  const run = () => collector.collect().dbs[0];
+  assert.deepEqual(run().tables, [{ name: "keep", rows: 1, columns: 1 }]);
+
+  // Inside the TTL: a table seen for the first time is counted now, the cached table keeps its
+  // last value, and the fresh table's new rows are already visible.
+  createDb(
+    file,
+    `INSERT INTO keep VALUES (2);
+     CREATE TABLE extra (x, y);
+     INSERT INTO extra VALUES (1, 2), (3, 4), (5, 6);`
+  );
+  clock += 1000;
+  assert.deepEqual(run().tables, [
+    { name: "extra", rows: 3, columns: 2 },
+    { name: "keep", rows: 1, columns: 1 },
+  ]);
+
+  // A dropped table disappears immediately; a cached table that is still there stays cached.
+  createDb(file, "DROP TABLE keep; INSERT INTO extra VALUES (7, 8);");
+  clock += 1000;
+  const afterDrop = run();
+  assert.equal(afterDrop.tableCount, 1);
+  assert.deepEqual(afterDrop.tables, [{ name: "extra", rows: 3, columns: 2 }]);
+
+  // Once `extra`'s cached count expires it is recounted and the new rows show up.
+  clock = 5_000_000 + 1000 + COUNT_TTL_MS;
+  assert.deepEqual(run().tables, [{ name: "extra", rows: 4, columns: 2 }]);
+
+  // A failed inspection (exclusive lock held by a writer) clears the cache for that file, so
+  // the first successful collect afterwards recounts straight away even inside the TTL.
+  const writer = new DatabaseSync(file);
+  let locked;
+  let recovered;
+  try {
+    writer.exec("INSERT INTO extra VALUES (9, 10), (11, 12); BEGIN EXCLUSIVE; INSERT INTO extra VALUES (13, 14);");
+    clock += 100;
+    locked = run();
+    assert.equal(locked.ok, false);
+    assert.match(locked.error, /locked|busy/i);
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+  }
+  clock += 100;
+  recovered = run();
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.error, null);
+  assert.deepEqual(recovered.tables, [{ name: "extra", rows: 6, columns: 2 }]);
+});
+
+test("collectors keep separate caches and replace invalid cache options with the defaults", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "options.sqlite");
+  createDb(file, "CREATE TABLE t (a); INSERT INTO t VALUES (1);");
+
+  let clock = 2_000_000;
+  const invalid = createSqliteCollector({
+    files: [file],
+    now: () => clock,
+    countTtlMs: -1,
+    countRefreshBudget: 1.5,
+  });
+  assert.equal(invalid.collect().dbs[0].tables[0].rows, 1);
+
+  createDb(file, "INSERT INTO t VALUES (2);");
+
+  // A second collector never sees the first collector's cache.
+  clock += 1000;
+  const fresh = createSqliteCollector({ files: [file], now: () => clock });
+  assert.equal(fresh.collect().dbs[0].tables[0].rows, 2, "a new collector starts with an empty cache");
+
+  // The rejected TTL (-1) did not apply: the cached count is still 1 just before the default
+  // 30 s TTL runs out, and is recounted right after it.
+  clock += COUNT_TTL_MS - 1001;
+  assert.equal(invalid.collect().dbs[0].tables[0].rows, 1);
+  clock += 1;
+  assert.equal(invalid.collect().dbs[0].tables[0].rows, 2);
 });

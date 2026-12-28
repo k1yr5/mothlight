@@ -1376,6 +1376,15 @@ const { pathToFileURL } = require("node:url");
 
 const MAX_TABLES = 60;
 const MAX_ERROR_LENGTH = 200;
+// Row counts are the only expensive part of an inspection: SQLite's COUNT(*) walks the whole
+// table B-tree. So a tick never repeats every count on a large database: a count is cached per
+// database and table and reused for COUNT_TTL_MS; once it is older than that, at most
+// COUNT_REFRESH_PER_COLLECT expired counts are redone per database during one collect() call,
+// oldest first (round-robin), and the rest keep their last known value until a later tick.
+// With 60 tables and a 2 s tick a full pass takes 10 ticks (20 s), so each table is recounted
+// roughly every 30-50 s. Tables seen for the first time are always counted immediately.
+const COUNT_TTL_MS = 30000;
+const COUNT_REFRESH_PER_COLLECT = 6;
 // SQLite reserves every case variant of the "sqlite_" prefix, so the internal tables
 // (sqlite_sequence, sqlite_stat1, ...) are exactly the names that start with that literal prefix.
 // GLOB is used instead of LIKE because in LIKE the "_" is a single-character wildcard and ASCII
@@ -1538,7 +1547,9 @@ function missingRecord(file) {
   };
 }
 
-function inspectTable(db, name) {
+// `count` false reuses the cached row count (cachedRows) and skips the COUNT(*) query; the
+// column count comes from the in-memory schema and is cheap enough to read on every tick.
+function inspectTable(db, name, { count = true, cachedRows = null } = {}) {
   const quoted = quoteIdent(name);
 
   let columns = 0;
@@ -1549,25 +1560,31 @@ function inspectTable(db, name) {
     columns = 0;
   }
 
-  let rows = null;
-  try {
-    const row = db.prepare(`SELECT COUNT(*) AS n FROM ${quoted}`).get();
-    rows = row ? toCount(row.n) : null;
-  } catch {
-    rows = null;
+  let rows = cachedRows;
+  if (count) {
+    try {
+      const row = db.prepare(`SELECT COUNT(*) AS n FROM ${quoted}`).get();
+      rows = row ? toCount(row.n) : null;
+    } catch {
+      rows = null;
+    }
   }
 
   return { name, rows, columns };
 }
 
-function inspectFile(file) {
+// state = { counts: Map<path, Map<tableName, { rows, at }>>, now(), ttlMs, refreshBudget }
+function inspectFile(file, state) {
   let stat = null;
   try {
     stat = fs.statSync(file);
   } catch {
     stat = null;
   }
-  if (!stat || !stat.isFile()) return missingRecord(file);
+  if (!stat || !stat.isFile()) {
+    state.counts.delete(file);
+    return missingRecord(file);
+  }
 
   const sizeBytes = stat.size;
   const walBytes = safeFileSize(file + "-wal");
@@ -1583,12 +1600,46 @@ function inspectFile(file) {
     const freelistCount = readNumericPragma(db, "freelist_count");
 
     const tableRows = db.prepare(TABLE_LIST_SQL).all();
-    const tables = [];
+    const names = [];
     for (const row of Array.isArray(tableRows) ? tableRows : []) {
       const name = row ? row.name : null;
       if (typeof name !== "string") continue;
-      if (tables.length >= MAX_TABLES) break;
-      tables.push(inspectTable(db, name));
+      if (names.length >= MAX_TABLES) break;
+      names.push(name);
+    }
+
+    const nowMs = state.now();
+    let entry = state.counts.get(file);
+    if (!entry) {
+      entry = new Map();
+      state.counts.set(file, entry);
+    }
+    // Drop cached counts of tables that no longer exist (renamed or dropped since the last tick).
+    const present = new Set(names);
+    for (const cachedName of [...entry.keys()]) {
+      if (!present.has(cachedName)) entry.delete(cachedName);
+    }
+
+    // Expired cached counts, oldest first; only the first `refreshBudget` of them are redone
+    // during this call. Tables without a cached count are always counted.
+    const expired = [];
+    for (const name of names) {
+      const cached = entry.get(name);
+      if (cached && nowMs - cached.at >= state.ttlMs) expired.push(name);
+    }
+    expired.sort((a, b) => entry.get(a).at - entry.get(b).at || (a < b ? -1 : a > b ? 1 : 0));
+    const refreshNow = new Set(expired.slice(0, state.refreshBudget));
+
+    const tables = [];
+    for (const name of names) {
+      const cached = entry.get(name);
+      const countNow = !cached || refreshNow.has(name);
+      const table = inspectTable(db, name, {
+        count: countNow,
+        cachedRows: cached ? cached.rows : null,
+      });
+      if (countNow) entry.set(name, { rows: table.rows, at: nowMs });
+      tables.push(table);
     }
 
     return {
@@ -1607,6 +1658,8 @@ function inspectFile(file) {
       error: null,
     };
   } catch (err) {
+    // A failed inspection leaves nothing worth reusing: the next collect() starts from fresh reads.
+    state.counts.delete(file);
     return {
       id: "db:" + file,
       name: path.basename(file),
@@ -1666,16 +1719,32 @@ function compareDbs(a, b) {
 /**
  * Create a collector for SQLite database files.
  *
- * @param {{ files?: string[] }} [options]
+ * Row counts are cached per table for `countTtlMs` (default COUNT_TTL_MS) and refreshed
+ * round-robin, at most `countRefreshBudget` (default COUNT_REFRESH_PER_COLLECT) expired
+ * counts per database per collect() call. `now` (default Date.now) is injectable for tests.
+ *
+ * @param {{ files?: string[], now?: () => number, countTtlMs?: number, countRefreshBudget?: number }} [options]
  * @returns {{ collect(): { dbs: object[] } }}
  */
 function createSqliteCollector(options = {}) {
-  const files = options && typeof options === "object" ? options.files : undefined;
-  const resolvedFiles = normalizeFiles(files);
+  const opts = options && typeof options === "object" ? options : {};
+  const resolvedFiles = normalizeFiles(opts.files);
+  const state = {
+    counts: new Map(),
+    now: typeof opts.now === "function" ? opts.now : Date.now,
+    ttlMs:
+      typeof opts.countTtlMs === "number" && Number.isFinite(opts.countTtlMs) && opts.countTtlMs >= 0
+        ? opts.countTtlMs
+        : COUNT_TTL_MS,
+    refreshBudget:
+      Number.isInteger(opts.countRefreshBudget) && opts.countRefreshBudget >= 0
+        ? opts.countRefreshBudget
+        : COUNT_REFRESH_PER_COLLECT,
+  };
 
   return {
     collect() {
-      const dbs = resolvedFiles.map(inspectFile);
+      const dbs = resolvedFiles.map((file) => inspectFile(file, state));
       dbs.sort(compareDbs);
       return { dbs };
     },
@@ -1689,6 +1758,8 @@ module.exports = {
   shortError,
   MAX_TABLES,
   MAX_ERROR_LENGTH,
+  COUNT_TTL_MS,
+  COUNT_REFRESH_PER_COLLECT,
 };
 
 };
