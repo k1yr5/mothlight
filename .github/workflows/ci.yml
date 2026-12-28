@@ -9,6 +9,7 @@ jobs:
   verify:
     name: Build check and tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -24,12 +25,18 @@ jobs:
       - name: Check installer syntax
         run: sh -n scripts/install.sh
 
+      - name: Validate docker-compose.yml
+        env:
+          MOTHLIGHT_TOKEN: ci-placeholder-not-a-secret
+        run: docker compose -f docker-compose.yml config --quiet
+
       - name: Run tests
         run: npm test
 
   smoke:
     name: Single-file smoke test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

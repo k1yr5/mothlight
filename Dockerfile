@@ -17,6 +17,11 @@
 
 FROM node:24-alpine
 
+LABEL org.opencontainers.image.title="mothlight" \
+      org.opencontainers.image.description="Hold a light up to your server: a read-only window into logs, sockets, resources, processes and SQLite." \
+      org.opencontainers.image.source="https://github.com/k1yr5/mothlight" \
+      org.opencontainers.image.licenses="MIT"
+
 ENV NODE_ENV=production
 WORKDIR /app
 

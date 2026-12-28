@@ -29,6 +29,8 @@ services:
     cap_drop:
       - ALL
     restart: unless-stopped
+    init: true
+    stop_grace_period: 10s
 
     # Optional: watch host logs and SQLite files. Mount only what mothlight should see, always
     # read-only, and add matching --logs / --db flags under `command:` below. SQLite WAL-mode

@@ -2,7 +2,7 @@
 # --logs / --db paths (and /usr/bin/node if Node.js lives elsewhere) to match the host.
 #
 # One-time setup:
-#   useradd --system --no-create-home --shell /usr/sbin/nologin mothlight
+#   useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mothlight
 #   install -d -m 0755 /opt/mothlight
 #   install -m 0755 mothlight.js /opt/mothlight/mothlight.js
 #   # The mothlight user must be able to read the watched logs, the SQLite files and their

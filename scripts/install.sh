@@ -13,8 +13,10 @@
 #   VERSION=v0.1.0 sh scripts/install.sh
 #     Downloads mothlight.js from that tag or branch (default: main).
 #
-# Run this script from a checkout or from a copy you saved yourself; it is not meant to be
-# piped straight from curl into sh. It downloads exactly one file,
+#   curl -fsSLo install.sh https://raw.githubusercontent.com/k1yr5/mothlight/main/scripts/install.sh
+#   less install.sh && sh install.sh
+#     Save the script, read it, then run it. Do not pipe it straight from curl into sh: save it
+#     first so you can inspect what runs on your machine. The script downloads exactly one file,
 #   https://raw.githubusercontent.com/k1yr5/mothlight/<VERSION>/mothlight.js
 # checks that Node.js 22.5 or newer is available, marks the file executable and prints the
 # next steps.
@@ -84,7 +86,13 @@ fi
 # ---------- 3. Download mothlight.js ----------
 url="https://raw.githubusercontent.com/$REPO/$VERSION/mothlight.js"
 tmp="${target}.tmp.$$"
-trap 'rm -f "$tmp"' EXIT
+cleanup() {
+	rm -f "$tmp"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 say "Downloading $url"
 if command -v curl >/dev/null 2>&1; then
@@ -107,7 +115,7 @@ grep -q 'mothlight' "$tmp" 2>/dev/null || fail "the downloaded file does not loo
 # ---------- 4. Install ----------
 chmod 755 "$tmp" || fail "could not make '$tmp' executable."
 mv -f "$tmp" "$target" || fail "could not move mothlight.js to '$target'."
-trap - EXIT
+trap - EXIT HUP INT TERM
 
 # ---------- 5. Next steps ----------
 say ""
