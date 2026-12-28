@@ -5,6 +5,7 @@
   "use strict";
 
   var MAX_LOGS = 1500;
+  var CLEAR_MEMORY = 600; // cleared ids remembered so reconnect replays (<= 400 lines) stay hidden
   var VIEWS = ["pulse", "logs", "network", "processes", "databases", "about"];
   var LEVELS = ["error", "warn", "info", "debug", "plain"];
   var DASH = "\u2014";
@@ -32,7 +33,8 @@
   var snapshot = null;
   var snapReceivedAt = 0; // local clock when the snapshot arrived (immune to server/client clock skew)
   var logBuf = []; // { key, line }
-  var seenIds = new Set();
+  var seenIds = new Set(); // keys currently held in logBuf (kept in step with ring trims)
+  var mutedIds = new Set(); // recently cleared keys, oldest first, capped at CLEAR_MEMORY
   var localSeq = 0;
   var pendingNew = 0;
   var paused = false;
@@ -858,7 +860,7 @@
       if (!line || typeof line !== "object") continue;
       var rawId = line.id;
       var key = rawId === undefined || rawId === null ? "local:" + localSeq++ : String(rawId);
-      if (seenIds.has(key)) continue;
+      if (seenIds.has(key) || mutedIds.has(key)) continue;
       seenIds.add(key);
       logBuf.push({ key: key, line: line });
       added += 1;
@@ -877,8 +879,18 @@
     scheduleLogsRender();
   }
   function clearLogs() {
-    // Keep seenIds: the stream replays its recent tail after a reconnect, and lines the
-    // reader explicitly cleared must not come back. Ids only grow, so new lines still pass.
+    // Remember the cleared lines (bounded) so the stream's reconnect replay cannot bring them
+    // back, while keeping seenIds limited to what the ring actually holds.
+    for (var i = 0; i < logBuf.length; i++) {
+      var key = logBuf[i].key;
+      seenIds.delete(key);
+      mutedIds.delete(key);
+      mutedIds.add(key);
+    }
+    while (mutedIds.size > CLEAR_MEMORY) {
+      var oldest = mutedIds.values().next().value;
+      mutedIds.delete(oldest);
+    }
     logBuf = [];
     pauseCutoffKey = null;
     frozenBuf = paused ? [] : null;
@@ -1289,7 +1301,7 @@
       renderRoute(currentRoute);
     });
   }
-  function renderRoute(route) {
+  function renderRoute(route, opts) {
     if (!snapshot) return;
     if (route === "pulse") renderPulse();
     else if (route === "network") renderNetwork();
@@ -1298,7 +1310,9 @@
     else if (route === "about") renderAbout();
     else if (route === "logs") {
       updateLogSources(snapshot);
-      renderLogs({ force: true });
+      // Opening the view jumps to the newest line; routine snapshot refreshes follow the tail
+      // only while the reader is already near the bottom (see renderLogs).
+      renderLogs({ force: Boolean(opts && opts.force) });
     }
   }
 
@@ -1337,10 +1351,15 @@
     var links = document.querySelectorAll("#nav a[data-view], .topbar-actions a.about-link[data-view]");
     for (var l = 0; l < links.length; l++) {
       var link = links[l];
-      if (link.getAttribute("data-view") === route) link.setAttribute("aria-current", "page");
+      // About is reachable from the rail and the top bar. The top-bar link is the one that is
+      // visible at every width (the rail item is hidden on phones), so it alone is announced
+      // as the current page; the rail copy is quieted in CSS.
+      var isCurrent = link.getAttribute("data-view") === route;
+      if (route === "about" && isCurrent && !link.classList.contains("about-link")) isCurrent = false;
+      if (isCurrent) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     }
-    if (route === "logs") safe(function () { renderRoute("logs"); });
+    if (route === "logs") safe(function () { renderRoute("logs", { force: true }); });
     else if (route === "pulse") {
       safe(function () { renderRoute("pulse"); });
       if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(function () { safe(drawAllSparks); });
@@ -1424,6 +1443,8 @@
     document.title = "mothlight";
     var note = byId("proc-note");
     if (note) procNoteText = note.textContent || "";
+    var totalCount = byId("count-total");
+    if (totalCount) totalCount.title = "All buffered lines, including debug and plain";
     initPause();
     initLogsControls();
     initSparkObserver();
