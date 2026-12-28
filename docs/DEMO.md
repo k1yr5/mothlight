@@ -44,9 +44,15 @@ anchored to the base time captured when the demo is created.
 **Host and mode.** The header shows `kestrel-vps`, mode `demo`, and the read-only indicator.
 The demo never reports "All quiet": `disk-high`, `sqlite-wal`, `sqlite-big` and the public-port
 observations (`port-open-22` and `port-open-5432` as notices, `port-open-80` and
-`port-open-443` as notes) fire on every snapshot. `log-errors` appears whenever the last
-5 minutes hold at least 5 error lines — always at the default 2 s interval, and on and off
-with the error bursts at a slower interval. `cpu-high` appears only while `node` sits at 96%
+`port-open-443` as notes) fire on every snapshot. `log-errors` follows the 5-minute error
+window at the default 2 s interval: the 12 backlog errors hold it at a notice (12–23 errors)
+through tick 10, then the two error bursts together push the window past 25 errors (peaking
+in the 40s), so it turns into a warn from tick 11 until the backlog and bursts age out of the
+window at tick 162. After that the light background error rate keeps `log-errors` at a notice
+(5–24 errors, around 10–12 on average) on every tick of a 20-minute run; it only drops out
+if a window happens to catch fewer than 5 background errors. At a slower interval such as
+60 s the two bursts sit 12 minutes apart, so each one produces a short notice streak (7–18
+errors) and the 25-error warn level is never reached. `cpu-high` appears only while `node` sits at 96%
 (ticks 9–11), because overall CPU peaks near 82% and never reaches 90%. `mem-high`,
 `swap-high`, `load-high` and `recent-boot` never fire. `disk-high` is a notice while `/var`
 is under 92% (ticks 0–255) and turns into a warn from tick 256, when `/var` rounds to 92%.
@@ -70,12 +76,14 @@ tick 357, which keeps the disk notice lit without ever pretending the disk is co
 The first snapshot carries a 40-line backlog with normal access traffic, 404s, a few 500
 and 502 responses, two upstream error bursts of three lines each, and JSON application
 lines. After that each tick adds 2–6 new lines, including at least one access line and one
-application line. Access lines are mostly 200, 204 and 304 with occasional 301
-redirects, 404 warnings and 500/502 errors. `nginx-error` reports
+application line. Access lines are mostly 200, 204 and 304 (about 58% / 11% / 15% of
+background traffic) with occasional 301 redirects (5%), 404 warnings (9%) and rare 500/502
+errors (1.5%). `nginx-error` reports
 `connect() failed (111: Connection refused) while connecting to upstream` bursts at ticks
 8–12 and 20–23. Application lines are JSON objects with `time`, `level`, `msg`, `reqId`
-and `ms` (12–180), including `sqlite busy, retrying (1)` warnings and
-`upstream timeout after 5000ms` errors.
+and `ms` (12–180): roughly half `info`, a quarter `debug`, the rest mostly `warn` (for
+example `sqlite busy, retrying (1)` and slow-query lines) with only about 2.5% `error`
+outside the bursts, so error lines cluster on the burst ticks instead of drowning them out.
 
 Line ids increase monotonically, levels are one of `info`, `warn`, `error` and `debug`, and
 each source's `lineCount`, `warnCount`, `errorCount` and `lastAt` reflect everything
@@ -145,8 +153,14 @@ two instances with the same options are still identical at tick 600. A 600-tick 
 60 s interval checks uptime (+60 s per tick), log lines spaced inside 60 s intervals, and the
 observation rules over time: no all-clear, `disk-high` a notice through tick 255 and a warn
 from tick 256, `cpu-high` only on ticks 9–11, `log-errors` following the 5-minute error
-window, exact insight counts per severity, and CPU, processes and log content that depend on
-the tick index rather than the interval. Two runtime integration checks drive `createMothlight`
+window (notice-only streaks around each burst, never warn at 60 s), exact insight counts per
+severity, and CPU, processes and log content that depend on the tick index rather than the
+interval. A 600-tick run at the default 2 s interval checks the error story and traffic mix:
+the backlog alone holds `log-errors` at a notice through tick 10, the bursts turn it into a
+warn from tick 11, steady-state background traffic (ticks 175–599) keeps it in the notice
+band with no warn ticks and at most a handful of absent ticks, app levels run
+info > debug > warn > error with errors under 6%, and 200/204/304 dominate access traffic
+while 500/502 stay rare outside the bursts. Two runtime integration checks drive `createMothlight`
 from `src/server.js` in demo mode through `tickNow()` without timers or sockets: the first
 confirms that a freshly built runtime reports `kestrel-vps` and that its first tick is tick 0
 with the 40-line backlog, and the second runs 14 ticks and asserts that the runtime's

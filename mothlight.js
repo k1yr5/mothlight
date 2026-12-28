@@ -2911,14 +2911,16 @@ function createDemo(options = {}) {
       return { ip, method: "POST", path: "/api/cart/items", status: 204, bytes: 0, ua };
     }
     const u = r();
-    if (u < 0.54) {
+    // Mostly healthy traffic: 200/204/304 dominate, 301 and 404 are occasional, and
+    // 500/502 stay rare (1.5%) so the bursts at ticks 8-12 and 20-23 stand out.
+    if (u < 0.58) {
       const route = pick(r, OK_PATHS);
       return { ip, method: "GET", path: route.path, status: 200, bytes: route.bytes, ua };
     }
-    if (u < 0.68) return { ip, method: "GET", path: pick(r, STATIC_PATHS), status: 304, bytes: 0, ua };
-    if (u < 0.78) return { ip, method: "POST", path: "/api/cart/items", status: 204, bytes: 0, ua };
-    if (u < 0.84) return { ip, method: "GET", path: pick(r, REDIRECT_PATHS), status: 301, bytes: 178, ua };
-    if (u < 0.94) return { ip, method: "GET", path: pick(r, NOT_FOUND_PATHS), status: 404, bytes: 162, ua };
+    if (u < 0.73) return { ip, method: "GET", path: pick(r, STATIC_PATHS), status: 304, bytes: 0, ua };
+    if (u < 0.85) return { ip, method: "POST", path: "/api/cart/items", status: 204, bytes: 0, ua };
+    if (u < 0.9) return { ip, method: "GET", path: pick(r, REDIRECT_PATHS), status: 301, bytes: 178, ua };
+    if (u < 0.985) return { ip, method: "GET", path: pick(r, NOT_FOUND_PATHS), status: 404, bytes: 162, ua };
     if (r() < 0.5) return { ip, method: "POST", path: "/api/checkout", status: 500, bytes: 178, ua };
     return { ip, method: "GET", path: pick(r, UPSTREAM_PATHS), status: 502, bytes: 157, ua };
   }
@@ -2926,10 +2928,13 @@ function createDemo(options = {}) {
   function pickApp(r, forcedLevel) {
     let level = forcedLevel;
     if (!level) {
+      // Background app errors are rare (2.5%): error spikes come from the burst ticks, so
+      // the 5-minute error count stays in the notice band between bursts instead of
+      // hovering at the warn threshold forever.
       const u = r();
-      if (u < 0.5) level = "info";
-      else if (u < 0.7) level = "debug";
-      else if (u < 0.88) level = "warn";
+      if (u < 0.55) level = "info";
+      else if (u < 0.8) level = "debug";
+      else if (u < 0.975) level = "warn";
       else level = "error";
     }
     let msg = pick(r, APP_MESSAGES[level]);

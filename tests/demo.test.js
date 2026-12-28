@@ -1032,7 +1032,8 @@ test("large interval (600 ticks at 60 s): uptime, log spacing and insight rules 
     assert.ok(system.cpu.usagePct < 90);
     assert.equal(ids.includes("cpu-high"), t >= 9 && t <= 11, "cpu-high at tick " + t);
 
-    // log-errors: follows the 5-minute window and never reaches the 25-error warn level here.
+    // log-errors: follows the 5-minute window and never reaches the 25-error warn level here,
+    // because at a 60 s interval the two bursts sit 12 minutes apart.
     const logErrors = insights.find((i) => i.id === "log-errors");
     if (errors5m >= 5) {
       assert.ok(logErrors, "log-errors present at tick " + t);
@@ -1040,9 +1041,11 @@ test("large interval (600 ticks at 60 s): uptime, log spacing and insight rules 
       assert.ok(logErrors.evidence.some((e) => e.startsWith("error lines in the last 5 minutes: ")));
       logErrorTicks += 1;
       if (t === 13) assert.ok(errors5m >= 15, "the tail of the first burst window has 15+ errors");
+      if (t === 11 || t === 13 || t === 22 || t === 24) assert.ok(errors5m >= 5, "the bursts raise log-errors at tick " + t);
     } else {
       assert.equal(logErrors, undefined, "log-errors absent at tick " + t);
       logErrorAbsentTicks += 1;
+      if (t === 6 || t === 8) assert.ok(errors5m < 5, "the quiet gaps between backlog and bursts stay below 5 errors (tick " + t + ")");
     }
 
     // port-open: non-web public ports are notices, 80/443 are notes; WAL is a notice, big table a note.
@@ -1075,7 +1078,7 @@ test("large interval (600 ticks at 60 s): uptime, log spacing and insight rules 
   assert.equal(prevId, totals["nginx-access"].lineCount + totals["nginx-error"].lineCount + totals.app.lineCount);
   assert.equal(totals["nginx-error"].lineCount, 6 + 2 * 9, "two backlog bursts plus two nginx-error lines on each of the nine burst ticks");
   assert.ok(maxErrors5m >= 5 && maxErrors5m < 25, `5-minute error count stays in the notice band (max ${maxErrors5m})`);
-  assert.ok(logErrorTicks >= 40, `log-errors appears across the run (${logErrorTicks} ticks)`);
+  assert.ok(logErrorTicks >= 15, `log-errors appears across the run (${logErrorTicks} ticks)`);
   assert.ok(logErrorAbsentTicks >= 500, "a 5-minute window at a 60 s interval mostly holds fewer than 5 errors");
   // Warn insights: only disk-high from tick 256 on (344 ticks). Notices: disk-high on ticks
   // 0-255, port-open-22, port-open-5432 and sqlite-wal every tick, cpu-high on ticks 9-11,
@@ -1084,6 +1087,111 @@ test("large interval (600 ticks at 60 s): uptime, log spacing and insight rules 
   assert.equal(insightCounts.notice, 256 + 600 * 3 + 3 + logErrorTicks, "notice insights add up");
   assert.equal(insightCounts.note, 600 * 3, "three note insights fire on every tick");
   assert.ok(insightCounts.warn > 0 && insightCounts.notice > 0 && insightCounts.note > 0, "all three severities occur over the run");
+});
+
+test("default 2 s interval: backlog and bursts drive log-errors to warn, background traffic settles into notices", () => {
+  const { evaluate } = require("../src/insights.js");
+  const intervalMs = 2000;
+  const seed = 0x51a7c0de;
+  const demo = createDemo({ intervalMs, seed, now: FIXED_NOW });
+  const windowMs = 5 * 60 * 1000;
+  const errorEvents = [];
+  const appLevels = { info: 0, debug: 0, warn: 0, error: 0 };
+  const statuses = {};
+  let appTotal = 0;
+  let accessTotal = 0;
+  let firstWarnTick = null;
+  let lastWarnTick = null;
+  let steadyNotice = 0;
+  let steadyAbsent = 0;
+  let steadyWarn = 0;
+  let maxSteady = 0;
+
+  for (let t = 0; t < 600; t++) {
+    const snap = collectSnapshot(demo);
+    const nowMs = FIXED_NOW + t * intervalMs;
+    for (const line of snap.logs.newLines) {
+      if (line.level === "error") errorEvents.push({ t: nowMs, source: line.source });
+      if (t === 0) continue;
+      if (line.source === "app") {
+        const obj = JSON.parse(line.text);
+        appLevels[obj.level] += 1;
+        appTotal += 1;
+      } else if (line.source === "nginx-access") {
+        const status = Number(line.text.match(/" (\d{3}) /)[1]);
+        statuses[status] = (statuses[status] || 0) + 1;
+        accessTotal += 1;
+      }
+    }
+    while (errorEvents.length && errorEvents[0].t < nowMs - windowMs) errorEvents.shift();
+    let errors5m = 0;
+    const bySource = new Map();
+    for (const ev of errorEvents) {
+      errors5m += 1;
+      bySource.set(ev.source, (bySource.get(ev.source) || 0) + 1);
+    }
+    let topErrorSource = null;
+    let topCount = 0;
+    for (const [src, n] of bySource) {
+      if (n > topCount) {
+        topCount = n;
+        topErrorSource = src;
+      }
+    }
+    const insights = evaluate({
+      system: snap.system,
+      network: snap.network,
+      processes: snap.processes,
+      logs: snap.logs,
+      dbs: snap.sqlite.dbs,
+      logStats: { errors5m, errorsPrev5m: 0, topErrorSource },
+      mode: "demo",
+      justStarted: t === 0,
+    });
+    const logErrors = insights.find((i) => i.id === "log-errors");
+    if (errors5m >= 25) {
+      if (firstWarnTick === null) firstWarnTick = t;
+      lastWarnTick = t;
+      assert.ok(logErrors, "log-errors present at warn tick " + t);
+      assert.equal(logErrors.severity, "warn", "log-errors is a warn at tick " + t);
+    } else if (errors5m >= 5) {
+      assert.ok(logErrors, "log-errors present at notice tick " + t);
+      assert.equal(logErrors.severity, "notice", "log-errors is a notice at tick " + t);
+    } else {
+      assert.equal(logErrors, undefined, "log-errors absent below 5 errors at tick " + t);
+    }
+
+    // Backlog alone (ticks 0-7) is a notice; the two bursts (ticks 8-12 and 20-23) push the
+    // 5-minute window over 25 errors, which keeps log-errors at warn well after the last burst.
+    if (t < 8) assert.ok(errors5m >= 12 && errors5m < 25, `backlog-only window at tick ${t} holds 12-24 errors (got ${errors5m})`);
+    if (t >= 11 && t <= 150) assert.ok(errors5m >= 25, `burst window keeps errors5m >= 25 at tick ${t} (got ${errors5m})`);
+    if (t >= 175) {
+      if (errors5m >= 25) steadyWarn += 1;
+      else if (errors5m >= 5) steadyNotice += 1;
+      else steadyAbsent += 1;
+      if (errors5m > maxSteady) maxSteady = errors5m;
+    }
+  }
+
+  // The warn arrives with the first burst and leaves once the bursts age out of the window.
+  assert.equal(firstWarnTick, 11, "log-errors turns warn on tick 11");
+  assert.ok(lastWarnTick >= 150 && lastWarnTick <= 175, `warn ends shortly after tick 150 (last warn tick ${lastWarnTick})`);
+  // Steady state (ticks 175-599): background errors keep log-errors in the notice band, never warn.
+  assert.equal(steadyWarn, 0, "background traffic never reaches the 25-error warn level after the bursts");
+  assert.ok(steadyNotice >= 400, `log-errors is a notice on at least 400 of 425 steady-state ticks (got ${steadyNotice})`);
+  assert.ok(steadyAbsent <= 10, `log-errors is absent on at most 10 steady-state ticks (got ${steadyAbsent})`);
+  assert.ok(maxSteady >= 5 && maxSteady < 25, `steady-state 5-minute errors stay in 5-24 (max ${maxSteady})`);
+
+  // Background traffic mix (ticks 1-599): mostly healthy, with occasional warns and rare errors.
+  assert.ok(appLevels.info > appLevels.debug && appLevels.debug > appLevels.warn && appLevels.warn > appLevels.error, "app level mix is info > debug > warn > error");
+  assert.ok(appLevels.error / appTotal >= 0.01 && appLevels.error / appTotal <= 0.06, `app errors are rare (${appLevels.error}/${appTotal})`);
+  assert.ok((appLevels.info + appLevels.debug) / appTotal >= 0.75, "app info + debug lines dominate");
+  const okish = (statuses[200] || 0) + (statuses[204] || 0) + (statuses[304] || 0);
+  const accessErrors = (statuses[500] || 0) + (statuses[502] || 0);
+  assert.ok(okish / accessTotal >= 0.78, `200/204/304 dominate access traffic (${okish}/${accessTotal})`);
+  assert.ok(accessErrors / accessTotal >= 0.005 && accessErrors / accessTotal <= 0.04, `500/502 are rare outside bursts (${accessErrors}/${accessTotal})`);
+  for (const status of [200, 204, 301, 304, 404, 500, 502]) assert.ok((statuses[status] || 0) > 0, `status ${status} occurs in background traffic`);
+  assert.ok((statuses[404] || 0) > accessErrors, "404 warnings outnumber 500/502 errors");
 });
 
 test("runtime integration: createMothlight in demo mode keeps every component on the same tick", async () => {
