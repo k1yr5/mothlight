@@ -104,7 +104,12 @@ read-only data access. If you change the defaults, keep these in mind:
   every tick.
 - **Container images / packages:** never bake a token into an image or unit file; pass it at run
   time through the environment. If you put `MOTHLIGHT_TOKEN` in a `.env` file next to
-  `docker-compose.yml`, keep it out of version control (`.gitignore` does not yet list `.env`).
+  `docker-compose.yml`, keep it out of version control: `.gitignore` ignores `.env` and `.env.*`,
+  so never force-add it, and keep the file out of backups and shared archives.
+- **Installer downloads:** `scripts/install.sh` fetches `mothlight.js` from GitHub over HTTPS
+  without a checksum or signature check. Save the script and read it before running it, set
+  `VERSION` to a release tag instead of `main`, and verify the downloaded bundle against the
+  release checksum (or run it from a checkout you trust).
 
 The full model — assets, actors, controls, non-goals and residual risks — is in
 [docs/THREAT-MODEL.md](THREAT-MODEL.md).

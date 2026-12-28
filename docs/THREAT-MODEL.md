@@ -210,31 +210,44 @@ mothlight 0.1.x is **not**:
 
 Reviewed `src/cli.js`, `src/server.js`, `src/collectors/processes.js`, `src/parse/processes.js`,
 `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js`, `src/collectors/sqlite.js`,
-`src/collectors/system.js`, `src/parse/system.js`, `src/insights.js`, `src/demo.js`,
-`src/ui/index.html`, `src/ui/app.js`, `src/ui/app.css`, `scripts/build.mjs`, `package.json`,
-`docs/SPEC.md`, `Dockerfile`, `docker-compose.yml`, `packaging/mothlight.service`,
-`scripts/install.sh`, `.github/workflows/ci.yml` and the live probe report. Checked: XSS in
-server-rendered HTML and in the client (log lines, process names, table names, error messages),
-open redirect on `?token=`, header injection via `Host` or the redirect target, token comparison
-timing, cookie flags, CSRF, method handling, path traversal, command injection in the process,
-system and log collectors, ReDoS in the process, system and log-line parsers (timed on
-adversarial 200–300 KB inputs), SQL identifier quoting and read-only enforcement, SSE and memory
-limits, CSP and related headers, cache headers, clickjacking, external references in CSS/HTML,
-and the container, unit-file and installer defaults. Concrete findings are recorded in the
-working notes (`security-findings.md`, kept outside the public repository); items are listed
-there until the fix lands on `main`.
+`src/collectors/system.js`, `src/parse/system.js`, `src/collectors/network.js`,
+`src/parse/sockets.js`, `src/insights.js`, `src/demo.js`, `src/ui/index.html`, `src/ui/icon.svg`,
+`src/ui/app.js`, `src/ui/app.css`, `scripts/build.mjs`, `package.json`, `docs/SPEC.md`,
+`Dockerfile`, `docker-compose.yml`, `.dockerignore`, `packaging/mothlight.service`,
+`scripts/install.sh`, `.github/workflows/ci.yml`, `.gitignore` and the live probe report. Checked:
+XSS in server-rendered HTML and in every dynamic UI path, open redirect on `?token=`, header
+injection via `Host` or the redirect target, token comparison timing, cookie flags, CSRF, method
+handling, path traversal, command injection in the process, system, network and log collectors,
+ReDoS in the process, system, socket and log-line parsers (timed on adversarial 200–350 KB inputs),
+SQL identifier quoting and read-only enforcement, SSE and memory limits, CSP and related headers,
+cache headers, clickjacking, external references in CSS/HTML, and the container, unit-file,
+installer and CI defaults.
+
+Live probes across `0989a52`–`6326259` covered the redirect variants (`/..//evil.example`,
+`/%2e%2e//evil.example`, `///evil.example`, `/\evil.example`, `/%5cevil.example`), a bogus `Host`
+header, 40 concurrent SSE clients, 401 page headers and cookie attributes, an 8 MB log burst,
+4 × 1 MB unterminated lines, default HTTP server timeouts, socket-parser timing inputs, and a
+`--demo` HTTP smoke pass (HTML/CSS/JS/SVG/API routes all carry CSP and `nosniff`; the served HTML
+has no inline script, inline style or event-handler attribute and only one external URL, the
+GitHub link with `rel="noopener noreferrer"`).
+
+Concrete findings are recorded in the working notes (`security-findings.md`, kept outside the
+public repository). F-01 (`3954433`), F-14/F-15 (`0ce9be7`) and F-19 (`594b2b8`) are fixed; the
+network collector landed at `90f58b9` (F-23 resolved); F-02…F-11, F-16…F-18 and F-20…F-22 remain
+open in the table below (F-12/F-13/F-18 are accepted operational notes).
 
 ### Review status
 
 | Area | Files | Status |
 | --- | --- | --- |
-| Core | `src/server.js`, `src/cli.js`, `scripts/build.mjs` | reviewed at `0ce9be7` (unchanged since `c290717`; F-01 fixed; F-02…F-11 open) |
-| Processes | `src/collectors/processes.js`, `src/parse/processes.js` | reviewed at `f127ace` (`tasklist /NH` fallback uses a fixed arg array, 1.5 s timeout, 4 MB cap, stderr ignored); F-18 info note on `PATH` lookup |
-| Logs | `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js` | reviewed at `0ce9be7`; F-14 / F-15 fixed (per-poll read capped at 1 MiB, bursts tail-read with dropped-byte count, unterminated lines capped at 64 KiB) |
-| SQLite | `src/collectors/sqlite.js` | reviewed at `aae1c9e`; F-16 / F-17 open (synchronous `COUNT(*)` around line 171 blocks the loop; write-capable fallback open at line 65 on runtimes without `readOnly`) |
-| System | `src/collectors/system.js`, `src/parse/system.js` | reviewed at `f127ace`; `df -kP` via `execFileSync` with fixed args, 1.5 s timeout, 1 MB cap; no findings beyond the info note on `df` resolved via `PATH` |
-| UI (shell) | `src/ui/index.html`, `src/ui/icon.svg` | reviewed at `f127ace`: one local deferred script, one local stylesheet, inline SVG only, no `style=` attributes, no `on*` handlers, no `javascript:`/`data:` URLs; only external URL is a navigational GitHub link with `rel="noopener noreferrer"` |
-| UI (dynamic) | `src/ui/app.js`, `src/ui/app.css` | `app.js` (1371 lines) reviewed statically at `31133d8`: all server strings via `textContent`/`createElement`, no `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`, no `eval`/`new Function`, no dynamic `href`/`src`, no `localStorage`/`document.cookie`, `EventSource("/api/stream")` carries no token, `JSON.parse` in try/catch. `app.css` reviewed at `62b6cfb`: no `@import`, no `url()`/`expression()`, no `javascript:`, only local system fonts and inline data-free rules. No findings. Live DOM check with hostile fixtures is still recommended for QA |
-| Insights / demo | `src/insights.js`, `src/demo.js` | reviewed at `0989a52`: `insights.js` is pure string formatting from collector values (UI renders it as text); `demo.js` uses no filesystem, process, network or SQLite APIs and touches no real host state |
-| Packaging | `Dockerfile`, `docker-compose.yml`, `packaging/mothlight.service`, `scripts/install.sh`, `.github/workflows/ci.yml` | reviewed at `0989a52` / `7f236c4`: token supplied at runtime via env (compose `.env`, root-owned env file in the unit comments), container runs as `node` with `read_only`, `cap_drop: ALL`, `no-new-privileges` and publishes on `127.0.0.1` only, unit has `NoNewPrivileges`, `ProtectSystem=strict`, `ReadOnlyPaths`, no `--token` on `ExecStart`, installer does not self-pipe curl into sh, CI sets `permissions: contents: read`. Open notes: F-19 (`.gitignore` does not ignore `.env`), F-20 (installer has no checksum and does not validate `VERSION`), F-21 (floating `node:24-alpine` and `@v4` action tags), F-22 (healthcheck token in `wget` arguments) |
-| Network | `src/collectors/network.js`, `src/parse/sockets.js` | not on `main` yet; when merged verify `ss`/`netstat` via fixed arg arrays with timeouts and caps (no shell), parser ReDoS bounds, and that failure messages stay plain text |
+| Core | `src/server.js`, `src/cli.js`, `scripts/build.mjs` | reviewed at `cba82b2`; `server.js` changed only for F-01 at `3954433`, `cli.js` unchanged since `f127ace`. F-01 fixed and re-verified live; F-02…F-11 open (token in banner/journal, DNS rebinding via unchecked `Host`, unbounded SSE clients/timeouts, cookie without `Secure`, token length timing, 401 inline style blocked by CSP, whitespace env host, server-side log text cap, extra headers, cookie-parser hygiene) |
+| Processes | `src/collectors/processes.js`, `src/parse/processes.js` | reviewed at `9683583`; `tasklist /NH` and PowerShell fallbacks use fixed arg arrays, 2.5 s / 1.5 s timeouts, 4 MB cap, stderr ignored; the tasklist row regex gained locale/apostrophe/N/A handling and runs only on local OS output; no findings beyond `PATH`-resolved binaries (F-18) |
+| Logs | `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js` | reviewed at `027a2df` / `6326259`; F-14 / F-15 fixed at `0ce9be7` and re-probed (1 MiB per-poll cap, 64 KB burst tail with dropped-byte count, 64 KiB unterminated-line cap). New nested-JSON flattening in `logline.js` recurses only on 4000-char-capped text and rejects docker wrappers; Apache error regexes are linear; no new findings |
+| SQLite | `src/collectors/sqlite.js` | reviewed at `b8c51f2`: name sort is plain code-unit order with path tiebreak; F-16 / F-17 open (synchronous `COUNT(*)` around line 172 blocks the loop; write-capable fallback around lines 61-68 on runtimes without `readOnly`) |
+| System | `src/collectors/system.js`, `src/parse/system.js` | reviewed at `f127ace` (unchanged since); `df -kP` via `execFileSync` with fixed args, 1.5 s timeout, 1 MB cap; no findings beyond the info note on `df` resolved via `PATH` |
+| Network | `src/collectors/network.js`, `src/parse/sockets.js` | reviewed at `90f58b9`: `ss`/`netstat` via `execFileSync` with fixed arg arrays, no shell, 1.5–2 s timeouts, 4 MB cap, stderr ignored, fixed `/proc/net/dev` path; pure parsers clamp ports to 0..65535 and coerce fields to strings/null; timing probes on 300–350 KB lines were ≤ 2 ms for `ss`/`/proc/net/dev` shapes and ~36 ms for 2000 netstat rows; no findings beyond `PATH`-resolved binaries (F-18) |
+| Insights | `src/insights.js` | reviewed at `62b6cfb` (unchanged since): pure, no I/O, bounded loops; titles, details and evidence built from process/database/table/mount/address strings stay plain strings and reach the DOM only through `textContent` and `dataset.id` (never HTML); no findings |
+| Demo | `src/demo.js` | reviewed at `0989a52`, updated at `1de645f`: no `require` calls, zero filesystem/process/socket/database/env access, seeded PRNG plus a base clock; tick bookkeeping and log mix changed only; no findings |
+| UI shell | `src/ui/index.html`, `src/ui/icon.svg` | reviewed at `2f61673` / `d1c31bf`: one local deferred script, one local stylesheet, inline SVG only (no `<script>` or external references in the icon), no `style=` attributes, no `on*` handlers, no `javascript:`/`data:` URLs, no `<iframe>`/`<object>`/`<embed>`, no external assets; only external URL is the navigational GitHub link with `rel="noopener noreferrer"` |
+| UI dynamic | `src/ui/app.js`, `src/ui/app.css` | `app.js` (1440 lines) reviewed at `31133d8` and re-checked at `25a0cf8`: all server strings via `textContent`/`createElement`, no `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`, no `eval`/`new Function`, no dynamic `href`/`src`, no `localStorage`/`document.cookie`, `EventSource("/api/stream")` carries no token, `JSON.parse` in try/catch — no findings. `app.css` (2905 lines) reviewed at `a00a719`: only `@media` and `@keyframes` at-rules, no `url()`, `@import`, `@font-face`, `expression()`, `behavior:`, CSS-escaped external load or external origin; static `content` strings only — no findings. Bundle rebuilt and `build.mjs --check` passes at `6326259` |
+| Packaging | `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `packaging/mothlight.service`, `scripts/install.sh`, `.github/workflows/ci.yml`, `.gitignore` | reviewed at `7f236c4` / `594b2b8` / `6326259`: Docker runs as unprivileged `node`, binds `0.0.0.0` explicitly with token from runtime env, copies only four files; compose publishes on `127.0.0.1`, requires `MOTHLIGHT_TOKEN`, runs `read_only`, `tmpfs /tmp`, `cap_drop: ALL`, `no-new-privileges`; `.dockerignore` excludes `.env`, logs and SQLite files; `.gitignore` now ignores `.env` and `.env.*` (F-19 fixed at `594b2b8`); systemd unit uses `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=read-only`, empty capability set, env-file guidance and no `--token` in `ExecStart`; CI has `permissions: contents: read` and no real secrets. Open: F-20 (installer downloads a mutable ref without checksum/signature and does not validate `VERSION`), F-21 (floating image/action tags), F-22 (healthcheck passes the token on `wget` argv) |
