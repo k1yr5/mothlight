@@ -710,9 +710,10 @@ function defaultExec(file, args, options) {
 }
 
 function createProcessCollector(opts = {}) {
-  const platform = opts.platform || process.platform;
-  const exec = typeof opts.exec === 'function' ? opts.exec : defaultExec;
-  const totalmem = opts.totalmem !== undefined ? opts.totalmem : os.totalmem;
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const platform = options.platform || process.platform;
+  const exec = typeof options.exec === 'function' ? options.exec : defaultExec;
+  const totalmem = options.totalmem !== undefined ? options.totalmem : os.totalmem;
 
   function collectUnix() {
     const stdout = exec('ps', UNIX_ARGS.slice(), {
@@ -780,10 +781,13 @@ function createProcessCollector(opts = {}) {
     if (!(totalBytes > 0)) return list;
     // Get-Process has no percentage columns; memory share of physical RAM is
     // derived here when the total is known. Rows without a CPU figure
-    // (tasklist fallback) still get memPct.
+    // (tasklist fallback) still get memPct. Snapshot percentages are capped at
+    // 100 so a report larger than totalmem can never produce an out-of-range
+    // value (SPEC §6: percentages are numbers 0..100).
     return list.map((p) => {
       const pct = (p.rssBytes / totalBytes) * 100;
-      return { ...p, memPct: Math.round(pct * 100) / 100 };
+      const bounded = Math.min(100, Math.max(0, pct));
+      return { ...p, memPct: Math.round(bounded * 100) / 100 };
     });
   }
 
@@ -932,6 +936,14 @@ function shortError(err, file) {
     message = message.split(file).join(base);
     const posix = file.split(path.sep).join("/");
     if (posix !== file) message = message.split(posix).join(base);
+    // Also drop any directory prefix that leads to this file, so no machine-specific
+    // directory survives in the message (native and posix spellings).
+    const dir = path.dirname(file);
+    if (dir && dir !== path.dirname(dir)) {
+      for (const prefix of new Set([dir + path.sep, dir.split(path.sep).join("/") + "/"])) {
+        message = message.split(prefix).join("");
+      }
+    }
   }
   message = message.replace(/\s+/g, " ").trim();
   if (!message) message = "Could not read database";
@@ -1058,8 +1070,10 @@ function normalizeFiles(files) {
   const resolved = [];
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   for (const entry of input) {
-    if (typeof entry !== "string" || entry.length === 0) continue;
-    const abs = path.resolve(entry);
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const abs = path.resolve(trimmed);
     const key = caseInsensitive ? abs.toLowerCase() : abs;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -1100,7 +1114,7 @@ function createSqliteCollector({ files = [] } = {}) {
   };
 }
 
-module.exports = { createSqliteCollector };
+module.exports = { createSqliteCollector, shortError, MAX_TABLES, MAX_ERROR_LENGTH };
 
 };
 
