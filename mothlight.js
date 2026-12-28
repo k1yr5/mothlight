@@ -1104,6 +1104,359 @@ module.exports = { createSqliteCollector };
 
 };
 
+__modules["collectors/system.js"] = function (module, exports, require) {
+'use strict';
+
+/**
+ * System collector (docs/SPEC.md §6 system, §7 system bullet).
+ *
+ *   const collector = createSystemCollector({ platform, ... });
+ *   collector.collect(prev) -> snapshot.system
+ *
+ * Every dependency is injectable so tests never touch the host OS:
+ *   platform    'linux' | 'darwin' | 'win32' | ...     (default process.platform)
+ *   cpus        () => os.cpus() shaped array           (default os.cpus)
+ *   totalmem    () => bytes                            (default os.totalmem)
+ *   freemem     () => bytes                            (default os.freemem)
+ *   loadavg     () => [l1, l5, l15]                    (default os.loadavg)
+ *   uptime      () => seconds                          (default os.uptime)
+ *   hostProc    procfs mount point                     (default '/proc')
+ *   thermalDir  thermal zone directory                 (default '/sys/class/thermal')
+ *   readFile    (path) => text | null                  (default fs.readFileSync utf8; errors -> null)
+ *   readdir     (path) => names[] | null               (default fs.readdirSync; errors -> null)
+ *   statfs      (path) => fs.statfsSync shaped object  (default fs.statfsSync)
+ *   execFn      (file, args, options) => stdout | null (default execFileSync with 1500 ms timeout; errors -> null)
+ *
+ * CPU usage comes from deltas of the per-core times between calls; the first
+ * call (and any core whose counters did not advance or whose model changed)
+ * uses busy/total since boot. Never throws: failing readers yield empty sections.
+ */
+
+const os = require('node:os');
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const { parseMeminfo, parseDf, parseThermal, zeroMem, round1, clampPct } = require('../parse/system.js');
+
+const DF_TIMEOUT_MS = 1500;
+const DF_MAX_BUFFER = 1024 * 1024;
+const THERMAL_DIR = '/sys/class/thermal';
+const DRIVE_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+const MEM_TOTAL_TOLERANCE = 0.05;
+
+function defaultReadFile(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function defaultReaddir(dir) {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+}
+
+function defaultStatfs(target) {
+  return fs.statfsSync(target);
+}
+
+function defaultExecFn(file, args, options) {
+  try {
+    return execFileSync(file, args, options);
+  } catch {
+    return null;
+  }
+}
+
+function attempt(fn, fallback) {
+  try {
+    const value = fn();
+    return value === undefined || value === null ? fallback : value;
+  } catch {
+    return fallback;
+  }
+}
+
+function toNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value === 'bigint') return Number(value);
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function emptyCpu() {
+  return { model: null, cores: 0, usagePct: 0, perCore: [] };
+}
+
+function emptySystem() {
+  return { cpu: emptyCpu(), mem: zeroMem(), load: null, uptimeSec: 0, disks: [], temps: [] };
+}
+
+/** Sum os.cpus()-style times into { idle, total }. iowait counts as idle. */
+function timesTotals(times) {
+  let idle = 0;
+  let total = 0;
+  if (!times || typeof times !== 'object') return { idle, total };
+  for (const key of Object.keys(times)) {
+    const n = Number(times[key]);
+    if (!Number.isFinite(n) || n <= 0) continue;
+    total += n;
+    if (key === 'idle' || key === 'iowait') idle += n;
+  }
+  return { idle, total };
+}
+
+/** Convert a statfsSync() result into a snapshot disk entry, or null. */
+function diskFromStatfs(mount, fsName, st) {
+  if (!st || typeof st !== 'object') return null;
+  const bsize = toNumber(st.bsize);
+  const blocks = toNumber(st.blocks);
+  if (!(bsize > 0) || !(blocks > 0)) return null;
+  const bfree = Math.min(Math.max(toNumber(st.bfree), 0), blocks);
+  const bavail = st.bavail === undefined ? bfree : Math.min(Math.max(toNumber(st.bavail), 0), blocks);
+  const totalBytes = Math.round(bsize * blocks);
+  const usedBytes = Math.round(Math.min(Math.max((blocks - bfree) * bsize, 0), totalBytes));
+  const availBytes = Math.round(Math.min(bavail * bsize, totalBytes));
+  const denom = usedBytes + availBytes;
+  const usedPct = denom > 0 ? clampPct((usedBytes / denom) * 100) : 0;
+  return { mount, fs: fsName, totalBytes, usedBytes, availBytes, usedPct };
+}
+
+function createSystemCollector(opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const platform = o.platform || process.platform;
+  const cpusFn = typeof o.cpus === 'function' ? o.cpus : os.cpus;
+  const totalmem = o.totalmem !== undefined ? o.totalmem : os.totalmem;
+  const freemem = o.freemem !== undefined ? o.freemem : os.freemem;
+  const loadavgFn = typeof o.loadavg === 'function' ? o.loadavg : os.loadavg;
+  const uptimeFn = o.uptime !== undefined ? o.uptime : os.uptime;
+  const readFile = typeof o.readFile === 'function' ? o.readFile : defaultReadFile;
+  const readdir = typeof o.readdir === 'function' ? o.readdir : defaultReaddir;
+  const statfs = typeof o.statfs === 'function' ? o.statfs : defaultStatfs;
+  const execFn = typeof o.execFn === 'function' ? o.execFn : defaultExecFn;
+  const procBase = String(o.hostProc === undefined || o.hostProc === null ? '/proc' : o.hostProc).replace(/[\\/]+$/, '');
+  const thermalDir =
+    String(o.thermalDir === undefined || o.thermalDir === null || o.thermalDir === '' ? THERMAL_DIR : o.thermalDir).replace(/[\\/]+$/, '') ||
+    THERMAL_DIR;
+
+  // Last observed per-core times: [{ model, speed, times }].
+  let lastCpus = null;
+
+  function readText(file) {
+    try {
+      const value = readFile(file);
+      return value === undefined || value === null ? null : value;
+    } catch {
+      return null;
+    }
+  }
+
+  // ---------- CPU ----------
+  function collectCpu() {
+    const raw = attempt(() => cpusFn(), null);
+    if (!Array.isArray(raw) || raw.length === 0) return emptyCpu();
+    const current = raw.map((item) => {
+      const core = item && typeof item === 'object' ? item : {};
+      return {
+        model: core.model === undefined ? null : core.model,
+        speed: core.speed === undefined ? null : core.speed,
+        times: core.times && typeof core.times === 'object' ? { ...core.times } : {},
+      };
+    });
+
+    const prev = Array.isArray(lastCpus) && lastCpus.length === current.length ? lastCpus : null;
+    const perCore = [];
+    let sumBusy = 0;
+    let sumTotal = 0;
+
+    for (let i = 0; i < current.length; i += 1) {
+      const now = current[i];
+      const nowTotals = timesTotals(now.times);
+      const before = prev && prev[i] && prev[i].model === now.model ? prev[i] : null;
+      let busy;
+      let total;
+      if (before) {
+        const old = timesTotals(before.times);
+        total = nowTotals.total - old.total;
+        busy = total - (nowTotals.idle - old.idle);
+        if (!(total > 0)) {
+          // Counters did not advance (or went backwards): since boot.
+          total = nowTotals.total;
+          busy = nowTotals.total - nowTotals.idle;
+        }
+      } else {
+        total = nowTotals.total;
+        busy = nowTotals.total - nowTotals.idle;
+      }
+      if (!(total > 0)) {
+        total = 0;
+        busy = 0;
+      } else {
+        busy = Math.min(Math.max(busy, 0), total);
+      }
+      sumBusy += busy;
+      sumTotal += total;
+      perCore.push(total > 0 ? clampPct((busy / total) * 100) : 0);
+    }
+
+    lastCpus = current.map((c) => ({ model: c.model, speed: c.speed, times: { ...c.times } }));
+
+    return {
+      model: current[0].model,
+      cores: current.length,
+      usagePct: sumTotal > 0 ? clampPct((sumBusy / sumTotal) * 100) : 0,
+      perCore,
+    };
+  }
+
+  // ---------- memory ----------
+  function collectMem() {
+    let totalBytes = Math.max(0, Math.round(toNumber(attempt(() => (typeof totalmem === 'function' ? totalmem() : totalmem), 0))));
+    let availableBytes = Math.max(0, Math.round(toNumber(attempt(() => (typeof freemem === 'function' ? freemem() : freemem), 0))));
+    let swapTotalBytes = 0;
+    let swapUsedBytes = 0;
+    let swapUsedPct = 0;
+
+    if (platform === 'linux') {
+      const info = parseMeminfo(readText(`${procBase}/meminfo`));
+      swapTotalBytes = info.swapTotalBytes;
+      swapUsedBytes = info.swapUsedBytes;
+      swapUsedPct = info.swapUsedPct;
+      const sameTotal = totalBytes > 0 && Math.abs(info.totalBytes - totalBytes) <= totalBytes * MEM_TOTAL_TOLERANCE;
+      if (info.totalBytes > 0 && (totalBytes <= 0 || sameTotal)) {
+        // Trust the kernel's own numbers (MemAvailable is more accurate than
+        // os.freemem) when they describe this machine.
+        totalBytes = info.totalBytes;
+        availableBytes = info.availableBytes;
+      }
+    }
+
+    availableBytes = Math.min(availableBytes, totalBytes);
+    const usedBytes = Math.max(0, totalBytes - availableBytes);
+    const usedPct = totalBytes > 0 ? clampPct((usedBytes / totalBytes) * 100) : 0;
+    if (swapTotalBytes > 0) {
+      swapTotalBytes = Math.max(0, Math.round(swapTotalBytes));
+      swapUsedBytes = Math.min(Math.max(0, Math.round(swapUsedBytes)), swapTotalBytes);
+      swapUsedPct = clampPct((swapUsedBytes / swapTotalBytes) * 100);
+    } else {
+      swapTotalBytes = 0;
+      swapUsedBytes = 0;
+      swapUsedPct = 0;
+    }
+
+    return {
+      totalBytes,
+      usedBytes,
+      availableBytes,
+      usedPct,
+      swapTotalBytes,
+      swapUsedBytes,
+      swapUsedPct,
+    };
+  }
+
+  // ---------- load / uptime ----------
+  function collectLoad() {
+    const raw = attempt(() => loadavgFn(), null);
+    if (!Array.isArray(raw) || raw.length < 3) return null;
+    const head = raw.slice(0, 3);
+    if (head.some((v) => typeof v === 'bigint' || v === null || v === undefined || v === '' || !Number.isFinite(Number(v)))) {
+      return null;
+    }
+    const vals = head.map((v) => Number(v));
+    if (platform === 'win32' && vals.every((n) => n === 0)) return null;
+    return vals;
+  }
+
+  function collectUptime() {
+    const raw = Number(attempt(() => (typeof uptimeFn === 'function' ? uptimeFn() : uptimeFn), 0));
+    if (!Number.isFinite(raw) || raw <= 0) return 0;
+    return Math.floor(raw);
+  }
+
+  // ---------- disks ----------
+  function collectWindowsDisks() {
+    const disks = [];
+    for (const letter of DRIVE_LETTERS) {
+      const mount = `${letter}:\\`;
+      const st = attempt(() => statfs(mount), null);
+      const disk = diskFromStatfs(mount, 'local', st);
+      if (disk) disks.push(disk);
+    }
+    return disks;
+  }
+
+  function collectUnixDisks() {
+    const stdout = attempt(
+      () =>
+        execFn('df', ['-kP'], {
+          timeout: DF_TIMEOUT_MS,
+          encoding: 'utf8',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          maxBuffer: DF_MAX_BUFFER,
+        }),
+      null
+    );
+    let parsed = [];
+    if (stdout !== null && stdout !== undefined && stdout !== '') {
+      parsed = attempt(() => parseDf(stdout), []);
+    }
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    const root = attempt(() => diskFromStatfs('/', 'statfs', statfs('/')), null);
+    return root ? [root] : [];
+  }
+
+  function collectDisks() {
+    if (platform === 'win32') return collectWindowsDisks();
+    return collectUnixDisks();
+  }
+
+  // ---------- temperatures ----------
+  function collectTemps() {
+    if (platform !== 'linux') return [];
+    const names = attempt(() => readdir(thermalDir), null);
+    if (!Array.isArray(names)) return [];
+    const zones = names
+      .filter((name) => typeof name === 'string' && name.startsWith('thermal_zone'))
+      .slice()
+      .sort();
+    const temps = [];
+    for (const label of zones) {
+      const raw = readText(`${thermalDir}/${label}/temp`);
+      if (raw === null || raw === undefined) continue;
+      const celsius = parseThermal(raw);
+      if (celsius === null) continue;
+      temps.push({ label, celsius: round1(celsius) });
+    }
+    return temps;
+  }
+
+  function collect() {
+    try {
+      return {
+        cpu: attempt(collectCpu, emptyCpu()),
+        mem: attempt(collectMem, zeroMem()),
+        load: attempt(collectLoad, null),
+        uptimeSec: attempt(collectUptime, 0),
+        disks: attempt(collectDisks, []),
+        temps: attempt(collectTemps, []),
+      };
+    } catch {
+      return emptySystem();
+    }
+  }
+
+  return { collect };
+}
+
+module.exports = { createSystemCollector };
+
+};
+
 __modules["parse/logline.js"] = function (module, exports, require) {
 "use strict";
 
@@ -1778,6 +2131,311 @@ module.exports = {
   parseWindowsProcesses,
   parseTasklist,
   processNameFromCommand,
+};
+
+};
+
+__modules["parse/system.js"] = function (module, exports, require) {
+'use strict';
+
+/**
+ * System parsers (docs/SPEC.md §6 system, §7 system bullet).
+ *
+ * Pure functions: fixture text in, snapshot-shaped values out. Nothing here
+ * touches the host OS. The collector in src/collectors/system.js feeds these
+ * from /proc, df, sysfs and os.* calls.
+ */
+
+const PROC_STAT_FIELDS = [
+  'user',
+  'nice',
+  'system',
+  'idle',
+  'iowait',
+  'irq',
+  'softirq',
+  'steal',
+  'guest',
+  'guestNice',
+];
+
+const MEMINFO_UNITS = {
+  b: 1,
+  kb: 1024,
+  kib: 1024,
+  mb: 1024 * 1024,
+  mib: 1024 * 1024,
+  gb: 1024 * 1024 * 1024,
+  gib: 1024 * 1024 * 1024,
+};
+
+function stripBom(text) {
+  let out = text;
+  while (out.length > 0 && out.charCodeAt(0) === 0xfeff) out = out.slice(1);
+  return out;
+}
+
+function toText(input) {
+  if (input == null) return '';
+  if (Buffer.isBuffer(input)) return stripBom(input.toString('utf8'));
+  return stripBom(String(input));
+}
+
+function round1(n) {
+  const r = Math.round(n * 10) / 10;
+  return r === 0 ? 0 : r;
+}
+
+function clampPct(n) {
+  if (!Number.isFinite(n)) return 0;
+  return round1(Math.min(100, Math.max(0, n)));
+}
+
+function zeroMem() {
+  return {
+    totalBytes: 0,
+    usedBytes: 0,
+    availableBytes: 0,
+    usedPct: 0,
+    swapTotalBytes: 0,
+    swapUsedBytes: 0,
+    swapUsedPct: 0,
+  };
+}
+
+/**
+ * Parse /proc/meminfo into the snapshot `mem` shape.
+ *
+ *   { totalBytes, usedBytes (= total - available), availableBytes, usedPct,
+ *     swapTotalBytes, swapUsedBytes, swapUsedPct }
+ *
+ * `MemAvailable` is preferred when present (kernels >= 3.14); otherwise
+ * available is approximated as MemFree + Buffers + Cached. Values are
+ * reported in kB by the kernel and converted to bytes here. Missing,
+ * malformed or empty input yields all zeros.
+ *
+ * @param {string|Buffer} text
+ * @returns {object}
+ */
+function parseMeminfo(text) {
+  const raw = toText(text);
+  const values = Object.create(null);
+  const present = Object.create(null);
+
+  if (raw) {
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const m = /^([A-Za-z0-9_()]+):\s*(\d+)(?:\s*([A-Za-z]+))?$/.exec(trimmed);
+      if (!m) continue;
+      const unit = (m[3] || 'kB').toLowerCase();
+      const mult = MEMINFO_UNITS[unit];
+      if (mult === undefined) continue;
+      const value = Number(m[2]);
+      if (!Number.isFinite(value)) continue;
+      const key = m[1].toLowerCase();
+      values[key] = value * mult;
+      present[key] = true;
+    }
+  }
+
+  const totalBytes = values.memtotal || 0;
+  let availableBytes = 0;
+  if (totalBytes > 0) {
+    if (present.memavailable) {
+      availableBytes = values.memavailable;
+    } else {
+      availableBytes = (values.memfree || 0) + (values.buffers || 0) + (values.cached || 0);
+    }
+    availableBytes = Math.min(Math.max(availableBytes, 0), totalBytes);
+  }
+  const usedBytes = Math.max(0, totalBytes - availableBytes);
+  const usedPct = totalBytes > 0 ? round1((usedBytes / totalBytes) * 100) : 0;
+
+  const swapTotalBytes = values.swaptotal || 0;
+  const swapFreeBytes = Math.min(Math.max(values.swapfree || 0, 0), swapTotalBytes);
+  const swapUsedBytes = Math.max(0, swapTotalBytes - swapFreeBytes);
+  const swapUsedPct = swapTotalBytes > 0 ? round1((swapUsedBytes / swapTotalBytes) * 100) : 0;
+
+  return {
+    totalBytes,
+    usedBytes,
+    availableBytes,
+    usedPct,
+    swapTotalBytes,
+    swapUsedBytes,
+    swapUsedPct,
+  };
+}
+
+/**
+ * Parse POSIX `df -kP` output:
+ *
+ *   Filesystem 1024-blocks Used Available Capacity Mounted on
+ *
+ * Filesystem names and mount points may contain spaces, so the capacity
+ * column (`NN%`) anchors the row: the four tokens before it are filesystem,
+ * total, used and available; everything after it is the mount point.
+ * Header lines, wrapped filesystem names and `df:` error lines are skipped.
+ *
+ * @param {string|Buffer} text
+ * @returns {Array<{mount: string, fs: string, totalBytes: number, usedBytes: number, availBytes: number, usedPct: number}>}
+ */
+function parseDf(text) {
+  const raw = toText(text);
+  if (!raw.trim()) return [];
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const tokens = trimmed.split(/\s+/);
+    let capIdx = -1;
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (/^\d+%$/.test(tokens[i])) {
+        capIdx = i;
+        break;
+      }
+    }
+    if (capIdx < 4) continue;
+    const fsTokens = tokens.slice(0, capIdx - 3);
+    const totalRaw = tokens[capIdx - 3];
+    const usedRaw = tokens[capIdx - 2];
+    const availRaw = tokens[capIdx - 1];
+    const mount = tokens.slice(capIdx + 1).join(' ');
+    if (fsTokens.length === 0 || !mount) continue;
+    if (!/^\d+$/.test(totalRaw) || !/^\d+$/.test(usedRaw) || !/^\d+$/.test(availRaw)) continue;
+    const pct = parseInt(tokens[capIdx], 10);
+    out.push({
+      mount,
+      fs: fsTokens.join(' '),
+      totalBytes: Number(totalRaw) * 1024,
+      usedBytes: Number(usedRaw) * 1024,
+      availBytes: Number(availRaw) * 1024,
+      usedPct: Math.min(100, Math.max(0, Number.isFinite(pct) ? pct : 0)),
+    });
+  }
+  return out;
+}
+
+/**
+ * Parse /proc/stat CPU time lines: the aggregate `cpu` row and each
+ * `cpuN` row. Times are USER_HZ ticks. Non-CPU rows (intr, ctxt, btime,
+ * processes, ...) are ignored.
+ *
+ * @param {string|Buffer} text
+ * @returns {{ total: object|null, cores: Array<object> }}
+ */
+function parseProcStat(text) {
+  const raw = toText(text);
+  const result = { total: null, cores: [] };
+  if (!raw.trim()) return result;
+  const cores = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const m = /^cpu(\d*)\s+(.+)$/.exec(line.trim());
+    if (!m) continue;
+    const nums = m[2].trim().split(/\s+/).map(Number);
+    if (nums.length < 4 || nums.some((n) => !Number.isFinite(n))) continue;
+    const entry = {};
+    for (let i = 0; i < PROC_STAT_FIELDS.length; i += 1) {
+      entry[PROC_STAT_FIELDS[i]] = i < nums.length ? nums[i] : 0;
+    }
+    if (m[1] === '') {
+      if (result.total === null) result.total = entry;
+    } else {
+      cores.push({ index: Number(m[1]), entry });
+    }
+  }
+  cores.sort((a, b) => a.index - b.index);
+  result.cores = cores.map((c) => c.entry);
+  return result;
+}
+
+/**
+ * Convert one thermal reading to degrees Celsius. Linux thermal zones report
+ * millidegrees (45000 -> 45); readings that already are in degrees (<= 1000
+ * in magnitude) pass through. Returns null for empty, non-numeric or
+ * non-finite input.
+ *
+ * @param {string|number|Buffer|null|undefined} value
+ * @returns {number|null}
+ */
+function readingToCelsius(value) {
+  let raw;
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    raw = value;
+  } else if (Buffer.isBuffer(value)) {
+    const s = value.toString('utf8').trim();
+    if (!s) return null;
+    raw = Number(s);
+  } else if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s) return null;
+    raw = Number(s);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(raw)) return null;
+  const celsius = Math.abs(raw) > 1000 ? raw / 1000 : raw;
+  return round1(celsius);
+}
+
+/**
+ * Parse thermal zone readings.
+ *
+ *  - A raw reading (string, Buffer or number, e.g. the contents of
+ *    /sys/class/thermal/thermal_zone0/temp) returns a single number|null.
+ *  - An array of entries returns [{ label, celsius }], dropping entries
+ *    whose reading is unusable. Entries may be shaped
+ *    { label, temp|value|text|raw|celsius } or [label, reading].
+ *
+ * @param {*} input
+ * @returns {number|null|Array<{label: string, celsius: number}>}
+ */
+function parseThermal(input) {
+  if (Array.isArray(input)) {
+    const out = [];
+    for (const item of input) {
+      if (item === null || item === undefined) continue;
+      let label = '';
+      let celsius = null;
+      if (Array.isArray(item)) {
+        label = item[0] === null || item[0] === undefined ? '' : String(item[0]);
+        celsius = readingToCelsius(item[1]);
+      } else if (typeof item === 'object' && !Buffer.isBuffer(item)) {
+        label = item.label === null || item.label === undefined ? '' : String(item.label);
+        if (item.temp !== undefined) celsius = readingToCelsius(item.temp);
+        else if (item.value !== undefined) celsius = readingToCelsius(item.value);
+        else if (item.text !== undefined) celsius = readingToCelsius(item.text);
+        else if (item.raw !== undefined) celsius = readingToCelsius(item.raw);
+        else if (item.celsius !== undefined && Number.isFinite(Number(item.celsius))) {
+          celsius = round1(Number(item.celsius));
+        }
+      }
+      if (celsius !== null) out.push({ label, celsius });
+    }
+    return out;
+  }
+  if (input && typeof input === 'object' && !Buffer.isBuffer(input)) {
+    if (input.temp !== undefined) return readingToCelsius(input.temp);
+    if (input.value !== undefined) return readingToCelsius(input.value);
+    if (input.text !== undefined) return readingToCelsius(input.text);
+    if (input.raw !== undefined) return readingToCelsius(input.raw);
+    if (input.celsius !== undefined) return readingToCelsius(input.celsius);
+    return null;
+  }
+  return readingToCelsius(input);
+}
+
+module.exports = {
+  parseMeminfo,
+  parseDf,
+  parseProcStat,
+  parseThermal,
+  zeroMem,
+  round1,
+  clampPct,
 };
 
 };
