@@ -522,9 +522,10 @@ test('--help / -h print all flags, an example and a security note, exit 0', { sk
     const r = await runCli([flag]);
     assert.equal(r.code, 0, `${flag} exit code`);
     const out = r.stdout;
-    for (const f of ['--port', '--host', '--token', '--demo', '--logs', '--db', '--interval', '--history', '--no-open', '--json', '--version', '--help']) {
+    for (const f of ['--port', '--host', '--token', '--demo', '--logs', '--db', '--interval', '--history', '--open', '--no-open', '--cookie-secure', '--json', '--version', '--help']) {
       assert.ok(out.includes(f), `${flag} output mentions ${f}`);
     }
+    assert.match(out, /MOTHLIGHT_COOKIE_SECURE=1/, `${flag} output mentions the cookie-secure env form`);
     assert.ok(/loopback|remote|security/i.test(out), `${flag} output has a security note`);
     assert.ok(/mothlight\.js\s+--demo|example/i.test(out), `${flag} output has examples`);
     // Regression: 25fefe4 fixed the help example env var (it used to read MothlightToken=, which is ignored).
@@ -1473,5 +1474,41 @@ test('--json --db lists user tables whose names merely begin with sqlite and hid
     assert.equal(d.tableCount, names.length, 'tableCount matches listed tables');
   } finally {
     rmDir(dir);
+  }
+});
+
+// Probed on the real bundle (3f3bb79, HEAD 2b4214b): the `?token=` exchange sets the strict cookie
+// without `Secure` by default so plain-HTTP loopback keeps working; `--cookie-secure` and
+// `MOTHLIGHT_COOKIE_SECURE=1` append `; Secure` to the same cookie on the 303, and the supplied
+// token is never echoed in the banner.
+test('cookie-secure: --cookie-secure and MOTHLIGHT_COOKIE_SECURE=1 append "; Secure" to the ml_token cookie, default omits it', { skip: SKIP_BUNDLE }, async () => {
+  const token = 'qa-cookie-secure-42';
+  const base = `ml_token=${token}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict`;
+  const cases = [
+    { label: 'default', args: [], env: {}, cookie: base },
+    { label: '--cookie-secure', args: ['--cookie-secure'], env: {}, cookie: `${base}; Secure` },
+    { label: 'MOTHLIGHT_COOKIE_SECURE=1', args: [], env: { MOTHLIGHT_COOKIE_SECURE: '1' }, cookie: `${base}; Secure` },
+    { label: 'MOTHLIGHT_COOKIE_SECURE=0', args: [], env: { MOTHLIGHT_COOKIE_SECURE: '0' }, cookie: base },
+  ];
+  for (const c of cases) {
+    const srv = await startServer(['--demo', '--no-open', '--port', '0', '--interval', '500', '--token', token, ...c.args], { env: c.env });
+    try {
+      const res = await get(srv.base, `/?token=${encodeURIComponent(token)}&view=pulse`);
+      assert.equal(res.status, 303, `${c.label}: token exchange is a 303`);
+      assert.equal(res.headers.get('location'), '/?view=pulse', `${c.label}: Location keeps other query params and drops the token`);
+      assert.equal(res.headers.get('set-cookie'), c.cookie, `${c.label}: Set-Cookie exact`);
+      assertSecurityHeaders(res, `${c.label} 303`);
+      assert.ok(!srv.stdout.includes(token), `${c.label}: supplied token is never echoed in the banner`);
+      assert.match(srv.stdout, /token required/i, `${c.label}: banner reminds that a token is required`);
+      const okRes = await get(srv.base, '/api/snapshot', { headers: { Cookie: `ml_token=${token}` } });
+      assert.equal(okRes.status, 200, `${c.label}: ml_token cookie authenticates`);
+      const snap = await okRes.json();
+      assert.equal(snap.meta.remote, true, `${c.label}: snapshot reports remote:true`);
+      const wrong = await get(srv.base, `/?token=${encodeURIComponent(token + 'x')}`);
+      assert.equal(wrong.status, 401, `${c.label}: wrong token stays 401`);
+      assert.equal(wrong.headers.get('set-cookie'), null, `${c.label}: wrong token sets no cookie`);
+    } finally {
+      await srv.stop();
+    }
   }
 });
