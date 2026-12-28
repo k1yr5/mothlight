@@ -653,6 +653,43 @@ test("parseLogLine: generic leading timestamp is extracted best effort", () => {
   assert.equal(garbage.at, null);
 });
 
+test("parseLogLine: leading logfmt timestamps and level fields", () => {
+  const raw = 'ts=2026-12-28T04:12:03.250Z level=error msg="upstream refused" status=502';
+  assert.deepEqual(parseLogLine(raw), { at: "2026-12-28T04:12:03.250Z", level: "error", text: raw });
+
+  const quoted = parseLogLine('time="2026-12-28 04:12:03" lvl=warn msg="slow query"');
+  assert.equal(quoted.at, "2026-12-28T04:12:03.000Z");
+  assert.equal(quoted.level, "warn");
+
+  const epoch = parseLogLine("ts=1798431123 msg=hello");
+  assert.equal(epoch.at, "2026-12-28T04:12:03.000Z");
+  assert.equal(epoch.level, "plain");
+
+  const explicit = parseLogLine('ts=2026-12-28T04:12:03Z level=info msg="error budget fine"');
+  assert.equal(explicit.level, "info");
+  const keyword = parseLogLine('@timestamp=2026-12-28T04:12:03Z msg="connection refused"');
+  assert.equal(keyword.level, "error");
+  const hint = parseLogLine('timestamp=2026-12-28T04:12:03.123456+00:00 msg="tick"', { hint: "debug" });
+  assert.equal(hint.at, "2026-12-28T04:12:03.123Z");
+  assert.equal(hint.level, "debug");
+  const numericLevel = parseLogLine("ts=1798431123 level=50 msg=boom");
+  assert.equal(numericLevel.level, "error");
+  const escaped = parseLogLine('ts="2026-12-28T04:12:03Z" msg="say \\"hi\\" now"');
+  assert.equal(escaped.at, "2026-12-28T04:12:03.000Z");
+  assert.equal(escaped.text, 'ts="2026-12-28T04:12:03Z" msg="say \\"hi\\" now"');
+
+  // Without a usable leading timestamp the line is not logfmt and keyword/hint rules apply.
+  const noTime = parseLogLine("level=warn msg=slow");
+  assert.equal(noTime.at, null);
+  assert.equal(noTime.level, "warn");
+  const badTime = parseLogLine("ts=not-a-date level=error msg=x");
+  assert.equal(badTime.at, null);
+  assert.equal(badTime.level, "error");
+  const notLeading = parseLogLine("INFO ts=2026-12-28T04:12:03Z msg=hello");
+  assert.equal(notLeading.at, null);
+  assert.equal(notLeading.level, "info");
+});
+
 test("parseLogLine: strips trailing CR/LF and handles empty or non-string input", () => {
   assert.deepEqual(parseLogLine("plain line\r\n"), { at: null, level: "plain", text: "plain line" });
   assert.deepEqual(parseLogLine("plain line\n\n"), { at: null, level: "plain", text: "plain line" });
@@ -1079,6 +1116,90 @@ test("collector: truncation (size shrank) resets the offset and pending buffer",
     r = col.collect();
     assert.deepEqual(r.newLines.map((l) => l.text), ["after truncate"]);
     assert.equal(r.newLines[0].id, 4);
+  });
+});
+
+test("collector: copytruncate that regrows past the old offset is detected as rotation", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "app.log");
+    fs.writeFileSync(file, "old one\nold two\n");
+    const col = createLogCollector({ files: [file] });
+    let r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["old one", "old two"]);
+
+    // Truncate in place and write more bytes than the old offset before the next poll.
+    const fresh = ["new line 1", "new line 2", "new line 3", "new line 4"];
+    fs.writeFileSync(file, fresh.join("\n") + "\n");
+    assert.ok(fs.statSync(file).size > Buffer.byteLength("old one\nold two\n"));
+    r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), fresh);
+    assert.deepEqual(r.newLines.map((l) => l.id), [3, 4, 5, 6]);
+    assert.equal(r.sources[0].lineCount, 6);
+    assert.equal(r.sources[0].path, file);
+  });
+});
+
+test("collector: copytruncate detection covers files larger than the fingerprint window", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "big.log");
+    const oldLines = Array.from({ length: 10 }, (_, i) => `old line ${i} with some padding text`);
+    fs.writeFileSync(file, oldLines.join("\n") + "\n");
+    const col = createLogCollector({ files: [file] });
+    let r = col.collect();
+    assert.equal(r.newLines.length, 10);
+    assert.ok(fs.statSync(file).size > 200);
+
+    const fresh = Array.from({ length: 12 }, (_, i) => `fresh ${i} with more padding text than before`);
+    fs.writeFileSync(file, fresh.join("\n") + "\n");
+    r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), fresh);
+    assert.deepEqual(r.newLines.map((l) => l.id), fresh.map((_, i) => 11 + i));
+    assert.equal(r.sources[0].lineCount, 22);
+
+    // Normal appends after the rewrite keep working incrementally.
+    fs.appendFileSync(file, "tail one\ntail two\n");
+    r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["tail one", "tail two"]);
+    assert.deepEqual(r.newLines.map((l) => l.id), [23, 24]);
+  });
+});
+
+test("collector: copytruncate drops a stale pending partial line and same-size rewrites re-read", () => {
+  withTmpDir((dir) => {
+    const file = path.join(dir, "same.log");
+    fs.writeFileSync(file, "aaaa\nbbbb\n");
+    const col = createLogCollector({ files: [file] });
+    let r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["aaaa", "bbbb"]);
+
+    // Same inode, same size, different bytes: still a new file.
+    fs.writeFileSync(file, "cccc\ndddd\n");
+    r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["cccc", "dddd"]);
+    assert.deepEqual(r.newLines.map((l) => l.id), [3, 4]);
+    assert.equal(r.sources[0].lineCount, 4);
+
+    // A partial line from the old file must not be glued onto the rewritten file.
+    fs.appendFileSync(file, "eeee\nstale partial");
+    r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["eeee"]);
+    fs.writeFileSync(file, "ffff\ngggg\nhhhh\niiii\n"); // longer than 20 bytes
+    r = col.collect();
+    assert.deepEqual(r.newLines.map((l) => l.text), ["ffff", "gggg", "hhhh", "iiii"]);
+    assert.deepEqual(r.newLines.map((l) => l.id), [6, 7, 8, 9]);
+
+    // A copytruncate onto a large fresh file still obeys the tail window and its line boundary.
+    const bulk = Array.from({ length: 3000 }, (_, i) => `bulk line ${String(i).padStart(4, "0")} padding padding`);
+    fs.writeFileSync(file, bulk.join("\n") + "\n");
+    assert.ok(fs.statSync(file).size > 65536);
+    r = col.collect();
+    assert.equal(r.newLines.length, 200);
+    assert.equal(r.newLines[0].text, "bulk line 2800 padding padding");
+    assert.equal(r.newLines[199].text, "bulk line 2999 padding padding");
+    assert.ok(r.newLines.every((l) => /^bulk line \d{4} padding padding$/.test(l.text)));
+    assert.equal(r.sources[0].lineCount, 9 + 200);
+    assert.deepEqual(r.newLines.map((l) => l.id)[0], 10);
+    assert.equal(r.newLines[199].id, 209);
   });
 });
 

@@ -403,6 +403,56 @@ function parseJsonObject(raw, hint) {
   return { at, text, level };
 }
 
+// Leading logfmt fields: ts=2026-12-28T04:12:03Z level=error msg="boom" (quoted values may hold spaces).
+const LOGFMT_START_RE = /^[A-Za-z_@][A-Za-z0-9_.\-@]*=/;
+const LOGFMT_FIELD_RE = /([A-Za-z_@][A-Za-z0-9_.\-@]*)=("(?:[^"\\]|\\.)*"?|\S*)/y;
+
+/**
+ * Read leading `key=value` fields from a logfmt line. Returns { at, level } when one of
+ * the time keys holds a usable timestamp, otherwise null so other parsers can try.
+ */
+function parseLogfmt(t) {
+  if (!LOGFMT_START_RE.test(t)) return null;
+  const fields = new Map();
+  let pos = 0;
+  while (pos < t.length) {
+    LOGFMT_FIELD_RE.lastIndex = pos;
+    const m = LOGFMT_FIELD_RE.exec(t);
+    if (!m) break;
+    let value = m[2];
+    if (value.length >= 2 && value.charCodeAt(0) === 34 && value.endsWith('"')) {
+      value = value.slice(1, -1).replace(/\\(["\\])/g, "$1").replace(/\\n/g, "\n").replace(/\\t/g, "\t");
+    }
+    const key = m[1].toLowerCase();
+    if (!fields.has(key)) fields.set(key, value);
+    pos = LOGFMT_FIELD_RE.lastIndex;
+    while (pos < t.length && /\s/.test(t[pos])) pos += 1;
+  }
+  if (fields.size === 0) return null;
+
+  let at = null;
+  for (const key of TIME_KEYS) {
+    if (!fields.has(key)) continue;
+    const parsed = toIso(fields.get(key));
+    if (parsed) {
+      at = parsed;
+      break;
+    }
+  }
+  if (!at) return null;
+
+  let level = null;
+  for (const key of LEVEL_KEYS) {
+    if (!fields.has(key)) continue;
+    const mapped = mapLevelToken(fields.get(key));
+    if (mapped) {
+      level = mapped;
+      break;
+    }
+  }
+  return { at, level };
+}
+
 function parseSyslog(t, hint, nowMs) {
   let pri = null;
   let body = t;
@@ -507,9 +557,15 @@ function parseLogLine(raw, options) {
           level = syslog.level;
           text = syslog.text;
         } else {
-          const lead = LEADING_ISO_RE.exec(t);
-          if (lead) at = toIso(lead[1].replace(",", "."));
-          level = detectLevel(t, hint);
+          const logfmt = parseLogfmt(t);
+          if (logfmt) {
+            at = logfmt.at;
+            level = logfmt.level || keywordLevel(t) || mapLevelToken(hint) || "plain";
+          } else {
+            const lead = LEADING_ISO_RE.exec(t);
+            if (lead) at = toIso(lead[1].replace(",", "."));
+            level = detectLevel(t, hint);
+          }
           text = t;
         }
       }

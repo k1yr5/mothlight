@@ -102,6 +102,8 @@ function capPending(buf, max) {
   return buf.subarray(0, end);
 }
 
+const FINGERPRINT_BYTES = 64;
+
 function createLogCollector(options = {}) {
   const opts = options || {};
   const files = normalizeFiles(opts.files);
@@ -124,6 +126,9 @@ function createLogCollector(options = {}) {
     // (even with a recycled inode number) is read as a fresh file, not from a stale offset.
     missed: false,
     pending: Buffer.alloc(0),
+    // Last FINGERPRINT_BYTES bytes before `offset`; lets the next poll notice a file that was
+    // truncated and regrown past its old offset between polls (copytruncate).
+    fingerprint: null,
     droppedBytes: 0,
     lineCount: 0,
     errorCount: 0,
@@ -152,90 +157,108 @@ function createLogCollector(options = {}) {
     const size = Number(st.size);
     const ino = st.ino;
     const first = !src.initialized;
-    const rotated = !first && (src.missed || size < src.offset || (src.ino !== null && ino !== src.ino));
+    let rotated = !first && (src.missed || size < src.offset || (src.ino !== null && ino !== src.ino));
 
-    let start;
-    let tailRead = first || rotated;
-    if (tailRead) {
-      // Initial sight or a new file at the same path: bound the read by the tail window.
-      start = Math.max(0, size - tailBytes);
-    } else if (size - src.offset > maxReadBytes) {
-      // A burst larger than one poll should read: skip the middle of the delta and keep
-      // only its tail, the same way a rotation onto a big file is handled.
-      const window = Math.min(tailBytes, maxReadBytes);
-      start = Math.max(src.offset, size - window);
-      src.droppedBytes += start - src.offset;
-      tailRead = true;
-    } else {
-      start = src.offset;
-    }
+    let fd;
+    try {
+      fd = fs.openSync(src.path, "r");
 
-    const length = Math.max(0, size - start);
-    let chunk = Buffer.alloc(0);
-    let startsOnLineBoundary = false;
-    if (length > 0) {
-      let fd;
-      try {
-        fd = fs.openSync(src.path, "r");
+      // A copytruncate followed by fast regrowth can leave the file at or past the old offset
+      // before the next poll. The bytes just before the offset must still be the ones read last.
+      if (!first && !rotated && src.offset > 0 && src.fingerprint) {
+        const fpStart = Math.max(0, src.offset - FINGERPRINT_BYTES);
+        const current = readRange(fd, fpStart, src.offset - fpStart);
+        if (!current.equals(src.fingerprint)) rotated = true;
+      }
+
+      let start;
+      let tailRead = first || rotated;
+      if (tailRead) {
+        // Initial sight or a new file at the same path: bound the read by the tail window.
+        start = Math.max(0, size - tailBytes);
+      } else if (size - src.offset > maxReadBytes) {
+        // A burst larger than one poll should read: skip the middle of the delta and keep
+        // only its tail, the same way a rotation onto a big file is handled.
+        const window = Math.min(tailBytes, maxReadBytes);
+        start = Math.max(src.offset, size - window);
+        src.droppedBytes += start - src.offset;
+        tailRead = true;
+      } else {
+        start = src.offset;
+      }
+
+      const length = Math.max(0, size - start);
+      let chunk = Buffer.alloc(0);
+      let startsOnLineBoundary = false;
+      if (length > 0) {
         if (tailRead && start > 0) {
           // The window may begin exactly after a newline; keep that first complete line.
           const prev = readRange(fd, start - 1, 1);
           startsOnLineBoundary = prev.length === 1 && prev[0] === 0x0a;
         }
         chunk = readRange(fd, start, length);
-      } finally {
-        if (fd !== undefined) {
-          try {
-            fs.closeSync(fd);
-          } catch {
-            /* ignore close errors */
-          }
+      }
+
+      // Remember the bytes ending at the new offset for the next poll's rotation check.
+      const nextOffset = start + chunk.length;
+      if (nextOffset > 0) {
+        const fpFrom = Math.max(0, nextOffset - FINGERPRINT_BYTES);
+        src.fingerprint = Buffer.from(readRange(fd, fpFrom, nextOffset - fpFrom));
+      } else {
+        src.fingerprint = Buffer.alloc(0);
+      }
+
+      let stream;
+      if (tailRead) {
+        stream = start > 0 && !startsOnLineBoundary ? dropPartialFirstLine(chunk) : chunk;
+      } else if (src.pending.length >= maxPendingBytes) {
+        // The partial line already holds its full share: discard bytes up to its newline.
+        const nl = chunk.indexOf(0x0a);
+        if (nl === -1) {
+          src.droppedBytes += chunk.length;
+          src.offset = start + chunk.length;
+          src.ino = ino;
+          src.initialized = true;
+          src.missed = false;
+          src.lastError = null;
+          return [];
+        }
+        src.droppedBytes += nl;
+        // Keep the newline so the retained head of the line is completed and emitted.
+        stream = Buffer.concat([src.pending, chunk.subarray(nl)]);
+      } else if (src.pending.length > 0) {
+        stream = Buffer.concat([src.pending, chunk]);
+      } else {
+        stream = chunk;
+      }
+
+      const { lines, rest } = decodeLines(stream);
+      if (rest.length > maxPendingBytes) {
+        const kept = capPending(rest, maxPendingBytes);
+        src.pending = Buffer.from(kept);
+        src.droppedBytes += rest.length - kept.length;
+      } else {
+        src.pending = rest.length > 0 ? Buffer.from(rest) : Buffer.alloc(0);
+      }
+      src.offset = start + chunk.length;
+      src.ino = ino;
+      src.initialized = true;
+      src.missed = false;
+      src.lastError = null;
+
+      if (first && lines.length > maxInitialLines) {
+        return lines.slice(lines.length - maxInitialLines);
+      }
+      return lines;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* ignore close errors */
         }
       }
     }
-
-    let stream;
-    if (tailRead) {
-      stream = start > 0 && !startsOnLineBoundary ? dropPartialFirstLine(chunk) : chunk;
-    } else if (src.pending.length >= maxPendingBytes) {
-      // The partial line already holds its full share: discard bytes up to its newline.
-      const nl = chunk.indexOf(0x0a);
-      if (nl === -1) {
-        src.droppedBytes += chunk.length;
-        src.offset = start + chunk.length;
-        src.ino = ino;
-        src.initialized = true;
-        src.missed = false;
-        src.lastError = null;
-        return [];
-      }
-      src.droppedBytes += nl;
-      // Keep the newline so the retained head of the line is completed and emitted.
-      stream = Buffer.concat([src.pending, chunk.subarray(nl)]);
-    } else if (src.pending.length > 0) {
-      stream = Buffer.concat([src.pending, chunk]);
-    } else {
-      stream = chunk;
-    }
-
-    const { lines, rest } = decodeLines(stream);
-    if (rest.length > maxPendingBytes) {
-      const kept = capPending(rest, maxPendingBytes);
-      src.pending = Buffer.from(kept);
-      src.droppedBytes += rest.length - kept.length;
-    } else {
-      src.pending = rest.length > 0 ? Buffer.from(rest) : Buffer.alloc(0);
-    }
-    src.offset = start + chunk.length;
-    src.ino = ino;
-    src.initialized = true;
-    src.missed = false;
-    src.lastError = null;
-
-    if (first && lines.length > maxInitialLines) {
-      return lines.slice(lines.length - maxInitialLines);
-    }
-    return lines;
   }
 
   function collect() {
