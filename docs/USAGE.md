@@ -118,7 +118,9 @@ node mothlight.js --help
 
 **Databases.** Only files you list with `--db` are inspected. Each is opened read-only, and mothlight never creates a file that does not exist. It reads the page size, page count and free-page count, lists the application tables (internal tables whose names start with `sqlite_` are skipped; up to 60 tables, in name order), and for each listed table reads the column count and `SELECT COUNT(*)`. The connection is closed straight away. A file that is missing, locked or unreadable is shown with `ok: false` and a short reason (the error text is capped and has directory paths reduced to the file name), and the rest keep working.
 
-**Everything else.** CPU, memory, swap, load, uptime, disks and temperatures; interfaces with receive/transmit rates; listening sockets and TCP connections; the top 15 processes by CPU. A collector that fails on your platform keeps its previous data and reports the error in the snapshot's `errors` list instead of crashing the server. Fields a platform cannot provide are `null` and are shown as "—".
+**Processes.** On Linux and macOS, mothlight asks `ps` for the top 15 processes by CPU with pid, parent pid, user, command, CPU and memory percentages, resident memory and elapsed time. If `ps` rejects the `-r` sort flag, the same columns are read without it; if it still fails, or the system has BusyBox's `ps`, a reduced column set is read instead. Those rows carry no CPU percentage and are ordered by resident memory, so you still get a useful list on minimal hosts. On Windows the PowerShell query is tried first, then `tasklist /NH` as a memory-ordered fallback.
+
+**Everything else.** CPU, memory, swap, load, uptime, disks and temperatures; interfaces with receive/transmit rates; listening sockets and TCP connections. A collector that fails on your platform keeps its previous data and reports the error in the snapshot's `errors` list instead of crashing the server. Fields a platform cannot provide are `null` and are shown as "—".
 
 ## Remote mode
 
@@ -226,7 +228,7 @@ mothlight needs no special privileges and never needs root to run.
 - **Processes:** `ps` shows the command lines of other users' processes on most systems; on hardened setups with `hidepid` you will only see your own. That is the system's rule, and mothlight reports what it is given.
 - **Nothing else:** no writing to disk, no outbound connections, no systemd or Docker socket access, no kernel modules, no extra capabilities.
 
-On Windows, processes come from PowerShell's `Get-Process`, listening sockets and connections from `netstat -ano`. CPU percentage per process may not be available there and is shown as "—".
+On Windows, processes come from PowerShell's `Get-Process`, with `tasklist /NH` as a memory-ordered fallback when PowerShell is unavailable or returns nothing usable; CPU percentage per process may not be available there and is shown as "—". Listening sockets and connections come from `netstat -ano`.
 
 ## systemd
 

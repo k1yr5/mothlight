@@ -28,7 +28,7 @@ No. mothlight makes no outbound network connections of any kind: no update check
 
 ### Which platforms does it support?
 
-Linux, macOS, Windows, and anything else that runs Node.js 22.5 or newer. Linux is the best-served: interface traffic comes from `/proc/net/dev`, listening sockets from `ss` (with `netstat -an` and then the kernel's `/proc/net` socket tables as fallbacks when `ss` is missing), temperatures from `/sys/class/thermal`, and the usual `/var/log` files are followed when no `--logs` is given. macOS works with best-effort network details. On Windows, processes come from PowerShell, sockets and connections from `netstat -ano`, and there are no default log files, so you pass `--logs` yourself. Fields a platform cannot provide show as "—" — load average on Windows, for instance — rather than a misleading zero.
+Linux, macOS, Windows, and anything else that runs Node.js 22.5 or newer. Linux is the best-served: interface traffic comes from `/proc/net/dev`, listening sockets from `ss` (with `netstat -an` and then the kernel's `/proc/net` socket tables as fallbacks when `ss` is missing), temperatures from `/sys/class/thermal`, and the usual `/var/log` files are followed when no `--logs` is given. macOS works with best-effort network details. On Windows, processes come from PowerShell (falling back to `tasklist` when PowerShell is unavailable or returns nothing usable), sockets and connections from `netstat -ano`, and there are no default log files, so you pass `--logs` yourself. On a minimal Linux system whose `ps` rejects the full column set, mothlight falls back to a plain `ps` listing and then to BusyBox's reduced columns, ordered by memory when CPU percentage is not available. Fields a platform cannot provide show as "—" — load average on Windows, for instance — rather than a misleading zero.
 
 ### Why Node.js 22.5 or newer?
 
@@ -40,7 +40,7 @@ No. One mothlight watches the machine it runs on, which keeps the model simple a
 
 ### How much memory and CPU does it use?
 
-The footprint of a small Node.js process, and what it keeps is bounded on purpose. The history ring holds at most `--history` samples of four series (150 by default). Process data is the top 15 processes. Log lines live in a bounded in-memory buffer. Sampling happens once per interval, every 2 seconds by default, and failed collectors keep their last good data instead of retrying harder. We would rather not quote a single megabyte figure, because it depends on your Node version and how much log traffic you have; watch the mothlight process itself if you are curious.
+The footprint of a small Node.js process, and what it keeps is bounded on purpose. As a rough guide, `node mothlight.js --demo` settled at about 67 MB of working set after ten seconds on Node 26 (Windows), and a short `--json` run is smaller still. Expect tens of megabytes, not single digits, and expect the figure to move with your Node version and how much log traffic you have. The history ring holds at most `--history` samples of four series (150 by default). Process data is the top 15 processes. Log lines live in a bounded in-memory buffer. Sampling happens once per interval, every 2 seconds by default, and failed collectors keep their last good data instead of retrying harder. If you want the number for your own host, watch the mothlight process itself.
 
 ### Is it safe to run --demo in front of people?
 
