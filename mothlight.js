@@ -145,7 +145,13 @@ function parseArgs(argv, env = process.env) {
     if (!/^\d+$/.test(s) || Number(s) > 65535) throw new UsageError(`MOTHLIGHT_PORT must be 0..65535, got "${env.MOTHLIGHT_PORT}".`);
     cfg.port = Number(s);
   }
-  if (env && env.MOTHLIGHT_HOST) cfg.host = String(env.MOTHLIGHT_HOST).trim();
+  if (env && env.MOTHLIGHT_HOST) {
+    // A blank or whitespace-only value keeps the loopback default instead of
+    // producing an empty host (which would look remote, mint a token, and
+    // print a URL with no address).
+    const envHost = String(env.MOTHLIGHT_HOST).trim();
+    if (envHost) cfg.host = envHost;
+  }
   if (env && env.MOTHLIGHT_TOKEN) cfg.token = String(env.MOTHLIGHT_TOKEN);
 
   const takeValue = (flag, i) => {
