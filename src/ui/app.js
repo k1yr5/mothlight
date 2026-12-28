@@ -30,7 +30,9 @@
   ].join("\n");
 
   // ---------- state ----------
-  var snapshot = null;
+  var snapshot = null; // latest snapshot on screen (frozen while paused)
+  var pendingSnapshot = null; // newest snapshot buffered while rendering is paused
+  var pendingSnapshotAt = 0;
   var snapReceivedAt = 0; // local clock when the snapshot arrived (immune to server/client clock skew)
   var logBuf = []; // { key, line }
   var seenIds = new Set(); // keys currently held in logBuf (kept in step with ring trims)
@@ -406,6 +408,14 @@
       pauseCutoffKey = null;
       frozenBuf = null;
       pendingNew = 0;
+      // Apply the newest buffered snapshot once, so every view jumps forward together.
+      // While paused, snapshot itself stays frozen: switching views never reveals newer data.
+      if (pendingSnapshot) {
+        snapshot = pendingSnapshot;
+        snapReceivedAt = pendingSnapshotAt || Date.now();
+        pendingSnapshot = null;
+        pendingSnapshotAt = 0;
+      }
     }
     updatePauseButton();
     if (!paused) safe(renderAll);
@@ -1414,9 +1424,14 @@
       return;
     }
     if (!data || typeof data !== "object") return;
+    if (paused) {
+      // Keep the latest snapshot for resume, but do not touch any rendered view yet.
+      pendingSnapshot = data;
+      pendingSnapshotAt = Date.now();
+      return;
+    }
     snapshot = data;
     snapReceivedAt = Date.now();
-    if (paused) return;
     safe(renderAll);
   }
   function scheduleReconnect() {
