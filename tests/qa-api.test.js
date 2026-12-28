@@ -985,11 +985,10 @@ test('SIGINT/SIGTERM shuts down cleanly with exit code 0 (TODO: verify heartbeat
 // Regression: SPEC §4 says an unknown flag or a missing value exits 2. Observed at 7539663:
 // `--logs --demo --json` consumes "--demo" as the log path, runs live and exits 0; `--db --demo`,
 // `--host --demo` and `--token --demo` do the same (the last two just flip remote/token handling).
-// The fix belongs in src/cli.js takeValue (reject option-looking values); unskip once it lands.
-const SKIP_FLAG_VALUE =
-  SKIP_BUNDLE ||
-  'TODO: src/cli.js accepts option-looking tokens (e.g. --demo) as values for --logs/--db/--host/--token; expected exit 2';
-test('flag-like values for value options are rejected as missing values (exit 2)', { skip: SKIP_FLAG_VALUE }, async () => {
+// Fixed in src/cli.js takeValue (reject option-looking values); test is active.
+// Fixed in src/cli.js takeValue: an option-looking token after --logs/--db/--host/--token/--port/
+// --interval/--history is reported as a missing value (inline `--flag=--value` still works).
+test('flag-like values for value options are rejected as missing values (exit 2)', { skip: SKIP_BUNDLE }, async () => {
   for (const args of [
     ['--logs', '--demo', '--json'],
     ['--db', '--demo', '--json'],

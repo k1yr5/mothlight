@@ -89,7 +89,7 @@ Examples
   node mothlight.js --logs /var/log/nginx/error.log,/var/log/nginx/access.log
   node mothlight.js --db /srv/app/data/shop.sqlite --port 8080
   ssh -L ${DEFAULT_PORT}:127.0.0.1:${DEFAULT_PORT} you@server    # then open http://127.0.0.1:${DEFAULT_PORT}
-  MothlightToken="$(openssl rand -hex 16)" node mothlight.js --host 0.0.0.0   # env, not argv
+  MOTHLIGHT_TOKEN="$(openssl rand -hex 16)" node mothlight.js --host 0.0.0.0   # env, not argv
 
 Security
   mothlight is read-only: it never writes to your logs or databases, opens SQLite
@@ -156,7 +156,14 @@ function parseArgs(argv, env = process.env) {
 
   const takeValue = (flag, i) => {
     if (i + 1 >= args.length) throw new UsageError(`${flag} needs a value.`);
-    return args[i + 1];
+    const value = args[i + 1];
+    // An option-looking token (e.g. `--logs --demo`) means the value is missing,
+    // not a path or address that happens to start with a dash. Values that really
+    // begin with `-` can be written inline: `--logs=--odd-name`.
+    if (typeof value === "string" && value.length > 1 && value.startsWith("-")) {
+      throw new UsageError(`${flag} needs a value.`);
+    }
+    return value;
   };
 
   for (let i = 0; i < args.length; i++) {
