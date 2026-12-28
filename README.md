@@ -82,28 +82,33 @@ mothlight keeps listening on the server's own loopback address; the tunnel carri
 If you would rather reach it directly, bind to a public address with a token:
 
 ```bash
-node mothlight.js --host 0.0.0.0 --token "$(openssl rand -hex 16)"
+TOKEN="$(openssl rand -hex 16)"
+node mothlight.js --host 0.0.0.0 --token "$TOKEN"
 ```
 
-Any non-loopback bind requires a token. If you don't pass `--token`, mothlight creates one and prints the full URL in its banner. The page itself is plain HTTP, so in remote mode put it behind a TLS reverse proxy or an SSH tunnel — [docs/USAGE.md](docs/USAGE.md) has an nginx example.
+Open `http://<server>:4280/?token=$TOKEN` once; the token is exchanged for a cookie and dropped from the address. Any non-loopback bind requires a token. If you leave `--token` out, mothlight creates one for you and prints the full URL once in its banner. A token you pass yourself is never printed. The page is plain HTTP, so in remote mode put it behind a TLS reverse proxy or an SSH tunnel — [docs/USAGE.md](docs/USAGE.md) has an nginx example.
 
 Packaging is included in the repository:
 
 - **systemd** — install the file where the unit expects it and enable the service (it listens on loopback, so reach it through the SSH tunnel above):
 
   ```bash
-  DEST=/opt/mothlight sh scripts/install.sh      # downloads mothlight.js into /opt/mothlight
+  sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mothlight
+  sudo DEST=/opt/mothlight sh scripts/install.sh   # downloads mothlight.js into /opt/mothlight
   sudo install -m 0644 packaging/mothlight.service /etc/systemd/system/mothlight.service
   sudo systemctl daemon-reload && sudo systemctl enable --now mothlight
   ```
 
-  The unit starts `/opt/mothlight/mothlight.js` as the unprivileged `mothlight` user with `--logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open`. Change the paths to match your server before enabling it; the comments at the top of the unit and [docs/USAGE.md](docs/USAGE.md#systemd) walk through it.
+  The unit starts `/opt/mothlight/mothlight.js` as the unprivileged `mothlight` user with `--logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite --no-open`. That user needs read access to whatever you watch (on Debian and Ubuntu, `sudo usermod -aG adm mothlight` covers nginx logs). Change the paths to match your server before enabling it; the comments at the top of the unit and [docs/USAGE.md](docs/USAGE.md#systemd) walk through the rest.
 
 - **Docker** — build the image or use Compose. The container binds `0.0.0.0`, so a token is always required; put it in `.env` as `MOTHLIGHT_TOKEN=...` (Compose refuses to start without it) and open `http://127.0.0.1:4280/?token=<your token>` once.
 
   ```bash
   docker build -t mothlight .
-  docker run --rm -p 127.0.0.1:4280:4280 -e MOTHLIGHT_TOKEN="$(openssl rand -hex 16)" mothlight
+  TOKEN="$(openssl rand -hex 16)"
+  docker run --rm -p 127.0.0.1:4280:4280 -e MOTHLIGHT_TOKEN="$TOKEN" mothlight
+  # open http://127.0.0.1:4280/?token=$TOKEN once
+  # without -e, mothlight generates a token and prints the URL in `docker logs`
   # or
   docker compose up -d --build
   ```

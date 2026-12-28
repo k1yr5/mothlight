@@ -126,16 +126,18 @@ Binding to any non-loopback address turns on the token requirement. If you don't
 
 ```bash
 node mothlight.js --host 0.0.0.0
-# local     http://127.0.0.1:4280?token=...   (shown with the token it created)
+# local     http://127.0.0.1:4280/?token=...   (shown with the token it created)
 ```
 
-To choose your own token, use a long random value without shell-special characters:
+The banner shows the loopback form of the URL; replace `127.0.0.1` with the server's address or tunnel port when you open it from another machine. To choose your own token, use a long random value without shell-special characters, and keep it in a variable so you still know it after the banner has scrolled by:
 
 ```bash
-node mothlight.js --host 0.0.0.0 --token "$(openssl rand -hex 16)"
+TOKEN="$(openssl rand -hex 16)"
+node mothlight.js --host 0.0.0.0 --token "$TOKEN"
+# then open http://<server>:4280/?token=$TOKEN once
 ```
 
-or keep it out of the process list with `MOTHLIGHT_TOKEN`. When a token is set, it is required even on loopback. A token you supply yourself is never echoed: the banner shows the plain URL and a reminder that a token is required. Only a token mothlight created for you is printed, once, so you can open the page.
+Or keep it out of the process list with `MOTHLIGHT_TOKEN`, exported in the shell or set in an environment file. When a token is set, it is required even on loopback. A token you supply yourself is never echoed: the banner shows the plain URL and a reminder that a token is required. Only a token mothlight created for you is printed, once, so you can open the page.
 
 How the token is accepted, once, when you open the page:
 
@@ -172,8 +174,11 @@ If you want a stable address such as `https://watch.example.com` with a real cer
 Run mothlight:
 
 ```bash
-MOTHLIGHT_TOKEN="$(openssl rand -hex 16)" node mothlight.js --no-open --host 127.0.0.1 --port 4280
+TOKEN="$(openssl rand -hex 16)"
+MOTHLIGHT_TOKEN="$TOKEN" node mothlight.js --no-open --host 127.0.0.1 --port 4280
 ```
+
+Replace `watch.example.com` in the snippets below with your own name, then open `https://watch.example.com/?token=$TOKEN` once.
 
 nginx:
 
@@ -228,8 +233,9 @@ The repository ships `packaging/mothlight.service` and a small installer, `scrip
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mothlight
 sudo install -d -m 0755 /opt/mothlight
 
-# 2. put the single file where the unit expects it (from a checkout)
-DEST=/opt/mothlight sh scripts/install.sh
+# 2. put the single file where the unit expects it
+#    /opt/mothlight was just created as root, so run the installer with sudo
+sudo DEST=/opt/mothlight sh scripts/install.sh
 #    ...or simply: sudo install -m 0644 mothlight.js /opt/mothlight/mothlight.js
 
 # 3. make sure the service user can read what you want to watch
@@ -244,7 +250,7 @@ sudo systemctl enable --now mothlight
 journalctl -u mothlight -n 20          # prints the local URL: http://127.0.0.1:4280
 ```
 
-`scripts/install.sh` is a plain POSIX shell script; run it from a checkout rather than piping it from `curl`. With no variables it installs `/usr/local/bin/mothlight` when that directory is writable, and otherwise leaves `./mothlight.js` in the current directory. `DEST=/opt/mothlight` puts it where the unit expects it, and `VERSION=v0.1.0` (or a branch name) chooses what is downloaded; the default is `main`.
+`scripts/install.sh` is a plain POSIX shell script; save it and read it rather than piping it from `curl`. With no variables it installs `/usr/local/bin/mothlight` when that directory is writable, and otherwise leaves `./mothlight.js` in the current directory. `DEST=/opt/mothlight` puts it where the unit expects it (prefix with `sudo` when the directory belongs to root), and `VERSION=v0.1.0` (or a branch name) chooses what is downloaded; the default is `main`.
 
 The shipped `ExecStart=` is:
 
@@ -273,7 +279,7 @@ The unit listens on loopback only (`127.0.0.1:4280`), so reach it with an SSH tu
   EnvironmentFile=/etc/mothlight/mothlight.env
   ```
 
-  with `/etc/mothlight/mothlight.env` owned by root, mode `0600`, containing `MOTHLIGHT_TOKEN=<long random secret>`. The banner in the journal will include the token URL unless you pass your own token; treat the journal accordingly.
+  with `/etc/mothlight/mothlight.env` owned by root, mode `0600`, containing `MOTHLIGHT_TOKEN=<long random secret>`. Because the token now comes from the environment, the banner in the journal shows only that a token is required, not the token itself. If you add `--host 0.0.0.0` without any token, mothlight generates one and writes the full URL to the journal once; treat the journal accordingly.
 - The comments in the unit explain what is deliberately left unset: `ProtectProc=` / `ProcSubset=` would hide other users' processes, and `MemoryDenyWriteExecute=` would stop Node.js from running.
 
 ## Docker
@@ -299,10 +305,11 @@ Compose has no default token: if `MOTHLIGHT_TOKEN` is missing, `docker compose u
 
 ```bash
 docker build -t mothlight .
+TOKEN="$(openssl rand -hex 16)"
 docker run --rm -p 127.0.0.1:4280:4280 \
-  -e MOTHLIGHT_TOKEN="$(openssl rand -hex 16)" \
+  -e MOTHLIGHT_TOKEN="$TOKEN" \
   mothlight
-# open http://127.0.0.1:4280/?token=<the token you passed>
+# open http://127.0.0.1:4280/?token=$TOKEN
 ```
 
 If you leave out `-e MOTHLIGHT_TOKEN`, the CLI creates a token at startup and prints the full URL in the container logs: `docker logs <container>`.
@@ -312,11 +319,13 @@ If you leave out `-e MOTHLIGHT_TOKEN`, the CLI creates a token at startup and pr
 The container sees host paths only through mounted directories, so mount them read-only and name them as they appear inside the container. Add `--logs` / `--db` flags after the image name, or uncomment the `volumes:` and `command:` blocks in `docker-compose.yml`:
 
 ```bash
+TOKEN="$(openssl rand -hex 16)"
 docker run --rm -p 127.0.0.1:4280:4280 \
-  -e MOTHLIGHT_TOKEN="$(openssl rand -hex 16)" \
+  -e MOTHLIGHT_TOKEN="$TOKEN" \
   -v /var/log/nginx:/host/logs/nginx:ro \
   -v /srv/app/data:/host/data:ro \
   mothlight --no-open --logs /host/logs/nginx/error.log,/host/logs/nginx/access.log --db /host/data/shop.sqlite,/host/data/sessions.sqlite
+# open http://127.0.0.1:4280/?token=$TOKEN
 ```
 
 Notes that apply to any container setup:

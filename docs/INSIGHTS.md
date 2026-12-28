@@ -95,7 +95,7 @@ The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are
 
 **Fires when:** mothlight has seen 5 or more error-level log lines in the last five minutes (`notice`) or 25 or more (`warn`). The evidence shows the count in the last five minutes, the count in the five minutes before that when there was one, and the source id with the most errors. Because mothlight follows files from their current end, only lines it has seen since starting count.
 
-**What it means:** something is failing repeatedly, and one of the files you asked mothlight to follow is where it is saying so. A steady trickle can be background noise; a jump usually is not. Because mothlight follows files from their current end, only lines it has seen since starting count.
+**What it means:** something is failing repeatedly, and one of the files you asked mothlight to follow is where it is saying so. A steady trickle can be background noise; a jump usually is not. Only lines from the last five minutes are counted, and the observation clears on its own once the burst falls out of the window.
 
 **What to do:** open the Logs tab, set the level filter to `error`, and read the newest lines. They usually name the failing component and often the reason. Fix that, then watch the count stop growing. If the errors were a brief burst that has already stopped, the observation clears on its own once the window passes.
 
