@@ -722,6 +722,306 @@ module.exports = { createLogCollector, defaultLogFiles, DEFAULT_LOG_FILES };
 
 };
 
+__modules["collectors/network.js"] = function (module, exports, require) {
+'use strict';
+
+/**
+ * Network collector (docs/SPEC.md §6 network, §7 network bullet).
+ *
+ *   const collector = createNetworkCollector({ platform, readFile, exec, interfaces, now });
+ *   collector.collect(prev) -> snapshot.network
+ *     { interfaces: [{ name, addresses: [{ family, address, internal }],
+ *                      rxBytes, txBytes, rxBps, txBps }],
+ *       ports: [{ proto, family, addr, port, public, process, pid }],
+ *       connections: { tcp, udp, established, total,
+ *                      top: [{ remoteAddr, remotePort, state, count }] } }
+ *
+ * Dependencies are injectable so tests never touch the host OS:
+ *   platform    process.platform by default
+ *   readFile    (path, encoding) -> string            (default fs.readFileSync)
+ *   exec        (file, args, options) -> stdout       (default child_process.execFileSync)
+ *   interfaces  () -> os.networkInterfaces() shape    (default os.networkInterfaces)
+ *   now         () -> epoch milliseconds              (default Date.now)
+ *
+ * Traffic totals come from /proc/net/dev on Linux and are merged per interface
+ * name with os.networkInterfaces(). Rates are delta bytes / delta wall seconds
+ * against the previous sample (taken from prev.at + prev.totalByIface when the
+ * caller supplies them, otherwise from the collector's own last sample); the
+ * first sample reports null rates.
+ *
+ * Sockets: Linux runs `ss -H -tulpn` (falling back to `netstat -an` when ss is
+ * unavailable) plus `ss -H -tn state established` for connections; other unix
+ * platforms use `netstat -an`; Windows uses `netstat -ano`.
+ *
+ * Nothing here throws: a failing command or unreadable file yields empty
+ * arrays, null byte counts and null connection counts.
+ */
+
+const os = require('node:os');
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const {
+  parseSs,
+  parseSsConnections,
+  parseNetstat,
+  parseProcNetDev,
+  finalizePorts,
+  summarizeConnections,
+  emptyConnections,
+} = require('../parse/sockets.js');
+
+const SS_ARGS = ['-H', '-tulpn'];
+const SS_ESTABLISHED_ARGS = ['-H', '-tn', 'state', 'established'];
+const NETSTAT_UNIX_ARGS = ['-an'];
+const NETSTAT_WINDOWS_ARGS = ['-ano'];
+const SS_TIMEOUT_MS = 1500;
+const NETSTAT_TIMEOUT_MS = 2000;
+const MAX_BUFFER = 4 * 1024 * 1024;
+const PROC_NET_DEV = '/proc/net/dev';
+
+function defaultExec(file, args, options) {
+  return execFileSync(file, args, options);
+}
+
+function defaultReadFile(file, encoding) {
+  return fs.readFileSync(file, encoding);
+}
+
+function execOptions(timeout) {
+  return {
+    timeout,
+    encoding: 'utf8',
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: MAX_BUFFER,
+  };
+}
+
+function toText(value) {
+  if (typeof value === 'string') return value;
+  if (Buffer.isBuffer(value)) return value.toString('utf8');
+  if (value == null) return '';
+  return String(value);
+}
+
+function normalizeFamily(family) {
+  if (family === 6 || family === '6') return 'ipv6';
+  const s = String(family == null ? '' : family).toLowerCase();
+  if (s === 'ipv6' || s === '6') return 'ipv6';
+  return 'ipv4';
+}
+
+function normalizeAddresses(list) {
+  const out = [];
+  if (!Array.isArray(list)) return out;
+  for (const a of list) {
+    if (!a || typeof a !== 'object') continue;
+    out.push({
+      family: normalizeFamily(a.family),
+      address: String(a.address == null ? '' : a.address),
+      internal: Boolean(a.internal),
+    });
+  }
+  return out;
+}
+
+function sanitizeConnections(summary) {
+  if (!summary || typeof summary !== 'object') return emptyConnections();
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const top = Array.isArray(summary.top)
+    ? summary.top
+        .filter((t) => t && typeof t === 'object')
+        .map((t) => ({
+          remoteAddr: String(t.remoteAddr == null ? '' : t.remoteAddr),
+          remotePort: Number.isInteger(t.remotePort) ? t.remotePort : null,
+          state: t.state == null ? null : String(t.state),
+          count: Number.isFinite(t.count) ? t.count : 0,
+        }))
+    : [];
+  return {
+    tcp: num(summary.tcp),
+    udp: num(summary.udp),
+    established: num(summary.established),
+    total: num(summary.total),
+    top,
+  };
+}
+
+function createNetworkCollector(opts = {}) {
+  const platform = opts.platform || process.platform;
+  const readFile = typeof opts.readFile === 'function' ? opts.readFile : defaultReadFile;
+  const exec = typeof opts.exec === 'function' ? opts.exec : defaultExec;
+  const interfaces =
+    typeof opts.interfaces === 'function' ? opts.interfaces : os.networkInterfaces;
+  const now = typeof opts.now === 'function' ? opts.now : Date.now;
+
+  // Last sample kept in the closure so rates still work when the server only
+  // passes back the previous snapshot.network (which has no bookkeeping keys).
+  let lastSample = null;
+
+  function execText(file, args, timeout) {
+    const out = exec(file, args, execOptions(timeout));
+    return toText(out);
+  }
+
+  function readProcNetDev() {
+    try {
+      return parseProcNetDev(toText(readFile(PROC_NET_DEV, 'utf8')));
+    } catch {
+      return null;
+    }
+  }
+
+  function collectInterfaces(nowMs, prev) {
+    let raw = {};
+    try {
+      raw = interfaces() || {};
+    } catch {
+      raw = {};
+    }
+
+    const dev = platform === 'linux' ? readProcNetDev() : null;
+    const base =
+      prev && typeof prev === 'object' && Number.isFinite(prev.at) && prev.totalByIface &&
+      typeof prev.totalByIface === 'object'
+        ? prev
+        : lastSample;
+    const dt = base && Number.isFinite(base.at) ? (nowMs - base.at) / 1000 : 0;
+
+    const list = [];
+    const seen = new Set();
+    const rawObj = raw && typeof raw === 'object' ? raw : {};
+
+    const addIface = (name) => {
+      if (seen.has(name)) return;
+      seen.add(name);
+      const stat = dev ? dev[name] : null;
+      let rxBytes = stat ? stat.rxBytes : null;
+      let txBytes = stat ? stat.txBytes : null;
+      if (!Number.isFinite(rxBytes)) rxBytes = null;
+      if (!Number.isFinite(txBytes)) txBytes = null;
+      let rxBps = null;
+      let txBps = null;
+      if (base && dt > 0 && rxBytes !== null && txBytes !== null) {
+        const prevStat = base.totalByIface && base.totalByIface[name];
+        const prx = prevStat ? prevStat.rxBytes : null;
+        const ptx = prevStat ? prevStat.txBytes : null;
+        if (Number.isFinite(prx) && Number.isFinite(ptx)) {
+          rxBps = Math.round(Math.max(0, rxBytes - prx) / dt);
+          txBps = Math.round(Math.max(0, txBytes - ptx) / dt);
+        }
+      }
+      list.push({
+        name,
+        addresses: normalizeAddresses(rawObj[name]),
+        rxBytes,
+        txBytes,
+        rxBps,
+        txBps,
+      });
+    };
+
+    for (const name of Object.keys(rawObj)) addIface(name);
+    if (dev) {
+      for (const name of Object.keys(dev)) addIface(name);
+    }
+
+    const totalByIface = {};
+    for (const iface of list) {
+      if (iface.rxBytes !== null && iface.txBytes !== null) {
+        totalByIface[iface.name] = { rxBytes: iface.rxBytes, txBytes: iface.txBytes };
+      }
+    }
+    return { interfaces: list, totalByIface };
+  }
+
+  function collectLinuxSockets() {
+    let ports = [];
+    let connections = emptyConnections();
+    let ssOk = false;
+    try {
+      ports = parseSs(execText('ss', SS_ARGS.slice(), SS_TIMEOUT_MS));
+      ssOk = true;
+    } catch {
+      ssOk = false;
+    }
+    if (ssOk) {
+      try {
+        const rows = parseSsConnections(execText('ss', SS_ESTABLISHED_ARGS.slice(), SS_TIMEOUT_MS));
+        connections = sanitizeConnections(summarizeConnections(rows));
+      } catch {
+        connections = emptyConnections();
+      }
+      return { ports, connections };
+    }
+    // Fallback: netstat -an (pid/process columns are usually unavailable
+    // without privileges; parseNetstat keeps them null when missing).
+    try {
+      const parsed = parseNetstat(execText('netstat', NETSTAT_UNIX_ARGS.slice(), NETSTAT_TIMEOUT_MS), {
+        platform: 'linux',
+      });
+      return { ports: parsed.ports, connections: sanitizeConnections(parsed.connections) };
+    } catch {
+      return { ports: [], connections: emptyConnections() };
+    }
+  }
+
+  function collectNetstatSockets() {
+    try {
+      const args = platform === 'win32' ? NETSTAT_WINDOWS_ARGS.slice() : NETSTAT_UNIX_ARGS.slice();
+      const parsed = parseNetstat(execText('netstat', args, NETSTAT_TIMEOUT_MS), { platform });
+      return { ports: parsed.ports, connections: sanitizeConnections(parsed.connections) };
+    } catch {
+      return { ports: [], connections: emptyConnections() };
+    }
+  }
+
+  function collect(prev) {
+    const result = { interfaces: [], ports: [], connections: emptyConnections() };
+
+    let nowMs;
+    try {
+      nowMs = Number(now());
+    } catch {
+      nowMs = NaN;
+    }
+    if (!Number.isFinite(nowMs)) nowMs = Date.now();
+
+    try {
+      const ifaceResult = collectInterfaces(nowMs, prev);
+      result.interfaces = ifaceResult.interfaces;
+      lastSample = { at: nowMs, totalByIface: ifaceResult.totalByIface };
+    } catch {
+      result.interfaces = [];
+    }
+
+    try {
+      const sockResult = platform === 'linux' ? collectLinuxSockets() : collectNetstatSockets();
+      result.ports = finalizePorts(sockResult.ports);
+      result.connections = sanitizeConnections(sockResult.connections);
+    } catch {
+      result.ports = [];
+      result.connections = emptyConnections();
+    }
+
+    return result;
+  }
+
+  return { collect };
+}
+
+module.exports = {
+  createNetworkCollector,
+  SS_ARGS,
+  SS_ESTABLISHED_ARGS,
+  NETSTAT_UNIX_ARGS,
+  NETSTAT_WINDOWS_ARGS,
+  SS_TIMEOUT_MS,
+  NETSTAT_TIMEOUT_MS,
+};
+
+};
+
 __modules["collectors/processes.js"] = function (module, exports, require) {
 'use strict';
 
@@ -3668,6 +3968,557 @@ module.exports = {
   parseWindowsProcesses,
   parseTasklist,
   processNameFromCommand,
+};
+
+};
+
+__modules["parse/sockets.js"] = function (module, exports, require) {
+'use strict';
+
+/**
+ * Socket parsers (docs/SPEC.md §6 network, §7 network bullet).
+ *
+ * Pure functions: text in, structured data out, no OS access.
+ *
+ *   parseSs(text)                    -> listening ports from `ss -H -tulpn`
+ *   parseSsConnections(text)         -> rows from `ss -H -tn state established`
+ *   parseNetstat(text, { platform }) -> { ports, connections } from
+ *                                       `netstat -ano` (win32) or unix `netstat -an`
+ *   parseProcNetDev(text)            -> { [iface]: { rxBytes, txBytes } }
+ *   isPublicAddr(addr)               -> boolean
+ *   splitAddrPort(str)               -> { addr, port }
+ *   finalizePorts(ports)             -> deduped, sorted copy (port asc, addr asc)
+ *   summarizeConnections(rows)       -> { tcp, udp, established, total, top }
+ *   emptyConnections()               -> all-null summary
+ *
+ * Port object: { proto: "tcp"|"udp", family: "ipv4"|"ipv6", addr, port,
+ *                public, process, pid }
+ * Connection summary: { tcp, udp, established, total,
+ *                       top: [{ remoteAddr, remotePort, state, count }] }
+ */
+
+const TOP_REMOTES = 6;
+
+const TCP_STATES = new Set([
+  'ESTABLISHED', 'ESTAB', 'TIME_WAIT', 'CLOSE_WAIT', 'SYN_SENT', 'SYN_RECV',
+  'FIN_WAIT1', 'FIN_WAIT2', 'LAST_ACK', 'CLOSING', 'CLOSED', 'LISTEN',
+  'LISTENING', 'BOUND', 'IDLE', 'UNKNOWN',
+]);
+const UDP_STATES = new Set(['UNCONN', 'ESTABLISHED', 'ESTAB', 'CLOSE', 'LISTEN']);
+
+function emptyConnections() {
+  return { tcp: null, udp: null, established: null, total: null, top: [] };
+}
+
+/**
+ * Strip an IPv6 zone index (`%eth0`, `%lo`) and surrounding brackets.
+ */
+function normalizeAddr(addr) {
+  let s = String(addr == null ? '' : addr).trim();
+  if (s.startsWith('[')) {
+    const close = s.indexOf(']');
+    if (close !== -1) s = s.slice(1, close) + s.slice(close + 1);
+  }
+  const zone = s.indexOf('%');
+  if (zone !== -1) s = s.slice(0, zone);
+  return s;
+}
+
+function isWildcardAddr(addr) {
+  const a = normalizeAddr(addr).toLowerCase();
+  return (
+    a === '' || a === '*' || a === '0.0.0.0' || a === '::' ||
+    a === '0:0:0:0:0:0:0:0' || a === '::0' || a === '0.0.0.0.0'
+  );
+}
+
+/**
+ * True when a listening address is reachable from outside the loopback
+ * interface. Wildcards (0.0.0.0, *, ::) and every non-loopback address are
+ * public; 127.*, ::1, ::ffff:127.* and localhost are not.
+ */
+function isPublicAddr(addr) {
+  const raw = normalizeAddr(addr);
+  if (raw === '') return false;
+  const a = raw.toLowerCase();
+  if (a === 'localhost' || a === 'ip6-localhost' || a === 'ip6-loopback') return false;
+  if (isWildcardAddr(a)) return true;
+  if (a.startsWith('::ffff:')) {
+    const mapped = a.slice(7);
+    if (mapped.startsWith('127.') || mapped === '7f00:1') return false;
+    return true;
+  }
+  if (a === '::1' || a === '0:0:0:0:0:0:0:1' || a === '::0.0.0.1') return false;
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(a)) return false;
+  return true;
+}
+
+/**
+ * Split "addr:port" into { addr, port }. Handles [v6]:port, bare IPv6,
+ * wildcard "*:443", "*:*" (port null), zone ids (%eth0), the unix netstat
+ * ":::22" form and the BSD/macOS dotted "127.0.0.1.631" / "*.22" / "*.*" form.
+ * port is a number 0..65535 or null when absent / "*".
+ */
+function splitAddrPort(str) {
+  const s = String(str == null ? '' : str).trim();
+  if (s === '') return { addr: '', port: null };
+
+  let host = s;
+  let portStr = null;
+
+  if (s.startsWith('[')) {
+    const close = s.indexOf(']');
+    if (close !== -1) {
+      host = s.slice(1, close);
+      const rest = s.slice(close + 1);
+      if (rest.startsWith(':')) portStr = rest.slice(1);
+    }
+  } else if (s.includes('.') && s.lastIndexOf('.') > s.lastIndexOf(':')) {
+    // "addr.port" unix netstat flavour: 127.0.0.1.631, ::1.631,
+    // fe80::1%en0.5353, *.22, *.* (port null).
+    const dot = s.lastIndexOf('.');
+    const tail = s.slice(dot + 1);
+    if (tail === '*' || /^\d+$/.test(tail)) {
+      host = s.slice(0, dot);
+      portStr = tail === '*' ? null : tail;
+    }
+  } else {
+    const first = s.indexOf(':');
+    const last = s.lastIndexOf(':');
+    if (first === -1) {
+      host = s;
+    } else if (first === last) {
+      host = s.slice(0, first);
+      portStr = s.slice(first + 1);
+    } else {
+      // Several colons: either "[v6]without brackets:port" (netstat ":::80")
+      // or a bare IPv6 address. Treat the tail as a port only when the head
+      // is a plausible IPv6 prefix containing "::".
+      const tail = s.slice(last + 1);
+      const head = s.slice(0, last);
+      const tailOk = /^\d+$/.test(tail) || tail === '*';
+      if (tailOk && head.includes('::') && /^[0-9a-fA-F:.*]+$/.test(head)) {
+        host = head;
+        portStr = tail === '*' ? null : tail;
+      } else {
+        host = s;
+        portStr = null;
+      }
+    }
+  }
+
+  let port = null;
+  if (portStr !== null && /^\d+$/.test(portStr)) {
+    const n = Number(portStr);
+    if (n >= 0 && n <= 65535) port = n;
+  }
+  host = normalizeAddr(host);
+  return { addr: host, port };
+}
+
+function familyOf(protoFamily, addr) {
+  if (protoFamily === 'ipv6') return 'ipv6';
+  return String(addr || '').includes(':') ? 'ipv6' : 'ipv4';
+}
+
+function normalizeProto(netid) {
+  const low = String(netid || '').toLowerCase();
+  if (low.startsWith('tcp')) return 'tcp';
+  if (low.startsWith('udp')) return 'udp';
+  return null;
+}
+
+/**
+ * Parse every data row of `ss -H -tulpn` / `ss -H -tn state established`.
+ * Returns raw rows (not filtered to listeners).
+ */
+function parseSsRows(text) {
+  const rows = [];
+  if (typeof text !== 'string' || text === '') return rows;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Netid State Recv-Q Send-Q Local Peer [Process]
+    const m = /^(\S+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
+    if (!m) continue;
+    const netid = m[1].toLowerCase();
+    const proto = normalizeProto(netid);
+    if (!proto) continue; // header ("Netid ...") or non tcp/udp (raw, packet, ...)
+    if (!/^(tcp|udp)6?$/.test(netid)) continue;
+
+    // Anything after the peer column is the process field; names could
+    // contain spaces, so keep the whole tail.
+    const state = m[2].toUpperCase();
+    const local = splitAddrPort(m[5]);
+    const peer = splitAddrPort(m[6]);
+    const procField = m[7] || '';
+    let process = null;
+    let pid = null;
+    const pm = /\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*pid=(\d+)/.exec(procField);
+    if (pm) {
+      process = pm[1].replace(/\\"/g, '"');
+      pid = Number(pm[2]);
+      if (!Number.isFinite(pid)) pid = null;
+    }
+    const family = netid.endsWith('6') || local.addr.includes(':') ? 'ipv6' : 'ipv4';
+    rows.push({
+      proto,
+      family,
+      state,
+      localAddr: local.addr,
+      localPort: local.port,
+      remoteAddr: peer.addr,
+      remotePort: peer.port,
+      process,
+      pid,
+    });
+  }
+  return rows;
+}
+
+function isListeningState(proto, state) {
+  const s = String(state || '').toUpperCase();
+  if (proto === 'tcp') return s === 'LISTEN';
+  if (proto === 'udp') return s === 'UNCONN' || s === '';
+  return false;
+}
+
+/**
+ * Dedupe by proto+family+addr+port (first wins) and sort by port asc, then
+ * addr asc, then proto, then family.
+ */
+function finalizePorts(ports) {
+  const seen = new Set();
+  const out = [];
+  for (const p of Array.isArray(ports) ? ports : []) {
+    if (!p || typeof p !== 'object') continue;
+    if (p.proto !== 'tcp' && p.proto !== 'udp') continue;
+    if (!Number.isInteger(p.port) || p.port < 0 || p.port > 65535) continue;
+    const addr = normalizeAddr(p.addr);
+    const family = p.family === 'ipv6' || p.family === 'ipv4' ? p.family : familyOf('', addr);
+    const key = `${p.proto}|${family}|${addr}|${p.port}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      proto: p.proto,
+      family,
+      addr,
+      port: p.port,
+      public: typeof p.public === 'boolean' ? p.public : isPublicAddr(addr),
+      process: p.process == null ? null : String(p.process),
+      pid: Number.isInteger(p.pid) ? p.pid : null,
+    });
+  }
+  out.sort((a, b) => {
+    if (a.port !== b.port) return a.port - b.port;
+    if (a.addr !== b.addr) return a.addr < b.addr ? -1 : 1;
+    if (a.proto !== b.proto) return a.proto < b.proto ? -1 : 1;
+    return a.family < b.family ? -1 : a.family > b.family ? 1 : 0;
+  });
+  return out;
+}
+
+/**
+ * Listening sockets from `ss -H -tulpn` (tcp LISTEN, udp UNCONN).
+ * Returns the deduped, sorted port list.
+ */
+function parseSs(text) {
+  const ports = [];
+  for (const row of parseSsRows(text)) {
+    if (!isListeningState(row.proto, row.state)) continue;
+    if (row.localPort === null) continue;
+    ports.push({
+      proto: row.proto,
+      family: row.family,
+      addr: row.localAddr,
+      port: row.localPort,
+      public: isPublicAddr(row.localAddr),
+      process: row.process,
+      pid: row.pid,
+    });
+  }
+  return finalizePorts(ports);
+}
+
+/**
+ * Connection rows from `ss -H -tn state established` (every row already has
+ * a remote peer).
+ */
+function parseSsConnections(text) {
+  return parseSsRows(text).filter((r) => r.remoteAddr !== '' || r.remotePort !== null);
+}
+
+function isWildcardEndpoint(addr, port) {
+  if (isWildcardAddr(addr)) {
+    return port === null || port === 0 || port === undefined;
+  }
+  return false;
+}
+
+/**
+ * Group connection rows by remote endpoint, keep the top 6 by count.
+ * Row: { proto, family, state, remoteAddr, remotePort, localAddr, localPort }
+ */
+function summarizeConnections(rows) {
+  const list = Array.isArray(rows)
+    ? rows.filter((r) => r && (r.remoteAddr || r.remotePort !== null))
+    : [];
+  let tcp = 0;
+  let udp = 0;
+  let established = 0;
+  const groups = new Map();
+  for (const r of list) {
+    if (r.proto === 'tcp') tcp += 1;
+    else if (r.proto === 'udp') udp += 1;
+    const state = r.state ? String(r.state) : null;
+    if (state === 'ESTABLISHED' || state === 'ESTAB') established += 1;
+    const remoteAddr = normalizeAddr(r.remoteAddr);
+    const remotePort = Number.isInteger(r.remotePort) ? r.remotePort : null;
+    const key = `${remoteAddr}|${remotePort === null ? '' : remotePort}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { remoteAddr, remotePort, states: new Map(), count: 0 };
+      groups.set(key, g);
+    }
+    g.count += 1;
+    if (state) g.states.set(state, (g.states.get(state) || 0) + 1);
+  }
+  const top = [...groups.values()]
+    .map((g) => {
+      let best = null;
+      let bestN = -1;
+      for (const [state, n] of g.states) {
+        if (n > bestN) {
+          best = state;
+          bestN = n;
+        }
+      }
+      return { remoteAddr: g.remoteAddr, remotePort: g.remotePort, state: best, count: g.count };
+    })
+    .sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      if (a.remoteAddr !== b.remoteAddr) return a.remoteAddr < b.remoteAddr ? -1 : 1;
+      const ap = a.remotePort === null ? -1 : a.remotePort;
+      const bp = b.remotePort === null ? -1 : b.remotePort;
+      return ap - bp;
+    })
+    .slice(0, TOP_REMOTES);
+  return { tcp, udp, established, total: tcp + udp, top };
+}
+
+function parseEndpoint(token) {
+  return splitAddrPort(token);
+}
+
+function parsePidProgram(token) {
+  if (!token || token === '-') return { process: null, pid: null };
+  const m = /^(\d+)\/(.*)$/.exec(token);
+  if (!m) return { process: null, pid: null };
+  const pid = Number(m[1]);
+  let process = m[2].trim();
+  // "sshd: k1yr5" / "nginx: worker process" -> keep the program name only.
+  const colon = process.indexOf(':');
+  if (colon > 0) process = process.slice(0, colon).trim();
+  return { process: process || null, pid: Number.isFinite(pid) ? pid : null };
+}
+
+function cleanState(token) {
+  if (!token) return null;
+  const s = token.replace(/^\(+|\)+$/g, '').toUpperCase();
+  return s || null;
+}
+
+function parseNetstatWindows(lines) {
+  const ports = [];
+  const connRows = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tokens = line.split(/\s+/);
+    const proto = tokens[0].toLowerCase();
+    if (proto !== 'tcp' && proto !== 'udp') continue; // header / Active Connections
+    if (tokens.length < 4) continue;
+    const local = parseEndpoint(tokens[1]);
+    const foreignTok = tokens[2];
+    const foreign = parseEndpoint(foreignTok);
+    let state = null;
+    let pidTok = null;
+    if (tokens.length >= 5) {
+      state = cleanState(tokens[3]);
+      pidTok = tokens[4];
+    } else {
+      pidTok = tokens[3];
+    }
+    const pidNum = pidTok !== null && /^\d+$/.test(pidTok) ? Number(pidTok) : null;
+    const pid = pidNum !== null && pidNum > 0 ? pidNum : null;
+    if (state !== null && !TCP_STATES.has(state) && !UDP_STATES.has(state)) {
+      // Not a state token: skip the row if it is not even followed by a PID.
+      if (tokens.length >= 5 && !/^\d+$/.test(tokens[4])) continue;
+    }
+    const family = familyOf('', local.addr);
+    const remoteIsWild = isWildcardEndpoint(foreign.addr, foreign.port) ||
+      foreignTok === '*:*' || foreignTok === '0.0.0.0:0' || foreignTok === '[::]:0';
+    const listening =
+      proto === 'tcp' ? state === 'LISTENING' || state === 'LISTEN' : remoteIsWild || state === null;
+    const localPortOk = local.port !== null && local.port !== 0;
+
+    if (listening) {
+      if (localPortOk) {
+        ports.push({
+          proto,
+          family,
+          addr: local.addr,
+          port: local.port,
+          public: isPublicAddr(local.addr),
+          process: null,
+          pid,
+        });
+      }
+    } else {
+      connRows.push({
+        proto,
+        family,
+        state,
+        localAddr: local.addr,
+        localPort: local.port,
+        remoteAddr: foreign.addr,
+        remotePort: foreign.port,
+      });
+    }
+  }
+  return { ports, connRows };
+}
+
+function parseNetstatUnix(lines) {
+  const ports = [];
+  const connRows = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tokens = line.split(/\s+/);
+    const protoTok = tokens[0].toLowerCase();
+    if (!/^(tcp|udp)(4|6|46)?$/.test(protoTok)) continue;
+    const proto = normalizeProto(protoTok);
+    const v6Hint = /6/.test(protoTok.slice(3));
+    if (tokens.length < 5) continue;
+    // Proto Recv-Q Send-Q Local Foreign [State] [PID/Program]
+    const local = parseEndpoint(tokens[3]);
+    const foreign = parseEndpoint(tokens[4]);
+    let state = null;
+    let process = null;
+    let pid = null;
+    for (let i = 5; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      const cleaned = cleanState(tok);
+      if (cleaned && (TCP_STATES.has(cleaned) || UDP_STATES.has(cleaned))) {
+        if (state === null) state = cleaned;
+        continue;
+      }
+      const pp = parsePidProgram(tok);
+      if (pp.pid !== null) {
+        pid = pp.pid;
+        process = pp.process;
+      }
+    }
+    const family = v6Hint || local.addr.includes(':') ? 'ipv6' : 'ipv4';
+    const remoteIsWild = isWildcardEndpoint(foreign.addr, foreign.port);
+    const localPortOk = local.port !== null && local.port !== 0;
+
+    let listening = false;
+    if (proto === 'tcp') {
+      listening = state === 'LISTEN';
+    } else {
+      // UDP has no handshake: a wildcard remote (or no state) means it is a
+      // bound listener; a concrete remote means a connected UDP socket.
+      listening = remoteIsWild && state !== 'ESTABLISHED' && state !== 'ESTAB';
+    }
+
+    if (listening) {
+      if (localPortOk) {
+        ports.push({
+          proto,
+          family,
+          addr: local.addr,
+          port: local.port,
+          public: isPublicAddr(local.addr),
+          process,
+          pid,
+        });
+      }
+    } else if (state !== null || !remoteIsWild) {
+      // Non-listening TCP states and connected UDP sockets count as connections.
+      if (foreign.addr !== '' || foreign.port !== null) {
+        connRows.push({
+          proto,
+          family,
+          state,
+          localAddr: local.addr,
+          localPort: local.port,
+          remoteAddr: foreign.addr,
+          remotePort: foreign.port,
+        });
+      }
+    }
+  }
+  return { ports, connRows };
+}
+
+/**
+ * Parse `netstat` output.
+ *   win32: `netstat -ano`  (Proto Local Foreign State PID, UDP rows have no state)
+ *   other: `netstat -an`   (Proto Recv-Q Send-Q Local Foreign [State] [PID/Program])
+ * Returns { ports, connections } where ports are deduped/sorted and
+ * connections is the summarized count object.
+ */
+function parseNetstat(text, opts = {}) {
+  const platform = opts && opts.platform ? String(opts.platform) : '';
+  const lines = typeof text === 'string' ? text.split(/\r?\n/) : [];
+  let windows;
+  if (platform === 'win32') windows = true;
+  else if (platform) windows = false;
+  else {
+    windows = lines.some((l) => /^\s*(TCP|UDP)\s+\S+\s+\S+\s+(LISTENING|ESTABLISHED|TIME_WAIT)\b/.test(l)) ||
+      lines.some((l) => /Active Connections/i.test(l));
+  }
+  const parsed = windows ? parseNetstatWindows(lines) : parseNetstatUnix(lines);
+  const ports = finalizePorts(parsed.ports);
+  return { ports, connections: summarizeConnections(parsed.connRows) };
+}
+
+/**
+ * Parse /proc/net/dev. Returns { [iface]: { rxBytes, txBytes } }.
+ */
+function parseProcNetDev(text) {
+  const out = {};
+  if (typeof text !== 'string' || text === '') return out;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const m = /^\s*([^:|\s]+):\s*(.*)$/.exec(rawLine);
+    if (!m) continue;
+    const name = m[1];
+    const cols = m[2].trim().split(/\s+/);
+    if (cols.length < 9) continue;
+    const rxBytes = Number(cols[0]);
+    const txBytes = Number(cols[8]);
+    if (!Number.isFinite(rxBytes) || !Number.isFinite(txBytes)) continue;
+    out[name] = { rxBytes, txBytes };
+  }
+  return out;
+}
+
+module.exports = {
+  parseSs,
+  parseSsRows,
+  parseSsConnections,
+  parseNetstat,
+  parseProcNetDev,
+  isPublicAddr,
+  isWildcardAddr,
+  splitAddrPort,
+  normalizeAddr,
+  finalizePorts,
+  summarizeConnections,
+  emptyConnections,
+  TOP_REMOTES,
 };
 
 };

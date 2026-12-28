@@ -1,0 +1,296 @@
+'use strict';
+
+/**
+ * Network collector (docs/SPEC.md §6 network, §7 network bullet).
+ *
+ *   const collector = createNetworkCollector({ platform, readFile, exec, interfaces, now });
+ *   collector.collect(prev) -> snapshot.network
+ *     { interfaces: [{ name, addresses: [{ family, address, internal }],
+ *                      rxBytes, txBytes, rxBps, txBps }],
+ *       ports: [{ proto, family, addr, port, public, process, pid }],
+ *       connections: { tcp, udp, established, total,
+ *                      top: [{ remoteAddr, remotePort, state, count }] } }
+ *
+ * Dependencies are injectable so tests never touch the host OS:
+ *   platform    process.platform by default
+ *   readFile    (path, encoding) -> string            (default fs.readFileSync)
+ *   exec        (file, args, options) -> stdout       (default child_process.execFileSync)
+ *   interfaces  () -> os.networkInterfaces() shape    (default os.networkInterfaces)
+ *   now         () -> epoch milliseconds              (default Date.now)
+ *
+ * Traffic totals come from /proc/net/dev on Linux and are merged per interface
+ * name with os.networkInterfaces(). Rates are delta bytes / delta wall seconds
+ * against the previous sample (taken from prev.at + prev.totalByIface when the
+ * caller supplies them, otherwise from the collector's own last sample); the
+ * first sample reports null rates.
+ *
+ * Sockets: Linux runs `ss -H -tulpn` (falling back to `netstat -an` when ss is
+ * unavailable) plus `ss -H -tn state established` for connections; other unix
+ * platforms use `netstat -an`; Windows uses `netstat -ano`.
+ *
+ * Nothing here throws: a failing command or unreadable file yields empty
+ * arrays, null byte counts and null connection counts.
+ */
+
+const os = require('node:os');
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const {
+  parseSs,
+  parseSsConnections,
+  parseNetstat,
+  parseProcNetDev,
+  finalizePorts,
+  summarizeConnections,
+  emptyConnections,
+} = require('../parse/sockets.js');
+
+const SS_ARGS = ['-H', '-tulpn'];
+const SS_ESTABLISHED_ARGS = ['-H', '-tn', 'state', 'established'];
+const NETSTAT_UNIX_ARGS = ['-an'];
+const NETSTAT_WINDOWS_ARGS = ['-ano'];
+const SS_TIMEOUT_MS = 1500;
+const NETSTAT_TIMEOUT_MS = 2000;
+const MAX_BUFFER = 4 * 1024 * 1024;
+const PROC_NET_DEV = '/proc/net/dev';
+
+function defaultExec(file, args, options) {
+  return execFileSync(file, args, options);
+}
+
+function defaultReadFile(file, encoding) {
+  return fs.readFileSync(file, encoding);
+}
+
+function execOptions(timeout) {
+  return {
+    timeout,
+    encoding: 'utf8',
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: MAX_BUFFER,
+  };
+}
+
+function toText(value) {
+  if (typeof value === 'string') return value;
+  if (Buffer.isBuffer(value)) return value.toString('utf8');
+  if (value == null) return '';
+  return String(value);
+}
+
+function normalizeFamily(family) {
+  if (family === 6 || family === '6') return 'ipv6';
+  const s = String(family == null ? '' : family).toLowerCase();
+  if (s === 'ipv6' || s === '6') return 'ipv6';
+  return 'ipv4';
+}
+
+function normalizeAddresses(list) {
+  const out = [];
+  if (!Array.isArray(list)) return out;
+  for (const a of list) {
+    if (!a || typeof a !== 'object') continue;
+    out.push({
+      family: normalizeFamily(a.family),
+      address: String(a.address == null ? '' : a.address),
+      internal: Boolean(a.internal),
+    });
+  }
+  return out;
+}
+
+function sanitizeConnections(summary) {
+  if (!summary || typeof summary !== 'object') return emptyConnections();
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const top = Array.isArray(summary.top)
+    ? summary.top
+        .filter((t) => t && typeof t === 'object')
+        .map((t) => ({
+          remoteAddr: String(t.remoteAddr == null ? '' : t.remoteAddr),
+          remotePort: Number.isInteger(t.remotePort) ? t.remotePort : null,
+          state: t.state == null ? null : String(t.state),
+          count: Number.isFinite(t.count) ? t.count : 0,
+        }))
+    : [];
+  return {
+    tcp: num(summary.tcp),
+    udp: num(summary.udp),
+    established: num(summary.established),
+    total: num(summary.total),
+    top,
+  };
+}
+
+function createNetworkCollector(opts = {}) {
+  const platform = opts.platform || process.platform;
+  const readFile = typeof opts.readFile === 'function' ? opts.readFile : defaultReadFile;
+  const exec = typeof opts.exec === 'function' ? opts.exec : defaultExec;
+  const interfaces =
+    typeof opts.interfaces === 'function' ? opts.interfaces : os.networkInterfaces;
+  const now = typeof opts.now === 'function' ? opts.now : Date.now;
+
+  // Last sample kept in the closure so rates still work when the server only
+  // passes back the previous snapshot.network (which has no bookkeeping keys).
+  let lastSample = null;
+
+  function execText(file, args, timeout) {
+    const out = exec(file, args, execOptions(timeout));
+    return toText(out);
+  }
+
+  function readProcNetDev() {
+    try {
+      return parseProcNetDev(toText(readFile(PROC_NET_DEV, 'utf8')));
+    } catch {
+      return null;
+    }
+  }
+
+  function collectInterfaces(nowMs, prev) {
+    let raw = {};
+    try {
+      raw = interfaces() || {};
+    } catch {
+      raw = {};
+    }
+
+    const dev = platform === 'linux' ? readProcNetDev() : null;
+    const base =
+      prev && typeof prev === 'object' && Number.isFinite(prev.at) && prev.totalByIface &&
+      typeof prev.totalByIface === 'object'
+        ? prev
+        : lastSample;
+    const dt = base && Number.isFinite(base.at) ? (nowMs - base.at) / 1000 : 0;
+
+    const list = [];
+    const seen = new Set();
+    const rawObj = raw && typeof raw === 'object' ? raw : {};
+
+    const addIface = (name) => {
+      if (seen.has(name)) return;
+      seen.add(name);
+      const stat = dev ? dev[name] : null;
+      let rxBytes = stat ? stat.rxBytes : null;
+      let txBytes = stat ? stat.txBytes : null;
+      if (!Number.isFinite(rxBytes)) rxBytes = null;
+      if (!Number.isFinite(txBytes)) txBytes = null;
+      let rxBps = null;
+      let txBps = null;
+      if (base && dt > 0 && rxBytes !== null && txBytes !== null) {
+        const prevStat = base.totalByIface && base.totalByIface[name];
+        const prx = prevStat ? prevStat.rxBytes : null;
+        const ptx = prevStat ? prevStat.txBytes : null;
+        if (Number.isFinite(prx) && Number.isFinite(ptx)) {
+          rxBps = Math.round(Math.max(0, rxBytes - prx) / dt);
+          txBps = Math.round(Math.max(0, txBytes - ptx) / dt);
+        }
+      }
+      list.push({
+        name,
+        addresses: normalizeAddresses(rawObj[name]),
+        rxBytes,
+        txBytes,
+        rxBps,
+        txBps,
+      });
+    };
+
+    for (const name of Object.keys(rawObj)) addIface(name);
+    if (dev) {
+      for (const name of Object.keys(dev)) addIface(name);
+    }
+
+    const totalByIface = {};
+    for (const iface of list) {
+      if (iface.rxBytes !== null && iface.txBytes !== null) {
+        totalByIface[iface.name] = { rxBytes: iface.rxBytes, txBytes: iface.txBytes };
+      }
+    }
+    return { interfaces: list, totalByIface };
+  }
+
+  function collectLinuxSockets() {
+    let ports = [];
+    let connections = emptyConnections();
+    let ssOk = false;
+    try {
+      ports = parseSs(execText('ss', SS_ARGS.slice(), SS_TIMEOUT_MS));
+      ssOk = true;
+    } catch {
+      ssOk = false;
+    }
+    if (ssOk) {
+      try {
+        const rows = parseSsConnections(execText('ss', SS_ESTABLISHED_ARGS.slice(), SS_TIMEOUT_MS));
+        connections = sanitizeConnections(summarizeConnections(rows));
+      } catch {
+        connections = emptyConnections();
+      }
+      return { ports, connections };
+    }
+    // Fallback: netstat -an (pid/process columns are usually unavailable
+    // without privileges; parseNetstat keeps them null when missing).
+    try {
+      const parsed = parseNetstat(execText('netstat', NETSTAT_UNIX_ARGS.slice(), NETSTAT_TIMEOUT_MS), {
+        platform: 'linux',
+      });
+      return { ports: parsed.ports, connections: sanitizeConnections(parsed.connections) };
+    } catch {
+      return { ports: [], connections: emptyConnections() };
+    }
+  }
+
+  function collectNetstatSockets() {
+    try {
+      const args = platform === 'win32' ? NETSTAT_WINDOWS_ARGS.slice() : NETSTAT_UNIX_ARGS.slice();
+      const parsed = parseNetstat(execText('netstat', args, NETSTAT_TIMEOUT_MS), { platform });
+      return { ports: parsed.ports, connections: sanitizeConnections(parsed.connections) };
+    } catch {
+      return { ports: [], connections: emptyConnections() };
+    }
+  }
+
+  function collect(prev) {
+    const result = { interfaces: [], ports: [], connections: emptyConnections() };
+
+    let nowMs;
+    try {
+      nowMs = Number(now());
+    } catch {
+      nowMs = NaN;
+    }
+    if (!Number.isFinite(nowMs)) nowMs = Date.now();
+
+    try {
+      const ifaceResult = collectInterfaces(nowMs, prev);
+      result.interfaces = ifaceResult.interfaces;
+      lastSample = { at: nowMs, totalByIface: ifaceResult.totalByIface };
+    } catch {
+      result.interfaces = [];
+    }
+
+    try {
+      const sockResult = platform === 'linux' ? collectLinuxSockets() : collectNetstatSockets();
+      result.ports = finalizePorts(sockResult.ports);
+      result.connections = sanitizeConnections(sockResult.connections);
+    } catch {
+      result.ports = [];
+      result.connections = emptyConnections();
+    }
+
+    return result;
+  }
+
+  return { collect };
+}
+
+module.exports = {
+  createNetworkCollector,
+  SS_ARGS,
+  SS_ESTABLISHED_ARGS,
+  NETSTAT_UNIX_ARGS,
+  NETSTAT_WINDOWS_ARGS,
+  SS_TIMEOUT_MS,
+  NETSTAT_TIMEOUT_MS,
+};

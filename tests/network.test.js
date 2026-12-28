@@ -1,0 +1,807 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const {
+  parseSs,
+  parseSsConnections,
+  parseNetstat,
+  parseProcNetDev,
+  isPublicAddr,
+  splitAddrPort,
+  finalizePorts,
+  summarizeConnections,
+  emptyConnections,
+} = require('../src/parse/sockets.js');
+const {
+  createNetworkCollector,
+  SS_ARGS,
+  SS_ESTABLISHED_ARGS,
+  NETSTAT_UNIX_ARGS,
+  NETSTAT_WINDOWS_ARGS,
+  SS_TIMEOUT_MS,
+} = require('../src/collectors/network.js');
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+// `ss -H -tulpn`: tcp4/tcp6/udp, wildcard / loopback / public binds, zone id,
+// multiple processes, no process column, empty users, quoted name with space,
+// header row, duplicate row.
+const SS_TULPN = [
+  'Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process',
+  'tcp   LISTEN 0      4096         0.0.0.0:80          0.0.0.0:*    users:(("nginx",pid=1337,fd=6),("nginx",pid=1338,fd=6))',
+  'tcp   LISTEN 0      511            [::]:443              [::]:*    users:(("nginx",pid=1400,fd=7))',
+  'tcp   LISTEN 0      128         127.0.0.1:5432      0.0.0.0:*    users:(("postgres",pid=2048,fd=5))',
+  'tcp   LISTEN 0      4096            *:8080               *:*      users:(("node",pid=2201,fd=18))',
+  'udp   UNCONN 0      0         127.0.0.53%lo:53      0.0.0.0:*    users:(("systemd-resolve",pid=812,fd=13))',
+  'udp   UNCONN 0      0            10.0.0.5:51820     0.0.0.0:*    users:(("wireguard",pid=901,fd=3))',
+  'tcp   LISTEN 0      128            0.0.0.0:22          0.0.0.0:*',
+  'tcp   LISTEN 0      128         127.0.0.1:6379      0.0.0.0:*    users:(("redis-server",pid=4096,fd=6))',
+  'udp   UNCONN 0      0                [::]:5353           [::]:*    users:(())',
+  'tcp   LISTEN 0      128         127.0.0.1:9000      0.0.0.0:*    users:(("my app",pid=3001,fd=9))',
+  'tcp   LISTEN 0      511            [::]:443              [::]:*    users:(("nginx",pid=1400,fd=7))',
+  '',
+].join('\n');
+
+// `ss -H -tn state established`
+const SS_ESTABLISHED = [
+  'tcp   ESTAB 0      0      10.0.0.5:22        10.0.0.9:51234',
+  'tcp   ESTAB 0      0      10.0.0.5:443       93.184.216.34:50001',
+  'tcp   ESTAB 0      0      10.0.0.5:443       93.184.216.34:50002',
+  'tcp   ESTAB 0      0      [::ffff:10.0.0.5]:22  [::ffff:10.0.0.9]:51235',
+  '',
+].join('\n');
+
+const SS_ESTABLISHED_GROUPED = [
+  'tcp   ESTAB 0 0 10.0.0.5:443 93.184.216.34:443',
+  'tcp   ESTAB 0 0 10.0.0.5:444 93.184.216.34:443',
+  'tcp   ESTAB 0 0 10.0.0.5:445 93.184.216.34:443',
+  'tcp   ESTAB 0 0 10.0.0.5:446 198.51.100.7:80',
+  '',
+].join('\n');
+
+// `netstat -ano` on Windows
+const WIN_NETSTAT = [
+  '',
+  'Active Connections',
+  '',
+  '  Proto  Local Address          Foreign Address        State           PID',
+  '  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1120',
+  '  TCP    127.0.0.1:445          0.0.0.0:0              LISTENING       4',
+  '  TCP    127.0.0.1:4280         0.0.0.0:0              LISTENING       8820',
+  '  TCP    [::]:135               [::]:0                 LISTENING       1120',
+  '  TCP    [::]:445               [::]:0                 LISTENING       4',
+  '  TCP    192.168.1.10:49712     93.184.216.34:443      ESTABLISHED     8820',
+  '  TCP    192.168.1.10:49713     93.184.216.34:443      ESTABLISHED     8820',
+  '  TCP    192.168.1.10:49714     93.184.216.34:443      TIME_WAIT       0',
+  '  TCP    192.168.1.10:49715     198.51.100.9:80        ESTABLISHED     7000',
+  '  UDP    0.0.0.0:5353           *:*                                    2204',
+  '  UDP    [::]:5353              *:*                                    2204',
+  '  UDP    127.0.0.53%lo:53       *:*                                    812',
+  '',
+].join('\r\n');
+
+// Linux `netstat -an -p`-style output (also includes PID/Program column)
+const LINUX_NETSTAT = [
+  'Active Internet connections (servers and established)',
+  'Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name',
+  'tcp        0      0 127.0.0.1:3306          0.0.0.0:*               LISTEN      1234/mysqld',
+  'tcp        0      0 0.0.0.0:80              0.0.0.0:*               LISTEN      1337/nginx',
+  'tcp6       0      0 :::443                  :::*                    LISTEN      1400/nginx',
+  'tcp        0      0 10.0.0.5:22             10.0.0.9:51234          ESTABLISHED 1500/sshd: k1yr5',
+  'tcp        0      0 10.0.0.5:22             10.0.0.8:40000          ESTABLISHED 1501/sshd: deploy',
+  'tcp        0      0 10.0.0.5:8080           198.51.100.4:5555       TIME_WAIT   -',
+  'udp        0      0 0.0.0.0:68              0.0.0.0:*                           900/dhclient',
+  'udp        0      0 10.0.0.5:51820          0.0.0.0:*               UNCONN      901/wireguard',
+  'udp        0      0 10.0.0.5:12345          203.0.113.5:123         ESTABLISHED 902/ntp',
+  'tcp        0      0 127.0.0.1:3306          0.0.0.0:*               LISTEN      1234/mysqld',
+  '',
+].join('\n');
+
+// macOS/BSD `netstat -an` output (dotted addr.port, tcp4/tcp46/udp4)
+const MAC_NETSTAT = [
+  'Active Internet connections (including servers)',
+  'Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)',
+  'tcp4       0      0  127.0.0.1.631          *.*                    LISTEN',
+  'tcp46      0      0  *.22                   *.*                    LISTEN',
+  'tcp4       0      0  127.0.0.1.5432         *.*                    LISTEN',
+  'udp4       0      0  *.5353                 *.*',
+  'tcp4       0      0  192.168.1.10.55000     93.184.216.34.443      ESTABLISHED',
+  'tcp6       0      0  fe80::1%en0.8080       *.*                    LISTEN',
+  '',
+].join('\n');
+
+const PROC_NET_DEV_T0 = [
+  'Inter-|   Receive                                                |  Transmit',
+  ' face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed',
+  '    lo:    1000      10    0    0    0     0          0         0     1000      10    0    0    0     0       0          0',
+  '  eth0: 1000000    1000    0    0    0     0          0         0   500000     500    0    0    0     0       0          0',
+  '',
+].join('\n');
+
+const PROC_NET_DEV_T1 = [
+  'Inter-|   Receive                                                |  Transmit',
+  ' face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed',
+  '    lo:    1400      14    0    0    0     0          0         0     1600      16    0    0    0     0       0          0',
+  '  eth0: 1030000    1030    0    0    0     0          0         0   500800     501    0    0    0     0       0          0',
+  '',
+].join('\n');
+
+function fakeInterfaces() {
+  return {
+    lo: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true }],
+    eth0: [
+      { address: '10.0.0.5', netmask: '255.255.255.0', family: 4, mac: '52:54:00:12:34:56', internal: false },
+      { address: 'fe80::1', netmask: 'ffff:ffff:ffff:ffff::', family: 'IPv6', mac: '52:54:00:12:34:56', internal: false },
+    ],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// isPublicAddr
+// ---------------------------------------------------------------------------
+
+test('isPublicAddr: loopback, wildcard and routable addresses', () => {
+  // not public
+  for (const a of ['127.0.0.1', '127.0.0.53', '127.1.2.3', '::1', '[::1]', '::ffff:127.0.0.1',
+    '::ffff:127.8.9.10', 'localhost', 'LOCALHOST', '::1%lo', '[::1]%lo', '']) {
+    assert.equal(isPublicAddr(a), false, `expected ${JSON.stringify(a)} to be private/loopback`);
+  }
+  // public (wildcard binds count as reachable from outside)
+  for (const a of ['0.0.0.0', '*', '::', '[::]', '0:0:0:0:0:0:0:0', '10.0.0.5', '192.168.1.10',
+    '93.184.216.34', '2001:db8::1', '[2001:db8::1]', 'fe80::1%eth0', '::ffff:10.0.0.5', '::ffff:8.8.8.8']) {
+    assert.equal(isPublicAddr(a), true, `expected ${JSON.stringify(a)} to be public`);
+  }
+  assert.equal(isPublicAddr(null), false);
+  assert.equal(isPublicAddr(undefined), false);
+});
+
+// ---------------------------------------------------------------------------
+// splitAddrPort
+// ---------------------------------------------------------------------------
+
+test('splitAddrPort: ipv4, ipv6 brackets, wildcards, zones', () => {
+  assert.deepEqual(splitAddrPort('0.0.0.0:80'), { addr: '0.0.0.0', port: 80 });
+  assert.deepEqual(splitAddrPort('127.0.0.1:5432'), { addr: '127.0.0.1', port: 5432 });
+  assert.deepEqual(splitAddrPort('*:443'), { addr: '*', port: 443 });
+  assert.deepEqual(splitAddrPort('*:*'), { addr: '*', port: null });
+  assert.deepEqual(splitAddrPort('0.0.0.0:*'), { addr: '0.0.0.0', port: null });
+  assert.deepEqual(splitAddrPort('[::]:443'), { addr: '::', port: 443 });
+  assert.deepEqual(splitAddrPort('[::1]:8080'), { addr: '::1', port: 8080 });
+  assert.deepEqual(splitAddrPort('[::]:*'), { addr: '::', port: null });
+  assert.deepEqual(splitAddrPort('[2001:db8::1]:22'), { addr: '2001:db8::1', port: 22 });
+  assert.deepEqual(splitAddrPort('127.0.0.53%lo:53'), { addr: '127.0.0.53', port: 53 });
+  assert.deepEqual(splitAddrPort('[fe80::1%eth0]:8080'), { addr: 'fe80::1', port: 8080 });
+  assert.deepEqual(splitAddrPort(':::22'), { addr: '::', port: 22 });
+  assert.deepEqual(splitAddrPort(':::*'), { addr: '::', port: null });
+  assert.deepEqual(splitAddrPort(':::80'), { addr: '::', port: 80 });
+  assert.deepEqual(splitAddrPort('::'), { addr: '::', port: null });
+  assert.deepEqual(splitAddrPort('::1'), { addr: '::1', port: null });
+  // unix netstat dotted flavour
+  assert.deepEqual(splitAddrPort('127.0.0.1.631'), { addr: '127.0.0.1', port: 631 });
+  assert.deepEqual(splitAddrPort('*.22'), { addr: '*', port: 22 });
+  assert.deepEqual(splitAddrPort('*.*'), { addr: '*', port: null });
+  assert.deepEqual(splitAddrPort('fe80::1%en0.8080'), { addr: 'fe80::1', port: 8080 });
+  assert.deepEqual(splitAddrPort('::1.631'), { addr: '::1', port: 631 });
+  // invalid / overflow ports become null
+  assert.deepEqual(splitAddrPort('1.2.3.4:99999'), { addr: '1.2.3.4', port: null });
+  assert.deepEqual(splitAddrPort('1.2.3.4:abc'), { addr: '1.2.3.4', port: null });
+  assert.deepEqual(splitAddrPort(''), { addr: '', port: null });
+});
+
+// ---------------------------------------------------------------------------
+// parseSs
+// ---------------------------------------------------------------------------
+
+test('parseSs: tcp4/tcp6/udp listeners, process variants, dedupe + sort', () => {
+  const ports = parseSs(SS_TULPN);
+  assert.equal(ports.length, 10);
+  assert.deepEqual(ports.map((p) => p.port), [22, 53, 80, 443, 5353, 5432, 6379, 8080, 9000, 51820]);
+
+  const by = (port, addr) => ports.find((p) => p.port === port && p.addr === addr);
+
+  assert.deepEqual(by(22, '0.0.0.0'), {
+    proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 22, public: true, process: null, pid: null,
+  });
+  // multiple processes -> first wins; same row repeated -> deduped
+  assert.deepEqual(by(80, '0.0.0.0'), {
+    proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 80, public: true, process: 'nginx', pid: 1337,
+  });
+  assert.equal(ports.filter((p) => p.port === 443).length, 1);
+  // IPv6 wildcard [::] without zone, public
+  assert.deepEqual(by(443, '::'), {
+    proto: 'tcp', family: 'ipv6', addr: '::', port: 443, public: true, process: 'nginx', pid: 1400,
+  });
+  // loopback
+  assert.deepEqual(by(5432, '127.0.0.1'), {
+    proto: 'tcp', family: 'ipv4', addr: '127.0.0.1', port: 5432, public: false, process: 'postgres', pid: 2048,
+  });
+  assert.equal(by(6379, '127.0.0.1').public, false);
+  // "*" bind is public
+  assert.equal(by(8080, '*').public, true);
+  // udp row with %lo zone stripped, loopback
+  assert.deepEqual(by(53, '127.0.0.53'), {
+    proto: 'udp', family: 'ipv4', addr: '127.0.0.53', port: 53, public: false, process: 'systemd-resolve', pid: 812,
+  });
+  // udp on a public address
+  assert.deepEqual(by(51820, '10.0.0.5'), {
+    proto: 'udp', family: 'ipv4', addr: '10.0.0.5', port: 51820, public: true, process: 'wireguard', pid: 901,
+  });
+  // empty users:(()) -> no process
+  assert.deepEqual(by(5353, '::'), {
+    proto: 'udp', family: 'ipv6', addr: '::', port: 5353, public: true, process: null, pid: null,
+  });
+  // quoted name containing a space
+  assert.deepEqual(by(9000, '127.0.0.1'), {
+    proto: 'tcp', family: 'ipv4', addr: '127.0.0.1', port: 9000, public: false, process: 'my app', pid: 3001,
+  });
+});
+
+test('parseSs: skips headers, non-listening rows, garbage and empty input', () => {
+  assert.deepEqual(parseSs(''), []);
+  assert.deepEqual(parseSs(null), []);
+  assert.deepEqual(parseSs('Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n'), []);
+  const mixed = [
+    'tcp   ESTAB  0  0  10.0.0.5:22  10.0.0.9:51234  users:(("sshd",pid=1500,fd=4))',
+    'raw   UNCONN 0  0  0.0.0.0:112  0.0.0.0:*',
+    'tcp   LISTEN 0  128  [::1]:4280  [::]:*  users:(("node",pid=77,fd=21))',
+    'not a socket line at all',
+  ].join('\n');
+  const ports = parseSs(mixed);
+  assert.deepEqual(ports, [
+    { proto: 'tcp', family: 'ipv6', addr: '::1', port: 4280, public: false, process: 'node', pid: 77 },
+  ]);
+});
+
+test('finalizePorts: dedupes and sorts by port asc then addr asc', () => {
+  const out = finalizePorts([
+    { proto: 'tcp', family: 'ipv6', addr: '::', port: 80, public: true, process: 'b', pid: 2 },
+    { proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 80, public: true, process: 'a', pid: 1 },
+    { proto: 'tcp', family: 'ipv6', addr: '::', port: 80, public: true, process: 'dup', pid: 3 },
+    { proto: 'udp', family: 'ipv4', addr: '127.0.0.1', port: 22, public: false, process: null, pid: null },
+    { proto: 'tcp', family: 'ipv4', addr: '127.0.0.2', port: 80, public: false, process: null, pid: null },
+    { proto: 'bogus', family: 'ipv4', addr: '1.2.3.4', port: 10, public: true, process: null, pid: null },
+  ]);
+  assert.deepEqual(out.map((p) => `${p.port}/${p.addr}/${p.proto}`), [
+    '22/127.0.0.1/udp', '80/0.0.0.0/tcp', '80/127.0.0.2/tcp', '80/::/tcp',
+  ]);
+  assert.equal(out.find((p) => p.port === 80 && p.addr === '::').process, 'b');
+  assert.equal(out.find((p) => p.port === 80 && p.addr === '127.0.0.2').public, false);
+});
+
+// ---------------------------------------------------------------------------
+// ss established -> connections
+// ---------------------------------------------------------------------------
+
+test('parseSsConnections + summarizeConnections: counts, established, top 6', () => {
+  const rows = parseSsConnections(SS_ESTABLISHED);
+  assert.equal(rows.length, 4);
+  assert.deepEqual(rows[0], {
+    proto: 'tcp', family: 'ipv4', state: 'ESTAB', localAddr: '10.0.0.5', localPort: 22,
+    remoteAddr: '10.0.0.9', remotePort: 51234, process: null, pid: null,
+  });
+  assert.equal(rows[3].family, 'ipv6');
+
+  const summary = summarizeConnections(rows);
+  assert.equal(summary.tcp, 4);
+  assert.equal(summary.udp, 0);
+  assert.equal(summary.established, 4);
+  assert.equal(summary.total, 4);
+  assert.deepEqual(summary.top.map((t) => `${t.remoteAddr}:${t.remotePort}x${t.count}`), [
+    '10.0.0.9:51234x1', '93.184.216.34:50001x1', '93.184.216.34:50002x1', '::ffff:10.0.0.9:51235x1',
+  ]);
+  assert.equal(summary.top[0].state, 'ESTAB');
+});
+
+test('summarizeConnections: groups by remote endpoint and keeps the top 6', () => {
+  const grouped = summarizeConnections(parseSsConnections(SS_ESTABLISHED_GROUPED));
+  assert.equal(grouped.total, 4);
+  assert.equal(grouped.established, 4);
+  assert.equal(grouped.top.length, 2);
+  assert.deepEqual(grouped.top[0], {
+    remoteAddr: '93.184.216.34', remotePort: 443, state: 'ESTAB', count: 3,
+  });
+  assert.deepEqual(grouped.top[1], {
+    remoteAddr: '198.51.100.7', remotePort: 80, state: 'ESTAB', count: 1,
+  });
+
+  const many = [];
+  for (let i = 1; i <= 9; i += 1) {
+    many.push({
+      proto: 'tcp', family: 'ipv4', state: 'ESTAB', localAddr: '10.0.0.5', localPort: 1000 + i,
+      remoteAddr: `203.0.113.${i}`, remotePort: 443,
+    });
+  }
+  many.push({ ...many[8] }); // 203.0.113.9 now has count 2
+  const capped = summarizeConnections(many);
+  assert.equal(capped.top.length, 6);
+  assert.equal(capped.total, 10);
+  assert.equal(capped.top[0].remoteAddr, '203.0.113.9');
+  assert.equal(capped.top[0].count, 2);
+});
+
+test('emptyConnections: null counts, empty top', () => {
+  assert.deepEqual(emptyConnections(), { tcp: null, udp: null, established: null, total: null, top: [] });
+  assert.deepEqual(summarizeConnections([]), { tcp: 0, udp: 0, established: 0, total: 0, top: [] });
+});
+
+// ---------------------------------------------------------------------------
+// parseNetstat
+// ---------------------------------------------------------------------------
+
+test('parseNetstat: Windows netstat -ano listeners, UDP rows, established counts', () => {
+  const { ports, connections } = parseNetstat(WIN_NETSTAT, { platform: 'win32' });
+  assert.equal(ports.length, 8);
+  assert.deepEqual(ports.map((p) => `${p.port}/${p.proto}/${p.addr}`), [
+    '53/udp/127.0.0.53',
+    '135/tcp/0.0.0.0',
+    '135/tcp/::',
+    '445/tcp/127.0.0.1',
+    '445/tcp/::',
+    '4280/tcp/127.0.0.1',
+    '5353/udp/0.0.0.0',
+    '5353/udp/::',
+  ]);
+  for (const p of ports) {
+    assert.equal(p.process, null);
+  }
+  const find = (proto, addr, port) => ports.find((p) => p.proto === proto && p.addr === addr && p.port === port);
+  assert.deepEqual(find('tcp', '0.0.0.0', 135), {
+    proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 135, public: true, process: null, pid: 1120,
+  });
+  assert.deepEqual(find('tcp', '::', 135), {
+    proto: 'tcp', family: 'ipv6', addr: '::', port: 135, public: true, process: null, pid: 1120,
+  });
+  assert.deepEqual(find('tcp', '127.0.0.1', 445), {
+    proto: 'tcp', family: 'ipv4', addr: '127.0.0.1', port: 445, public: false, process: null, pid: 4,
+  });
+  assert.deepEqual(find('udp', '127.0.0.53', 53), {
+    proto: 'udp', family: 'ipv4', addr: '127.0.0.53', port: 53, public: false, process: null, pid: 812,
+  });
+  assert.equal(find('udp', '0.0.0.0', 5353).public, true);
+  assert.equal(find('udp', '0.0.0.0', 5353).pid, 2204);
+  assert.equal(find('udp', '::', 5353).family, 'ipv6');
+
+  assert.equal(connections.tcp, 4);
+  assert.equal(connections.udp, 0);
+  assert.equal(connections.established, 3);
+  assert.equal(connections.total, 4);
+  assert.deepEqual(connections.top, [
+    { remoteAddr: '93.184.216.34', remotePort: 443, state: 'ESTABLISHED', count: 3 },
+    { remoteAddr: '198.51.100.9', remotePort: 80, state: 'ESTABLISHED', count: 1 },
+  ]);
+});
+
+test('parseNetstat: Windows detection without explicit platform', () => {
+  const res = parseNetstat(WIN_NETSTAT);
+  assert.equal(res.ports.length, 8);
+  assert.equal(res.connections.total, 4);
+});
+
+test('parseNetstat: Linux unix netstat -an listeners, pid/process, connections', () => {
+  const { ports, connections } = parseNetstat(LINUX_NETSTAT, { platform: 'linux' });
+  assert.deepEqual(ports.map((p) => `${p.port}/${p.proto}/${p.addr}`), [
+    '68/udp/0.0.0.0', '80/tcp/0.0.0.0', '443/tcp/::', '3306/tcp/127.0.0.1', '51820/udp/10.0.0.5',
+  ]);
+  const find = (port, addr) => ports.find((p) => p.port === port && p.addr === addr);
+  assert.deepEqual(find(80, '0.0.0.0'), {
+    proto: 'tcp', family: 'ipv4', addr: '0.0.0.0', port: 80, public: true, process: 'nginx', pid: 1337,
+  });
+  assert.deepEqual(find(443, '::'), {
+    proto: 'tcp', family: 'ipv6', addr: '::', port: 443, public: true, process: 'nginx', pid: 1400,
+  });
+  assert.deepEqual(find(3306, '127.0.0.1'), {
+    proto: 'tcp', family: 'ipv4', addr: '127.0.0.1', port: 3306, public: false, process: 'mysqld', pid: 1234,
+  });
+  assert.deepEqual(find(68, '0.0.0.0'), {
+    proto: 'udp', family: 'ipv4', addr: '0.0.0.0', port: 68, public: true, process: 'dhclient', pid: 900,
+  });
+  assert.deepEqual(find(51820, '10.0.0.5'), {
+    proto: 'udp', family: 'ipv4', addr: '10.0.0.5', port: 51820, public: true, process: 'wireguard', pid: 901,
+  });
+  // duplicate LISTEN row deduped
+  assert.equal(ports.filter((p) => p.port === 3306).length, 1);
+
+  assert.equal(connections.tcp, 3);
+  assert.equal(connections.udp, 1);
+  assert.equal(connections.established, 3);
+  assert.equal(connections.total, 4);
+  assert.deepEqual(connections.top, [
+    { remoteAddr: '10.0.0.8', remotePort: 40000, state: 'ESTABLISHED', count: 1 },
+    { remoteAddr: '10.0.0.9', remotePort: 51234, state: 'ESTABLISHED', count: 1 },
+    { remoteAddr: '198.51.100.4', remotePort: 5555, state: 'TIME_WAIT', count: 1 },
+    { remoteAddr: '203.0.113.5', remotePort: 123, state: 'ESTABLISHED', count: 1 },
+  ]);
+});
+
+test('parseNetstat: macOS/BSD dotted format', () => {
+  const { ports, connections } = parseNetstat(MAC_NETSTAT, { platform: 'darwin' });
+  assert.deepEqual(ports.map((p) => `${p.port}/${p.proto}/${p.family}/${p.addr}`), [
+    '22/tcp/ipv6/*', '631/tcp/ipv4/127.0.0.1', '5353/udp/ipv4/*', '5432/tcp/ipv4/127.0.0.1',
+    '8080/tcp/ipv6/fe80::1',
+  ]);
+  assert.equal(ports[0].public, true);
+  assert.equal(ports[0].process, null);
+  assert.equal(ports[1].public, false);
+  assert.equal(ports[2].public, true);
+  assert.equal(ports[4].public, true);
+  assert.equal(connections.tcp, 1);
+  assert.equal(connections.udp, 0);
+  assert.equal(connections.established, 1);
+  assert.equal(connections.total, 1);
+  assert.deepEqual(connections.top, [
+    { remoteAddr: '93.184.216.34', remotePort: 443, state: 'ESTABLISHED', count: 1 },
+  ]);
+});
+
+test('parseNetstat: empty or garbage input yields empty results with zero counts', () => {
+  for (const platform of ['win32', 'linux', 'darwin']) {
+    const res = parseNetstat('', { platform });
+    assert.deepEqual(res.ports, []);
+    assert.deepEqual(res.connections, { tcp: 0, udp: 0, established: 0, total: 0, top: [] });
+  }
+  const garbage = parseNetstat('hello world\nfoo bar baz qux quux\n', { platform: 'linux' });
+  assert.deepEqual(garbage.ports, []);
+  assert.equal(garbage.connections.total, 0);
+});
+
+// ---------------------------------------------------------------------------
+// parseProcNetDev
+// ---------------------------------------------------------------------------
+
+test('parseProcNetDev: per-interface rx/tx byte counters', () => {
+  const dev = parseProcNetDev(PROC_NET_DEV_T0);
+  assert.deepEqual(dev, {
+    lo: { rxBytes: 1000, txBytes: 1000 },
+    eth0: { rxBytes: 1000000, txBytes: 500000 },
+  });
+  const dev1 = parseProcNetDev(PROC_NET_DEV_T1.replace(/\n/g, '\r\n'));
+  assert.deepEqual(dev1.eth0, { rxBytes: 1030000, txBytes: 500800 });
+  assert.deepEqual(dev1.lo, { rxBytes: 1400, txBytes: 1600 });
+});
+
+test('parseProcNetDev: ignores headers, short rows and non-numeric counters', () => {
+  const dev = parseProcNetDev([
+    'Inter-|   Receive | Transmit',
+    ' face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed',
+    '  eth0: 1 2 3',
+    '  wlan0: abc 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0',
+    '  tun0: 500 1 0 0 0 0 0 0 700 1 0 0 0 0 0 0',
+    '',
+  ].join('\n'));
+  assert.deepEqual(dev, { tun0: { rxBytes: 500, txBytes: 700 } });
+  assert.deepEqual(parseProcNetDev(''), {});
+  assert.deepEqual(parseProcNetDev(null), {});
+});
+
+// ---------------------------------------------------------------------------
+// Collector: interfaces, rates, platform commands
+// ---------------------------------------------------------------------------
+
+function fakeLinuxExec(calls, opts = {}) {
+  return (file, args, options) => {
+    calls.push({ file, args, options });
+    if (file === 'ss' && args.join(' ') === SS_ARGS.join(' ')) {
+      if (opts.ssThrows) throw new Error('ss: command not found');
+      return opts.ssText !== undefined ? opts.ssText : SS_TULPN;
+    }
+    if (file === 'ss' && args.join(' ') === SS_ESTABLISHED_ARGS.join(' ')) {
+      if (opts.establishedThrows) throw new Error('ss established failed');
+      return opts.establishedText !== undefined ? opts.establishedText : SS_ESTABLISHED;
+    }
+    if (file === 'netstat') {
+      if (opts.netstatThrows) throw new Error('netstat: command not found');
+      return opts.netstatText !== undefined ? opts.netstatText : LINUX_NETSTAT;
+    }
+    throw new Error(`unexpected exec: ${file} ${args.join(' ')}`);
+  };
+}
+
+test('collector (linux): interfaces merged with /proc/net/dev and rate math from prev sample', () => {
+  let clock = 1_000_000;
+  let devText = PROC_NET_DEV_T0;
+  const calls = [];
+  const reads = [];
+  const readFile = (file, enc) => {
+    reads.push({ file, enc });
+    if (file === '/proc/net/dev') return devText;
+    throw new Error(`unexpected read ${file}`);
+  };
+
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile,
+    exec: fakeLinuxExec(calls),
+    now: () => clock,
+  });
+
+  // --- first sample: rates are null ---
+  const first = collector.collect();
+  assert.deepEqual(Object.keys(first).sort(), ['connections', 'interfaces', 'ports']);
+  assert.deepEqual(reads, [{ file: '/proc/net/dev', enc: 'utf8' }]);
+
+  assert.equal(first.interfaces.length, 2);
+  assert.deepEqual(first.interfaces[0], {
+    name: 'lo',
+    addresses: [{ family: 'ipv4', address: '127.0.0.1', internal: true }],
+    rxBytes: 1000,
+    txBytes: 1000,
+    rxBps: null,
+    txBps: null,
+  });
+  assert.deepEqual(first.interfaces[1], {
+    name: 'eth0',
+    addresses: [
+      { family: 'ipv4', address: '10.0.0.5', internal: false },
+      { family: 'ipv6', address: 'fe80::1', internal: false },
+    ],
+    rxBytes: 1000000,
+    txBytes: 500000,
+    rxBps: null,
+    txBps: null,
+  });
+
+  // ss was asked for listeners and established connections with the right args
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].file, 'ss');
+  assert.deepEqual(calls[0].args, ['-H', '-tulpn']);
+  assert.equal(calls[0].options.timeout, SS_TIMEOUT_MS);
+  assert.equal(calls[0].options.timeout, 1500);
+  assert.equal(calls[1].file, 'ss');
+  assert.deepEqual(calls[1].args, ['-H', '-tn', 'state', 'established']);
+
+  assert.deepEqual(first.ports.map((p) => p.port), [22, 53, 80, 443, 5353, 5432, 6379, 8080, 9000, 51820]);
+  assert.equal(first.ports.find((p) => p.port === 80).process, 'nginx');
+  assert.equal(first.connections.tcp, 4);
+  assert.equal(first.connections.established, 4);
+  assert.equal(first.connections.total, 4);
+  assert.equal(first.connections.top.length, 4);
+
+  // --- second sample two seconds later: deltas / 2 s ---
+  clock = 1_002_000;
+  devText = PROC_NET_DEV_T1;
+  // Server passes the previous snapshot.network back (no bookkeeping keys).
+  const second = collector.collect(first);
+  assert.deepEqual(Object.keys(second).sort(), ['connections', 'interfaces', 'ports']);
+  const lo = second.interfaces.find((i) => i.name === 'lo');
+  const eth0 = second.interfaces.find((i) => i.name === 'eth0');
+  // lo: +400 rx, +600 tx over 2 s -> 200 / 300 B/s
+  assert.equal(lo.rxBytes, 1400);
+  assert.equal(lo.txBps, 300);
+  assert.equal(lo.rxBps, 200);
+  // eth0: +30000 rx, +800 tx over 2 s -> 15000 / 400 B/s
+  assert.equal(eth0.rxBytes, 1030000);
+  assert.equal(eth0.txBytes, 500800);
+  assert.equal(eth0.rxBps, 15000);
+  assert.equal(eth0.txBps, 400);
+  assert.equal(reads.length, 2);
+});
+
+test('collector (linux): honours an explicit prev { at, totalByIface } and guards zero/negative dt', () => {
+  let clock = 50_000;
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile: () => PROC_NET_DEV_T1,
+    exec: fakeLinuxExec([]),
+    now: () => clock,
+  });
+  const prev = {
+    at: 49_000, // 1 s earlier
+    totalByIface: {
+      eth0: { rxBytes: 1020000, txBytes: 499000 },
+      // lo missing -> its rates stay null
+    },
+  };
+  const res = collector.collect(prev);
+  const lo = res.interfaces.find((i) => i.name === 'lo');
+  const eth0 = res.interfaces.find((i) => i.name === 'eth0');
+  assert.equal(eth0.rxBps, 10000); // +10000 B / 1 s
+  assert.equal(eth0.txBps, 1800); // +1800 B / 1 s
+  assert.equal(lo.rxBps, null);
+  assert.equal(lo.txBps, null);
+
+  // Same timestamp -> no delta window -> rates null (never NaN/Infinity).
+  clock = 50_000;
+  const again = collector.collect({ at: 50_000, totalByIface: { eth0: { rxBytes: 1, txBytes: 1 } } });
+  assert.equal(again.interfaces.find((i) => i.name === 'eth0').rxBps, null);
+
+  // Counter reset (bytes went down) clamps to 0, never negative.
+  clock = 51_000;
+  const reset = collector.collect({ at: 50_000, totalByIface: { eth0: { rxBytes: 9_000_000, txBytes: 9_000_000 } } });
+  assert.equal(reset.interfaces.find((i) => i.name === 'eth0').rxBps, 0);
+  assert.equal(reset.interfaces.find((i) => i.name === 'eth0').txBps, 0);
+});
+
+test('collector (linux): includes /proc/net/dev interfaces missing from os.networkInterfaces', () => {
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: () => ({ eth0: fakeInterfaces().eth0 }),
+    readFile: () => PROC_NET_DEV_T0,
+    exec: fakeLinuxExec([]),
+    now: () => 1000,
+  });
+  const res = collector.collect();
+  assert.deepEqual(res.interfaces.map((i) => i.name), ['eth0', 'lo']);
+  assert.deepEqual(res.interfaces[1].addresses, []);
+  assert.equal(res.interfaces[1].rxBytes, 1000);
+  assert.equal(res.interfaces[1].txBytes, 1000);
+});
+
+test('collector (linux): ss failure falls back to netstat -an', () => {
+  const calls = [];
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile: () => PROC_NET_DEV_T0,
+    exec: fakeLinuxExec(calls, { ssThrows: true }),
+    now: () => 5000,
+  });
+  const res = collector.collect();
+  assert.deepEqual(calls.map((c) => `${c.file} ${c.args.join(' ')}`), ['ss -H -tulpn', 'netstat -an']);
+  assert.deepEqual(res.ports.map((p) => p.port), [68, 80, 443, 3306, 51820]);
+  assert.equal(res.ports.find((p) => p.port === 80).process, 'nginx');
+  assert.equal(res.connections.tcp, 3);
+  assert.equal(res.connections.udp, 1);
+  assert.equal(res.connections.established, 3);
+  assert.equal(res.connections.total, 4);
+});
+
+test('collector (linux): established query failure keeps ports and nulls connection counts', () => {
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile: () => PROC_NET_DEV_T0,
+    exec: fakeLinuxExec([], { establishedThrows: true }),
+    now: () => 5000,
+  });
+  const res = collector.collect();
+  assert.equal(res.ports.length, 10);
+  assert.deepEqual(res.connections, { tcp: null, udp: null, established: null, total: null, top: [] });
+});
+
+test('collector (linux): empty ss established output is zero, not null', () => {
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile: () => PROC_NET_DEV_T0,
+    exec: fakeLinuxExec([], { establishedText: '' }),
+    now: () => 5000,
+  });
+  const res = collector.collect();
+  assert.deepEqual(res.connections, { tcp: 0, udp: 0, established: 0, total: 0, top: [] });
+});
+
+test('collector (linux): everything failing yields safe empty results, never throws', () => {
+  const boom = () => {
+    throw new Error('boom');
+  };
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile: boom,
+    exec: boom,
+    now: boom, // falling back to Date.now must still work
+  });
+  const res = collector.collect();
+  assert.deepEqual(res.ports, []);
+  assert.deepEqual(res.connections, emptyConnections());
+  assert.equal(res.interfaces.length, 2);
+  for (const iface of res.interfaces) {
+    assert.equal(iface.rxBytes, null);
+    assert.equal(iface.txBytes, null);
+    assert.equal(iface.rxBps, null);
+    assert.equal(iface.txBps, null);
+  }
+  assert.equal(res.interfaces[1].addresses.length, 2);
+  // second call still fine
+  const again = collector.collect(res);
+  assert.deepEqual(again.ports, []);
+  assert.deepEqual(again.connections, emptyConnections());
+});
+
+test('collector (linux): interfaces() throwing leaves ports intact', () => {
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: () => {
+      throw new Error('uv failed');
+    },
+    readFile: () => PROC_NET_DEV_T0,
+    exec: fakeLinuxExec([]),
+    now: () => 1000,
+  });
+  const res = collector.collect();
+  assert.equal(res.interfaces.length, 2);
+  assert.deepEqual(res.interfaces.map((i) => i.name), ['lo', 'eth0']);
+  assert.equal(res.ports.length, 10);
+});
+
+test('collector (darwin): netstat -an, null byte counters, no /proc read', () => {
+  const calls = [];
+  const collector = createNetworkCollector({
+    platform: 'darwin',
+    interfaces: fakeInterfaces,
+    readFile: () => {
+      throw new Error('/proc/net/dev must not be read on darwin');
+    },
+    exec: (file, args, options) => {
+      calls.push({ file, args, options });
+      if (file === 'netstat' && args.join(' ') === NETSTAT_UNIX_ARGS.join(' ')) {
+        return Buffer.from(MAC_NETSTAT, 'utf8');
+      }
+      throw new Error(`unexpected exec: ${file} ${args.join(' ')}`);
+    },
+    now: () => 1000,
+  });
+  const res = collector.collect();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, 'netstat');
+  assert.deepEqual(calls[0].args, ['-an']);
+  assert.equal(calls[0].options.timeout, 2000);
+  assert.deepEqual(res.ports.map((p) => p.port), [22, 631, 5353, 5432, 8080]);
+  assert.equal(res.connections.tcp, 1);
+  assert.equal(res.connections.established, 1);
+  for (const iface of res.interfaces) {
+    assert.equal(iface.rxBytes, null);
+    assert.equal(iface.txBytes, null);
+    assert.equal(iface.rxBps, null);
+    assert.equal(iface.txBps, null);
+  }
+});
+
+test('collector (win32): netstat -ano, process null, pid kept', () => {
+  const calls = [];
+  const collector = createNetworkCollector({
+    platform: 'win32',
+    interfaces: fakeInterfaces,
+    readFile: () => {
+      throw new Error('readFile must not be called on win32');
+    },
+    exec: (file, args, options) => {
+      calls.push({ file, args, options });
+      if (file === 'netstat' && args.join(' ') === NETSTAT_WINDOWS_ARGS.join(' ')) return WIN_NETSTAT;
+      throw new Error(`unexpected exec: ${file} ${args.join(' ')}`);
+    },
+    now: () => 1000,
+  });
+  const res = collector.collect();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, 'netstat');
+  assert.deepEqual(calls[0].args, ['-ano']);
+  assert.equal(res.ports.length, 8);
+  assert.ok(res.ports.every((p) => p.process === null));
+  assert.equal(res.ports.find((p) => p.port === 4280).pid, 8820);
+  assert.equal(res.ports.find((p) => p.port === 4280).public, false);
+  assert.equal(res.connections.total, 4);
+  assert.equal(res.connections.established, 3);
+  for (const iface of res.interfaces) {
+    assert.equal(iface.rxBytes, null);
+    assert.equal(iface.txBytes, null);
+  }
+});
+
+test('collector (win32): netstat failure yields empty ports and null counts', () => {
+  const collector = createNetworkCollector({
+    platform: 'win32',
+    interfaces: fakeInterfaces,
+    exec: () => {
+      throw new Error('netstat missing');
+    },
+    now: () => 1000,
+  });
+  const res = collector.collect();
+  assert.deepEqual(res.ports, []);
+  assert.deepEqual(res.connections, emptyConnections());
+  assert.equal(res.interfaces.length, 2);
+});
+
+test('collector: exported command constants', () => {
+  assert.deepEqual(SS_ARGS, ['-H', '-tulpn']);
+  assert.deepEqual(SS_ESTABLISHED_ARGS, ['-H', '-tn', 'state', 'established']);
+  assert.deepEqual(NETSTAT_UNIX_ARGS, ['-an']);
+  assert.deepEqual(NETSTAT_WINDOWS_ARGS, ['-ano']);
+});
