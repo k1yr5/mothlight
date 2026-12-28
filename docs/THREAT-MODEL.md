@@ -1,7 +1,7 @@
 # mothlight threat model (v0.1)
 
-Status: living document, reviewed against `main` at commit `f127ace` (core server, CLI, processes, logs, SQLite and system collectors; `src/ui/index.html` landed — `src/ui/app.js`, `src/ui/app.css`, the network
-collector, insights, demo and packaging files were not on `main` yet — see [Review status](#review-status)).
+Status: living document, reviewed against `main` at commit `aae1c9e` (core server, CLI, processes, logs, SQLite and system collectors, and `src/ui/index.html` + `src/ui/app.js` statically — `src/ui/app.css`, the
+network collector, insights, demo and packaging files were not on `main` yet — see [Review status](#review-status)).
 Line numbers refer to the files as of that commit.
 
 mothlight is a read-only window into a single machine: live logs, listening ports and connections,
@@ -72,9 +72,14 @@ opening at startup.
   disables camera, microphone and geolocation. No CORS headers are ever sent.
 - **Log text, process names, table names and error messages are data, never markup.** The contract
   (SPEC §9) requires the client to insert all server strings with `textContent` / DOM APIs and to
-  show `<script>` literally. Server-side, the only HTML that interpolates a variable is the 401
-  page error line, which is escaped (`src/server.js:85-96`). JSON is served as
-  `application/json; charset=utf-8`, so `nosniff` stops HTML sniffing.
+  show `<script>` literally. `src/ui/app.js` follows it: nodes are built with `createElement` and
+  filled with `textContent`, attributes are only `aria-*` and one numeric `style.width` for bars,
+  and there is no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, `new Function`, dynamic
+  `href`/`src`, `localStorage`, or script access to the cookie or token; the stream is opened as
+  `new EventSource("/api/stream")` and authenticates with the HttpOnly cookie. Server-side, the
+  only HTML that interpolates a variable is the 401 page error line, which is escaped
+  (`src/server.js:85-96`). JSON is served as `application/json; charset=utf-8`, so `nosniff`
+  stops HTML sniffing.
 - **No inline script, no inline handlers, no `javascript:` URLs, no external origins.** CSP
   `script-src 'self'` and `style-src 'self'` forbid inline code and styles, so a markup injection
   would still have to defeat `textContent` and CSP before it ran. The 401 page's inline `<style>` is
@@ -216,9 +221,9 @@ listed there until the fix lands on `main`.
 | Core | `src/server.js`, `src/cli.js`, `scripts/build.mjs` | reviewed at `f127ace` (unchanged since `c290717`; findings F-01…F-11 open) |
 | Processes | `src/collectors/processes.js`, `src/parse/processes.js` | reviewed at `f127ace` (`tasklist /NH` fallback uses a fixed arg array, 1.5 s timeout, 4 MB cap, stderr ignored) |
 | Logs | `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js` | reviewed at `f127ace`; F-14 / F-15 open (unbounded per-poll read, unbounded unterminated line) |
-| SQLite | `src/collectors/sqlite.js` | reviewed at `f127ace`; F-16 / F-17 open (synchronous `COUNT(*)` blocks the loop; write-capable fallback open on runtimes without `readOnly`) |
+| SQLite | `src/collectors/sqlite.js` | reviewed at `aae1c9e`; F-16 / F-17 open (synchronous `COUNT(*)` around line 171 blocks the loop; write-capable fallback open at line 65 on runtimes without `readOnly`) |
 | System | `src/collectors/system.js`, `src/parse/system.js` | reviewed at `f127ace`; `df -kP` via `execFileSync` with fixed args, 1.5 s timeout, 1 MB cap; no findings beyond info note on `df` resolved via `PATH` |
 | UI | `src/ui/index.html`, `src/ui/icon.svg` | `index.html` / `icon.svg` reviewed statically at `f127ace`: one local deferred script, one local stylesheet, inline SVG only, no `style=` attributes, no `on*` handlers, no `javascript:`/`data:` URLs; only external URL is a navigational GitHub link with `rel="noopener noreferrer"` |
-| UI (dynamic) | `src/ui/app.js`, `src/ui/app.css` | awaiting merge; must verify no `innerHTML`/`outerHTML`/`insertAdjacentHTML` with server data, no `javascript:`/`data:text/html` hrefs, no inline handlers or `style=` URLs to remote origins, no `eval`/`new Function`, token never read or written by script, `EventSource` URL carries no token, all server strings through `textContent`/`createElement` |
+| UI (dynamic) | `src/ui/app.js`, `src/ui/app.css` | `app.js` (1371 lines) reviewed statically at `31133d8`: all server strings via `textContent`/`createElement`, no `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`, no `eval`/`new Function`, no dynamic `href`/`src`, no `localStorage`/`document.cookie`, `EventSource("/api/stream")` carries no token, `JSON.parse` in try/catch, no findings. Still to verify live with hostile log fixtures when `app.css` lands and the bundle is rebuilt |
 | Network / insights / demo | `src/collectors/network.js`, `src/parse/sockets.js`, `src/insights.js`, `src/demo.js` | awaiting merge; verify `ss`/`netstat` via fixed arg arrays with timeouts and caps, parser ReDoS, no shell, evidence strings plain text |
 | Packaging | `Dockerfile`, `docker-compose.yml`, `packaging/mothlight.service`, `scripts/install.sh`, workflow | awaiting merge; verify token is not baked into images, env files are 0600, journal banner exposure is documented, container binds explicitly, no `curl | sh` self-pipe |
