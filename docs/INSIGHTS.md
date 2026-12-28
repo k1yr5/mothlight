@@ -109,7 +109,7 @@ The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are
 
 ### `sqlite-big` — a table has a million rows or more
 
-**Fires when:** any table in an inspected database has 1,000,000 rows or more (`note`). One observation covers them all: it names the largest table and its row count, and its evidence lists up to five tables with their database name and row count.
+**Fires when:** any table in an inspected database has 1,000,000 rows or more (`note`). One observation covers them all: it names the largest table and its row count, and its evidence lists up to five tables with their database name and row count. mothlight inspects up to 60 tables per database, in name order; a table beyond that limit is not counted or listed.
 
 **What it means:** this is context, not a fault. A large table is perfectly healthy. It is noted because it explains slower `COUNT(*)`, longer backups and queries that need the right index. On the demo host, `orders` in `shop.sqlite` is the example.
 
@@ -117,9 +117,9 @@ The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are
 
 ### `sqlite-error-<name>` — a database could not be read
 
-**Fires when:** a file passed with `--db` comes back `ok: false` (`notice`). Each unreadable database gets its own observation, with id `sqlite-error-<name>` using the file's base name. The detail names the path and the error reported by the database layer, and the evidence is the path itself.
+**Fires when:** a file passed with `--db` comes back `ok: false` (`notice`). Each unreadable database gets its own observation, with id `sqlite-error-<name>` using the file's base name. The detail names the path and the short error reported by the database layer (the error text is capped at 200 characters and has directory paths reduced to the file name), and the evidence is the path itself.
 
-**What it means:** mothlight could not inspect that file. Common reasons: the path is wrong, the user running mothlight lacks read permission, the file is not a SQLite database, or it is locked in a way that blocks even a read-only open. mothlight never creates a missing file and never runs a write against a database: on Node.js 22.5 and newer the file is opened with `{ readOnly: true }`, and a runtime that rejects that option is switched to `PRAGMA query_only = ON` before anything is read.
+**What it means:** mothlight could not inspect that file. Common reasons: the path is wrong, the user running mothlight lacks read permission, the file is not a SQLite database, or it is locked in a way that blocks even a read-only open. mothlight never creates a missing file and never runs a write against a database: the file is opened with `{ readOnly: true }`, and on a runtime that rejects or ignores that option it is opened through a SQLite `mode=ro` URI with `PRAGMA query_only = ON` as a second layer — never a read-write handle. If the read-only open fails, that error is reported instead.
 
 **What to do:** check the path and the permissions from [Permissions](USAGE.md#permissions), and try reading the file as the same user with a tool like `sqlite3`. If the file lives in a directory mothlight cannot enter, it will report this error too.
 

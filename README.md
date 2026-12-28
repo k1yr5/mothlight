@@ -24,9 +24,9 @@ mothlight opens on **Pulse**, with a short list of observations at the top and t
 
 - **Pulse** — a one-line headline, a short list of plain-language observations built from fixed thresholds (a disk filling up, a public port you may not have meant to open, errors piling up in one log, a SQLite WAL file that has grown large), and four tiles for CPU, memory, the fullest disk and network traffic, each with a sparkline drawn from the in-memory history. Below them sit the listening ports, the busiest processes and the databases. The snapshot behind the page also carries per-core CPU, swap, load average, uptime, every disk and temperatures; `--json` or `/api/snapshot` gives you all of it.
 - **Logs** — follows your log files from the end and keeps going through rotation and truncation. It understands JSON lines, Docker `-json.log` files, nginx error and access lines, syslog priority and plain keyword levels. Filter by level or source, search the text, and watch error and warning counts move.
-- **Network** — every interface with its addresses and current receive/transmit rates, all listening TCP and UDP sockets with the owning process and PID, whether each is reachable from outside the machine, a summary of TCP connections, and the remote peers with the most connections.
+- **Network** — every interface with its addresses and current receive/transmit rates, all listening TCP and UDP sockets with the owning process and PID, whether each is reachable from outside the machine, a summary of TCP connections, and the remote endpoints with the most connections, grouped by address, port and connection state.
 - **Processes** — the top 15 processes by CPU: PID, user, CPU and memory percentages, resident memory, elapsed time and full command.
-- **Databases** — each SQLite file opened read-only: file size, WAL and shared-memory sizes, page size and count, free pages, and every table with its row count and column count.
+- **Databases** — each SQLite file opened read-only: file size, WAL and shared-memory sizes, page size and count, free pages, and up to 60 tables (in name order) with their row and column counts.
 
 ## Screenshots
 
@@ -55,7 +55,7 @@ cd mothlight
 node mothlight.js --demo
 ```
 
-Then open <http://127.0.0.1:4280>. You need Node.js 22.5 or newer; there is nothing to install.
+Then open <http://127.0.0.1:4280>. You need Node.js 22.5 or newer; there is nothing to install. Rather not clone? Download `mothlight.js` from the [latest release](https://github.com/k1yr5/mothlight/releases/latest) and run `node mothlight.js --demo` in the folder where you saved it.
 
 `--demo` runs a simulated server named `kestrel-vps`: three fictional log sources, two SQLite files, a disk that slowly fills, a public database port and occasional 502s. It never touches your real logs, processes, sockets or databases, so you can look around freely. In an interactive terminal the browser opens for you; pass `--no-open` to stop that.
 
@@ -141,6 +141,7 @@ Packaging is included in the repository:
 - [Insights](docs/INSIGHTS.md) — every observation rule, its thresholds and what to do about it.
 - [FAQ](docs/FAQ.md) — honest answers to the questions people actually ask.
 - [Security](docs/SECURITY.md) — the security posture in plain terms.
+- [Demo host](docs/DEMO.md) — what `--demo` simulates on `kestrel-vps` and how its numbers drift.
 - [Contributing](CONTRIBUTING.md) — how to help, and the rules that keep mothlight small.
 - [Changelog](CHANGELOG.md)
 
