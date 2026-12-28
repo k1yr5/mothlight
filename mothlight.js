@@ -4262,8 +4262,12 @@ function parseWindowsProcesses(textOrJson) {
 // to "'" before matching, and the unit accepts the Cyrillic K/KB spellings
 // some localized builds print. Builds that cannot read a working set print
 // "N/A"; such rows are kept with rssBytes 0.
+//
+// The image name is greedy so names that contain spaces and digits (for
+// example "my 2 app.exe" or "helper 64 v2.exe") keep their whole name and
+// the row still resolves its real PID from the right-hand columns.
 const TASKLIST_ROW =
-  /^\s*(.+?)\s+(\d+)\s+(.+?)\s+(\d+)\s+(?:N\/A(?:\s*(?:K|\u041A)\s*[B\u0411\u0431]?)?|([\d.,'\s]+?)\s*(?:K|\u041A)\s*[B\u0411\u0431]?)\s*$/i;
+  /^\s*(.+)\s+(\d+)\s+(\S.*?)\s+(\d+)\s+(?:N\/A(?:\s*(?:K|\u041A)\s*[B\u0411\u0431]?)?|([\d.,'\s]+?)\s*(?:K|\u041A)\s*[B\u0411\u0431]?)\s*$/i;
 
 function normalizeTasklistText(input) {
   return toText(input)

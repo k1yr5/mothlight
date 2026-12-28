@@ -451,6 +451,29 @@ test('parseTasklist: space-grouped and no-break-space memory units', () => {
   assert.equal(spaced[0].rssBytes, 51200 * 1024);
 });
 
+test('parseTasklist: image names containing spaces and digits keep their real pid', () => {
+  const text = [
+    'Image Name                     PID Session Name        Session#    Mem Usage',
+    '========================= ======== ================ =========== ============',
+    'my 2 app.exe                   55 Console                    1     51,200 K',
+    '7zFM.exe                     7788 Console                    1     12,345 K',
+    'helper 64 v2.exe              901 RDP-Tcp#0                 2      4,096 K',
+    'Memory Compression             432 Services                   0    128,512 K',
+    'pack 3 tool 9.exe             1234 Services                   0        N/A',
+  ].join('\r\n');
+  const list = parseTasklist(text);
+  assert.deepEqual(list.map((p) => [p.pid, p.name, p.rssBytes]), [
+    [55, 'my 2 app.exe', 51200 * 1024],
+    [7788, '7zFM.exe', 12345 * 1024],
+    [901, 'helper 64 v2.exe', 4096 * 1024],
+    [432, 'Memory Compression', 128512 * 1024],
+    [1234, 'pack 3 tool 9.exe', 0],
+  ]);
+  // The existing single-space fixture stays intact.
+  const spaced = parseTasklist('my app.exe  321  RDP-Tcp#0   2   51 200 K');
+  assert.deepEqual(spaced.map((p) => [p.pid, p.name, p.rssBytes]), [[321, 'my app.exe', 51200 * 1024]]);
+});
+
 test('parseTasklist: dot and apostrophe grouping, Cyrillic unit and N/A memory', () => {
   const text = [
     'Image Name                     PID Session Name        Session#    Mem Usage',
