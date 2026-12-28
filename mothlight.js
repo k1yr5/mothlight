@@ -1293,8 +1293,13 @@ const { pathToFileURL } = require("node:url");
 
 const MAX_TABLES = 60;
 const MAX_ERROR_LENGTH = 200;
+// SQLite reserves every case variant of the "sqlite_" prefix, so the internal tables
+// (sqlite_sequence, sqlite_stat1, ...) are exactly the names that start with that literal prefix.
+// GLOB is used instead of LIKE because in LIKE the "_" is a single-character wildcard and ASCII
+// matching is case-insensitive: `name NOT LIKE 'sqlite_%'` would also hide user tables such as
+// "SQLiteUsers", "sqliteXlog" or "sqlite3".
 const TABLE_LIST_SQL =
-  `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ` +
+  `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ` +
   `ORDER BY name LIMIT ${MAX_TABLES}`;
 
 // Loaded lazily so requiring this module never fails on a runtime without node:sqlite;

@@ -990,3 +990,78 @@ test("fallback read-only open reports an error for a missing file without creati
   assert.equal(fs.existsSync(readOnlyUri(missing)), false);
   assert.deepEqual(listDir(dir), []);
 });
+
+test("lists user tables whose names start with 'sqlite' and excludes only internal sqlite_ tables", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "prefix.sqlite");
+  createDb(
+    file,
+    `CREATE TABLE SQLiteUsers (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT);
+     INSERT INTO SQLiteUsers (email) VALUES ('a@example.test'), ('b@example.test');
+     CREATE TABLE sqliteXlog (a);
+     INSERT INTO sqliteXlog VALUES (1);
+     CREATE TABLE sqliteZ (a, b);
+     CREATE TABLE sqlite3 (a, b, c);
+     ANALYZE;`
+  );
+  // Confirm the fixture really holds internal tables that must stay hidden.
+  const check = openReadOnly(file);
+  try {
+    const all = check
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+      .all()
+      .map((row) => row.name);
+    assert.ok(all.includes("sqlite_sequence"), "AUTOINCREMENT should create sqlite_sequence");
+    assert.ok(all.includes("sqlite_stat1"), "ANALYZE should create sqlite_stat1");
+  } finally {
+    check.close();
+  }
+  const before = snapshotFile(file);
+  const dirBefore = listDir(dir);
+
+  const record = collectOne(file);
+
+  assert.equal(record.ok, true);
+  assert.equal(record.error, null);
+  // Code-unit order: "SQLiteUsers" sorts before lowercase names; only names with the literal
+  // reserved prefix "sqlite_" are internal, so the four user tables are all listed.
+  assert.deepEqual(record.tables, [
+    { name: "SQLiteUsers", rows: 2, columns: 2 },
+    { name: "sqlite3", rows: 0, columns: 3 },
+    { name: "sqliteXlog", rows: 1, columns: 1 },
+    { name: "sqliteZ", rows: 0, columns: 2 },
+  ]);
+  assert.equal(record.tableCount, 4);
+  assert.deepEqual(snapshotFile(file), before);
+  assert.deepEqual(listDir(dir), dirBefore);
+});
+
+test("reports a non-default page size and reads a UTF-16 encoded database", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "wide.sqlite");
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec("PRAGMA page_size = 8192;");
+    writer.exec("PRAGMA encoding = 'UTF-16';");
+    writer.exec("CREATE TABLE naïve (x, y); INSERT INTO naïve VALUES (1, 2), (3, NULL);");
+    assert.equal(writer.prepare("PRAGMA page_size").get().page_size, 8192);
+  } finally {
+    writer.close();
+  }
+  const before = snapshotFile(file);
+  const dirBefore = listDir(dir);
+
+  const record = collectOne(file);
+
+  assert.equal(record.ok, true);
+  assert.equal(record.error, null);
+  assert.equal(record.pageSize, 8192);
+  assert.deepEqual(
+    { pageSize: record.pageSize, pageCount: record.pageCount, freelistCount: record.freelistCount },
+    directPragmas(file)
+  );
+  assert.deepEqual(record.tables, [{ name: "naïve", rows: 2, columns: 2 }]);
+  assert.equal(record.tableCount, 1);
+  assert.deepEqual(snapshotFile(file), before);
+  assert.deepEqual(listDir(dir), dirBefore);
+});
