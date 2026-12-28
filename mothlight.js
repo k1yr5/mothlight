@@ -3136,7 +3136,7 @@ const THRESHOLDS = {
 };
 
 function finiteNum(v) {
-  if (v === null || v === undefined || typeof v === "boolean") return null;
+  if (v === null || v === undefined || typeof v === "boolean" || typeof v === "symbol") return null;
   if (typeof v === "string" && v.trim() === "") return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
@@ -3149,11 +3149,7 @@ function num(v) {
 
 function pidOf(proc) {
   if (!proc || typeof proc !== "object") return null;
-  const raw = proc.pid;
-  if (raw === null || raw === undefined || typeof raw === "boolean") return null;
-  if (typeof raw === "string" && raw.trim() === "") return null;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
+  return finiteNum(proc.pid);
 }
 
 function cleanText(v) {
@@ -3175,8 +3171,13 @@ function dbLabel(db) {
   return baseName(cleanText(db && db.path)) || "database";
 }
 
+function diskMount(disk, fallback) {
+  return cleanText(disk && disk.mount) || fallback;
+}
+
 function addrPort(listener, port) {
-  const addr = cleanText(listener.addr) || (listener.family === "ipv6" ? "::" : "0.0.0.0");
+  let addr = cleanText(listener.addr) || (listener.family === "ipv6" ? "::" : "0.0.0.0");
+  if (addr.includes(":") && !(addr.startsWith("[") && addr.endsWith("]"))) addr = `[${addr}]`;
   return `${addr}:${port}`;
 }
 
@@ -3265,10 +3266,10 @@ function evaluate(input) {
     out.push({
       id: "disk-high",
       severity,
-      title: `Disk ${worst.mount || "?"} is ${fmtPct(pct)} full`,
-      detail: `Only ${fmtBytes(worst.availBytes)} is free on ${worst.mount || "that disk"} (${fmtBytes(worst.totalBytes)} total). Clear old logs or move data before it fills up${severity === "warn" ? " — writes can start failing soon" : ""}.`,
+      title: `Disk ${diskMount(worst, "?")} is ${fmtPct(pct)} full`,
+      detail: `Only ${fmtBytes(worst.availBytes)} is free on ${diskMount(worst, "that disk")} (${fmtBytes(worst.totalBytes)} total). Clear old logs or move data before it fills up${severity === "warn" ? " — writes can start failing soon" : ""}.`,
       evidence: highDisks.map(
-        (d) => `${d.mount || "?"} — ${fmtPct(d.usedPct)} used, ${fmtBytes(d.availBytes)} free of ${fmtBytes(d.totalBytes)}`
+        (d) => `${diskMount(d, "?")} — ${fmtPct(d.usedPct)} used, ${fmtBytes(d.availBytes)} free of ${fmtBytes(d.totalBytes)}`
       ),
     });
   }
@@ -3484,7 +3485,7 @@ function evaluate(input) {
   if (out.length === 0) {
     const measured = disks.filter((d) => finiteNum(d.usedPct) !== null);
     const worstDisk = measured.slice().sort((a, b) => num(b.usedPct) - num(a.usedPct))[0];
-    const diskPart = worstDisk ? `disk ${fmtPct(worstDisk.usedPct)} on ${worstDisk.mount || "/"}` : "disk usage not measured";
+    const diskPart = worstDisk ? `disk ${fmtPct(worstDisk.usedPct)} on ${diskMount(worstDisk, "/")}` : "disk usage not measured";
     out.push({
       id: "all-clear",
       severity: "note",

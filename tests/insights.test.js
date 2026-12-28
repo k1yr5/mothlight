@@ -174,6 +174,27 @@ test('disk-high: the worst disk sets title and severity, evidence lists every di
   assert.match(notice.evidence[1], /^\/ /);
 });
 
+test('disk-high and all-clear keep plain wording when a mount label is missing or not text', () => {
+  const out = evaluateChecked(makeInput({
+    system: { disks: [{ mount: {}, totalBytes: 10 * GIB, availBytes: 512 * MIB, usedPct: 95 }] },
+  }));
+  const ins = find(out, 'disk-high');
+  assert.ok(ins);
+  assert.equal(ins.severity, 'warn');
+  assert.equal(ins.title, 'Disk ? is 95% full');
+  assert.ok(ins.detail.startsWith('Only 512 MiB is free on that disk (10 GiB total).'));
+  assert.deepEqual(ins.evidence, ['? \u2014 95% used, 512 MiB free of 10 GiB']);
+
+  const quiet = evaluateChecked(makeInput({
+    system: { disks: [{ mount: ['/'], totalBytes: 10 * GIB, availBytes: 6 * GIB, usedPct: 40 }] },
+  }));
+  assert.deepEqual(quiet.map((i) => i.id), ['all-clear']);
+  assert.equal(quiet[0].detail, 'Nothing crosses a threshold right now: CPU at 10%, memory at 25%, disk 40% on /.');
+  for (const text of [ins.title, ins.detail, ...ins.evidence, quiet[0].detail]) {
+    assert.ok(!text.includes('[object'), `no object leaks: ${text}`);
+  }
+});
+
 // ------------------------------------------------------------------ mem-high
 
 test('mem-high: below 88% is quiet, 88% is a notice, 95% is a warn', () => {
@@ -513,8 +534,25 @@ test('port-open: unknown owners read "an unknown process" and a missing pid is n
 
   const mdns = find(out, 'port-open-5353');
   assert.ok(mdns);
-  assert.match(mdns.evidence[0], /5353 \u2014 avahi-daemon$/);
+  assert.equal(mdns.evidence[0], '[::]:5353 \u2014 avahi-daemon');
+  assert.ok(mdns.detail.includes('[::]:5353'));
   assert.ok(!mdns.evidence[0].includes('pid'));
+});
+
+test('port-open: bare or missing IPv6 addresses are wrapped in brackets in detail and evidence', () => {
+  const ports = [
+    { proto: 'tcp', family: 'ipv6', port: 8443, public: true, process: 'app', pid: 10 },
+    { proto: 'tcp', family: 'ipv6', addr: '2001:db8::5', port: 9000, public: true, process: 'api', pid: 11 },
+    { proto: 'tcp', family: 'ipv6', addr: '[::]', port: 9001, public: true, process: 'web', pid: 12 },
+    { proto: 'tcp', addr: '::', port: 9100, public: true, process: 'bare', pid: 13 },
+  ];
+  const out = evaluateChecked(makeInput({ network: { ports } }));
+  assert.deepEqual(find(out, 'port-open-8443').evidence, ['[::]:8443 \u2014 app (pid 10)']);
+  assert.ok(find(out, 'port-open-8443').detail.startsWith('app (pid 10) is listening on [::]:8443 '));
+  assert.deepEqual(find(out, 'port-open-9000').evidence, ['[2001:db8::5]:9000 \u2014 api (pid 11)']);
+  assert.ok(find(out, 'port-open-9000').detail.includes('[2001:db8::5]:9000'));
+  assert.deepEqual(find(out, 'port-open-9001').evidence, ['[::]:9001 \u2014 web (pid 12)']);
+  assert.deepEqual(find(out, 'port-open-9100').evidence, ['[::]:9100 \u2014 bare (pid 13)']);
 });
 
 test('port-open: a later listener with an owner still names the process in the detail', () => {
@@ -1144,6 +1182,32 @@ test('tolerates deeply frozen input and never mutates it, even when every rule f
   ]);
   assert.deepEqual(evaluate(input), out);
   assert.equal(JSON.stringify(input), before);
+});
+
+test('symbol values in numeric fields are treated as missing instead of throwing', () => {
+  const missing = Symbol('missing');
+  const input = makeInput({
+    system: {
+      cpu: { cores: missing, usagePct: missing },
+      mem: { usedPct: missing, swapTotalBytes: missing, swapUsedPct: missing },
+      load: [missing, missing, missing],
+      uptimeSec: missing,
+      disks: [{ mount: '/', totalBytes: 100 * GIB, availBytes: 40 * GIB, usedPct: missing }],
+    },
+    processes: [{ pid: missing, name: 'busy', cpuPct: 99, memPct: 10, rssBytes: 100 * MIB }],
+    network: { ports: [{ port: 8080, public: true, addr: missing, process: 'node', pid: missing }] },
+    logStats: { errors5m: missing, errorsPrev5m: missing, topErrorSource: missing },
+    dbs: [{ name: 'shop.sqlite', ok: true, walBytes: missing, tables: [{ name: 'orders', rows: missing }] }],
+  });
+  const out = evaluateChecked(input);
+  assert.deepEqual(out.map((i) => i.id), ['cpu-high', 'port-open-8080']);
+  const cpu = find(out, 'cpu-high');
+  assert.equal(cpu.title, 'busy is taking 99% CPU');
+  assert.deepEqual(cpu.evidence, ['busy \u2014 99% CPU']);
+  assert.ok(cpu.detail.includes('overall CPU 0%'));
+  const port = find(out, 'port-open-8080');
+  assert.deepEqual(port.evidence, ['0.0.0.0:8080 \u2014 node']);
+  assert.ok(port.detail.startsWith('node is listening on 0.0.0.0:8080 '));
 });
 
 test('numeric strings in snapshot fields are read as numbers at the thresholds', () => {
