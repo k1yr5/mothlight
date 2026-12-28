@@ -1730,7 +1730,7 @@ __modules["collectors/system.js"] = function (module, exports, require) {
 const os = require('node:os');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
-const { parseMeminfo, parseDf, filterDisks, parseThermal, zeroMem, round1, clampPct } = require('../parse/system.js');
+const { parseMeminfo, parseDf, filterDisks, dedupeDisks, parseThermal, zeroMem, round1, clampPct } = require('../parse/system.js');
 
 const DF_TIMEOUT_MS = 1500;
 const DF_MAX_BUFFER = 1024 * 1024;
@@ -2079,8 +2079,9 @@ function createSystemCollector(opts = {}) {
     if (stdout !== null && stdout !== undefined && stdout !== '') {
       // parseDf is a faithful parser; drop autofs placeholders, devfs,
       // optical media and 100%-full read-only snap/mounted-image loop devices
-      // so they never show up as full disks.
-      parsed = attempt(() => filterDisks(parseDf(stdout)), []);
+      // so they never show up as full disks, then collapse repeated rows for
+      // the same filesystem (container file bind mounts).
+      parsed = attempt(() => dedupeDisks(filterDisks(parseDf(stdout))), []);
     }
     if (Array.isArray(parsed) && parsed.length > 0) return parsed;
     const root = attempt(() => diskFromStatfs('/', 'statfs', statfs('/')), null);
@@ -5765,6 +5766,31 @@ function filterDisks(disks) {
 }
 
 /**
+ * Collapse duplicate rows for the same mounted filesystem. Containers often
+ * bind-mount single files from the same device (for example /etc/hosts,
+ * /etc/hostname and /etc/resolv.conf inside Docker), which df lists as
+ * separate rows with identical filesystem name and counters. The first row
+ * wins; rows whose filesystem, sizes or percentage differ are kept.
+ * Non-array input yields [].
+ *
+ * @param {Array<object>} disks
+ * @returns {Array<object>}
+ */
+function dedupeDisks(disks) {
+  if (!Array.isArray(disks)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const disk of disks) {
+    if (!disk || typeof disk !== 'object') continue;
+    const key = JSON.stringify([disk.fs, disk.totalBytes, disk.usedBytes, disk.availBytes, disk.usedPct]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(disk);
+  }
+  return out;
+}
+
+/**
  * Parse /proc/stat CPU time lines: the aggregate `cpu` row and each
  * `cpuN` row. Times are USER_HZ ticks. Non-CPU rows (intr, ctxt, btime,
  * processes, ...) are ignored.
@@ -5879,6 +5905,7 @@ module.exports = {
   parseMeminfo,
   parseDf,
   filterDisks,
+  dedupeDisks,
   isStorageDisk,
   parseProcStat,
   parseThermal,

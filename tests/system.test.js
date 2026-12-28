@@ -9,6 +9,7 @@ const {
   parseMeminfo,
   parseDf,
   filterDisks,
+  dedupeDisks,
   isStorageDisk,
   parseProcStat,
   parseThermal,
@@ -371,6 +372,42 @@ test('filterDisks: drops zero-sized autofs, devfs, read-only images and full loo
   assert.equal(isStorageDisk({ ...disk('/dev/loop0'), availBytes: 1 }), true);
 });
 
+test('dedupeDisks: collapses identical same-filesystem rows and keeps distinct ones', () => {
+  const disk = (fs, mount, extra = {}) => ({
+    mount,
+    fs,
+    totalBytes: 100 * KIB,
+    usedBytes: 40 * KIB,
+    availBytes: 60 * KIB,
+    usedPct: 40,
+    ...extra,
+  });
+  const rows = [
+    disk('/dev/sda1', '/'),
+    disk('/dev/sda1', '/etc/hosts'),
+    disk('/dev/sda1', '/etc/hostname'),
+    disk('/dev/sda1', '/etc/resolv.conf'),
+    disk('/dev/sda1', '/mnt/other-size', { totalBytes: 200 * KIB }),
+    disk('tmpfs', '/dev'),
+    disk('shm', '/dev/shm', { totalBytes: 100 * KIB, usedBytes: 0, availBytes: 100 * KIB, usedPct: 0 }),
+  ];
+  // First occurrence wins.
+  assert.deepEqual(
+    dedupeDisks(rows).map((d) => `${d.fs}@${d.mount}`),
+    ['/dev/sda1@/', '/dev/sda1@/mnt/other-size', 'tmpfs@/dev', 'shm@/dev/shm']
+  );
+  // Same name and size but a different percentage is a different row.
+  assert.deepEqual(
+    dedupeDisks([disk('/dev/sda1', '/'), disk('/dev/sda1', '/x', { usedPct: 41 })]).map((d) => d.mount),
+    ['/', '/x']
+  );
+  // Non-arrays and junk entries never throw.
+  assert.deepEqual(dedupeDisks(null), []);
+  assert.deepEqual(dedupeDisks(undefined), []);
+  assert.deepEqual(dedupeDisks('nope'), []);
+  assert.deepEqual(dedupeDisks([null, undefined, 42, disk('tmpfs', '/run'), disk('tmpfs', '/run')]).length, 1);
+});
+
 // ---------------------------------------------------------------------------
 // parseProcStat
 // ---------------------------------------------------------------------------
@@ -730,6 +767,40 @@ test('collector (unix): snap squashfs, devfs and autofs rows never surface as fu
   );
   assert.equal(exec.calls.length, 1);
   assert.equal(snap.disks.some((d) => d.usedPct >= 85), false);
+});
+
+test('collector (unix): container file bind-mount duplicates collapse to one row', () => {
+  const text = [
+    'Filesystem     1024-blocks      Used Available Capacity Mounted on',
+    'overlay         104857600  40000000  64857600      39% /',
+    'tmpfs               65536         0     65536       0% /dev',
+    'shm                 65536         0     65536       0% /dev/shm',
+    '/dev/sda1       104857600  40000000  64857600      39% /etc/hosts',
+    '/dev/sda1       104857600  40000000  64857600      39% /etc/hostname',
+    '/dev/sda1       104857600  40000000  64857600      39% /etc/resolv.conf',
+    'tmpfs            16433136         0  16433136       0% /sys/fs/cgroup',
+  ].join('\n');
+  const exec = makeExec(text);
+  const collector = createSystemCollector(
+    baseOpts({
+      execFn: exec,
+      statfs: () => {
+        throw new Error('statfs should not be needed when df works');
+      },
+    })
+  );
+  const snap = collector.collect();
+  assert.deepEqual(
+    snap.disks.map((d) => [d.fs, d.mount, d.usedPct]),
+    [
+      ['overlay', '/', 39],
+      ['tmpfs', '/dev', 0],
+      ['shm', '/dev/shm', 0],
+      ['/dev/sda1', '/etc/hosts', 39],
+      ['tmpfs', '/sys/fs/cgroup', 0],
+    ]
+  );
+  assert.equal(exec.calls.length, 1);
 });
 
 test('collector (unix): falls back to statfs("/") when df returns null, empty, junk or throws', () => {
