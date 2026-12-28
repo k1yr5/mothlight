@@ -176,8 +176,11 @@ function parseWindowsProcesses(textOrJson) {
   return out;
 }
 
-// Image Name, PID, Session Name, Session#, Mem Usage ("12,345 K")
-const TASKLIST_ROW = /^\s*(.+?)\s+(\d+)\s+(.+?)\s+(\d+)\s+([\d.,]+)\s*K\s*$/;
+// Image Name, PID, Session Name, Session#, Mem Usage. Memory is printed with
+// locale-specific grouping: "12,345 K" (en-US), "12.345 K" (de/fr), "12 345 K"
+// or narrow/no-break spaces. No-break spaces are normalised to plain spaces
+// before matching so `\s` accepts every variant.
+const TASKLIST_ROW = /^\s*(.+?)\s+(\d+)\s+(.+?)\s+(\d+)\s+([\d.,\s]+?)\s*K\s*$/;
 
 /**
  * Parse the default table output of Windows `tasklist` as a fallback source
@@ -188,7 +191,7 @@ const TASKLIST_ROW = /^\s*(.+?)\s+(\d+)\s+(.+?)\s+(\d+)\s+([\d.,]+)\s*K\s*$/;
  * @returns {Array<object>}
  */
 function parseTasklist(text) {
-  const raw = toText(text);
+  const raw = toText(text).replace(/[\u00A0\u202F\u2009]/g, ' ');
   if (!raw.trim()) return [];
   const out = [];
   for (const line of raw.split(/\r?\n/)) {

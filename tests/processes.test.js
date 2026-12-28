@@ -16,6 +16,8 @@ const {
   UNIX_ARGS,
   WINDOWS_TIMEOUT_MS,
   UNIX_TIMEOUT_MS,
+  TASKLIST_ARGS,
+  TASKLIST_TIMEOUT_MS,
 } = require('../src/collectors/processes.js');
 
 const PS_HEADER = '  PID  PPID USER     %CPU %MEM    RSS     ELAPSED COMMAND';
@@ -394,6 +396,130 @@ test('collector (win32): failures and unreadable output yield []', () => {
     createProcessCollector({ platform: 'win32', exec: makeExec(null), totalmem: () => 1024 }).collect(),
     []
   );
+});
+
+test('parseTasklist: space-grouped and no-break-space memory units', () => {
+  const text = [
+    'Image Name                     PID Session Name        Session#    Mem Usage',
+    '========================= ======== ================ =========== ============',
+    'firefox.exe                  4242 Console                    1       12 345 K',
+    'explorer.exe                  900 Console                    1   24\u00A0576 K',
+    'teams.exe                    5150 Console                    1    8\u202F192 K',
+    'notepad.exe                   777 Console                    1        4 K',
+    'junk line without memory',
+    'Image Name                     PID Session Name        Session#    Mem Usage',
+  ].join('\n');
+  const list = parseTasklist(text);
+  assert.deepEqual(list.map((p) => p.name), ['firefox.exe', 'explorer.exe', 'teams.exe', 'notepad.exe']);
+  assert.deepEqual(list.map((p) => p.pid), [4242, 900, 5150, 777]);
+  assert.deepEqual(list.map((p) => p.rssBytes), [12345 * 1024, 24576 * 1024, 8192 * 1024, 4 * 1024]);
+  // Session names with spaces still resolve to the right memory column.
+  const spaced = parseTasklist('my app.exe  321  RDP-Tcp#0   2   51 200 K');
+  assert.equal(spaced.length, 1);
+  assert.equal(spaced[0].name, 'my app.exe');
+  assert.equal(spaced[0].rssBytes, 51200 * 1024);
+});
+
+function tasklistFixture(rows) {
+  const lines = [
+    'Image Name                     PID Session Name        Session#    Mem Usage',
+    '========================= ======== ================ =========== ============',
+  ];
+  for (const [name, pid, kib] of rows) {
+    lines.push(`${name.padEnd(26)} ${String(pid).padStart(6)} Console                    1 ${kib.toLocaleString('en-US').padStart(12)} K`);
+  }
+  return lines.join('\r\n');
+}
+
+test('collector (win32): PowerShell failure falls back to tasklist, memory order, top 15', () => {
+  const total = 8 * 1024 * 1024 * 1024;
+  const rows = [];
+  for (let i = 0; i < 20; i += 1) {
+    // Deliberately not sorted: sizes rise with i except for a peak at i=3.
+    rows.push([`app-${i}.exe`, 3000 + i, i === 3 ? 900000 : (i + 1) * 4096]);
+  }
+  const tasklist = tasklistFixture(rows);
+  const exec = makeExec((file) => {
+    if (file === 'powershell') throw new Error('powershell blocked');
+    if (file === 'tasklist') return tasklist;
+    throw new Error(`unexpected ${file}`);
+  });
+  const collector = createProcessCollector({ platform: 'win32', exec, totalmem: () => total });
+  const list = collector.collect();
+
+  assert.equal(exec.calls.length, 2);
+  assert.equal(exec.calls[0].file, 'powershell');
+  assert.equal(exec.calls[1].file, 'tasklist');
+  assert.deepEqual(exec.calls[1].args, ['/NH']);
+  assert.deepEqual(TASKLIST_ARGS, ['/NH']);
+  assert.equal(exec.calls[1].options.timeout, TASKLIST_TIMEOUT_MS);
+  assert.ok(TASKLIST_TIMEOUT_MS > 0 && TASKLIST_TIMEOUT_MS <= WINDOWS_TIMEOUT_MS);
+
+  assert.equal(list.length, 15);
+  for (let i = 1; i < list.length; i += 1) {
+    assert.ok(list[i - 1].rssBytes >= list[i].rssBytes, 'expected rssBytes descending');
+  }
+  assert.equal(list[0].pid, 3003);
+  assert.equal(list[0].name, 'app-3.exe');
+  assert.equal(list[0].command, 'app-3.exe');
+  assert.equal(list[0].rssBytes, 900000 * 1024);
+  assert.equal(list[0].cpuPct, null);
+  assert.equal(list[0].ppid, null);
+  assert.equal(list[0].user, null);
+  assert.equal(list[0].elapsed, null);
+  assert.equal(list[0].memPct, Math.round((900000 / 1024 / 8 / 1024) * 100 * 100) / 100);
+
+  assert.equal(list[1].pid, 3019);
+  assert.equal(list[1].rssBytes, 20 * 4096 * 1024);
+  assert.equal(list[14].pid, 3006); // 7 * 4096 KiB is the 15th largest
+  const pids = new Set(list.map((p) => p.pid));
+  assert.ok(!pids.has(3000), 'smallest row falls outside the top 15');
+  assert.ok(!pids.has(3005), '6 * 4096 KiB is the 16th largest');
+  assert.ok(pids.has(3004) === false, '5 * 4096 KiB is the 17th largest');
+  assert.ok(pids.has(3006));
+});
+
+test('collector (win32): empty or unreadable PowerShell output also falls back to tasklist', () => {
+  const tasklist = tasklistFixture([['node.exe', 8800, 102400], ['System', 4, 1436]]);
+  for (const psOut of ['', '   ', 'not json at all', '[]']) {
+    const exec = makeExec((file) => {
+      if (file === 'powershell') return psOut;
+      if (file === 'tasklist') return tasklist;
+      throw new Error(`unexpected ${file}`);
+    });
+    const list = createProcessCollector({ platform: 'win32', exec, totalmem: () => 0 }).collect();
+    assert.equal(exec.calls.length, 2, `expected tasklist attempt after ${JSON.stringify(psOut)}`);
+    assert.deepEqual(list.map((p) => p.name), ['node.exe', 'System']);
+    assert.equal(list[0].rssBytes, 102400 * 1024);
+    assert.equal(list[0].cpuPct, null);
+    assert.equal(list[0].memPct, null);
+  }
+});
+
+test('collector (win32): PowerShell success never calls tasklist; both failing yields []', () => {
+  const okExec = makeExec((file) => {
+    if (file === 'powershell') return JSON.stringify([{ Id: 5, ProcessName: 'ok', CPU: 1, WorkingSet64: 4096 }]);
+    throw new Error(`unexpected ${file}`);
+  });
+  const okList = createProcessCollector({ platform: 'win32', exec: okExec }).collect();
+  assert.equal(okExec.calls.length, 1);
+  assert.equal(okList[0].name, 'ok');
+
+  const bothFail = makeExec((file) => {
+    if (file === 'powershell') throw new Error('timeout');
+    if (file === 'tasklist') throw new Error('tasklist missing');
+    throw new Error(`unexpected ${file}`);
+  });
+  assert.deepEqual(createProcessCollector({ platform: 'win32', exec: bothFail }).collect(), []);
+  assert.equal(bothFail.calls.length, 2);
+
+  const junkTasklist = makeExec((file) => {
+    if (file === 'powershell') return '';
+    if (file === 'tasklist') return 'INFO: No tasks are running which match the specified criteria.\r\n';
+    throw new Error(`unexpected ${file}`);
+  });
+  assert.deepEqual(createProcessCollector({ platform: 'win32', exec: junkTasklist }).collect(), []);
+  assert.equal(junkTasklist.calls.length, 2);
 });
 
 test('collector (linux): exact ps invocation, cpuPct descending sort, top 15', () => {
