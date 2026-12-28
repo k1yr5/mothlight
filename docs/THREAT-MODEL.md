@@ -18,8 +18,8 @@ since `8a95fde` / `3526e71`. Live re-probe at `6b71f91` (Node 26.13.1, in-proces
 `tok<&>"'123`) confirmed every control below; `npm test` passed 376 of 380 with 4 skipped and 0
 failures; `node scripts/build.mjs --check` is OK (16 modules). Open after this pass: F-05 (cookie
 has no `Secure`), F-16 (synchronous SQLite `COUNT(*)`), F-20 (default `main` install still trusted
-without a checksum), F-21 (floating `node:24-alpine` and action major tags), F-27 and F-28 (both
-low, local or display-only). The eleventh pass at `8a95fde` reviewed the `/proc/net` socket-table
+without a checksum) and F-21 (floating `node:24-alpine` and action major tags); F-27 and F-28 were
+fixed by `af36533` / `2fba603` in late commits (see the end of the twelfth-pass entry below). The eleventh pass at `8a95fde` reviewed the `/proc/net` socket-table
 fallback (`cc82303`, which added F-28), the copytruncate fingerprint (`5fcfdf8`), CI action bumps
 and the F-10 header fix. The previous full passes were at `f3f1756`, `a29e9c4`, `c05f1e0` and
 `8ff4de8`.
@@ -603,6 +603,17 @@ plain `style-src 'self'` CSP, the three cross-origin headers and `Cache-Control:
 `/api/stream` → 24 × 200 and 3 × 503 with `Retry-After: 5`; token-less loopback Host guard → 200
 for `127.0.0.1`, `localhost`, `foo.localhost`, `127.0.0.2`, `[::1]` and 403 for `evil.example`,
 `localhost.evil.example`, `127.0.0.1.evil.example`, `localhost.`. No new finding this pass.
+Late commits landed while this pass was being pushed and were re-read by diff after a rebase:
+`af36533` (`src/parse/processes.js`: bracket scans are memoised in a `Map`, so the Windows
+process-list recovery is linear — probe on Node 26.13.1: 20 KB 4.8 ms, 80 KB 10.8 ms, 160 KB
+25.8 ms, 400 KB 58.5 ms; finding F-27 is fixed, pending a full read of the new scanner next shift),
+`2fba603` (`src/parse/sockets.js`: every IPv4-mapped 127/8 loopback form is treated as private —
+`parseProcNetSockets` probe now returns `public: false` for `[::ffff:7f00:1]`, `[::ffff:7f00:2]`
+and `[::ffff:7f00:35]`; finding F-28 is fixed, pending a full read next shift), `6f94d92`
+(`src/parse/processes.js`: repeated `ps` header rows reset the column edges; local OS output only),
+`50748a9` and `b398da2` (tests and screenshots only), and `fd86455` (`src/ui/app.js`: both About
+shortcuts carry `aria-current`, and navigating to another view calls `window.scrollTo(0, 0)`; no
+new HTML sink, script, storage or cookie access — no finding).
 
 ### Review status
 
