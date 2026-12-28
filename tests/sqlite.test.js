@@ -769,3 +769,88 @@ test("re-reads each file on every collect() call", (t) => {
   assert.deepEqual(third.dbs[0].tables, []);
   assert.equal(fs.existsSync(file), false);
 });
+
+test("breaks name ties by absolute path so output order is independent of input order", (t) => {
+  const dir = tempDir(t);
+  const first = path.join(dir, "a", "shared.sqlite");
+  const second = path.join(dir, "b", "shared.sqlite");
+  fs.mkdirSync(path.dirname(first));
+  fs.mkdirSync(path.dirname(second));
+  createDb(first, "CREATE TABLE from_a (x); INSERT INTO from_a VALUES (1), (2);");
+  createDb(second, "CREATE TABLE from_b (x, y);");
+
+  const forward = collectAll([first, second]);
+  const backward = collectAll([second, first]);
+
+  assert.deepEqual(forward.map((d) => d.path), [first, second]);
+  assert.deepEqual(backward, forward, "input order must not change the sorted output");
+  assert.deepEqual(forward.map((d) => d.id), ["db:" + first, "db:" + second]);
+  assert.deepEqual(forward.map((d) => d.tables), [
+    [{ name: "from_a", rows: 2, columns: 1 }],
+    [{ name: "from_b", rows: 0, columns: 2 }],
+  ]);
+  for (let i = 1; i < forward.length; i += 1) {
+    assert.ok(forward[i - 1].name <= forward[i].name, "names are in ascending code-unit order");
+  }
+});
+
+test("quotes hostile table names and excludes indexes, triggers and analyzer tables", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "hostile.sqlite");
+  // A table name that would terminate the identifier and run extra SQL if it were not quoted.
+  const hostile = 'x"); DROP TABLE plain; --\nit\'s "quoted"';
+  const ident = (name) => '"' + name.replace(/"/g, '""') + '"';
+  createDb(
+    file,
+    `CREATE TABLE plain (a INTEGER, b TEXT);
+     INSERT INTO plain VALUES (1, 'one'), (2, 'two');
+     CREATE TABLE ${ident(hostile)} (k INTEGER, v TEXT, extra BLOB);
+     INSERT INTO ${ident(hostile)} VALUES (10, 'ten', x'00'), (20, 'twenty', NULL), (30, 'thirty', NULL);
+     CREATE INDEX idx_plain_a ON plain (a);
+     CREATE TRIGGER trg_plain AFTER INSERT ON plain BEGIN UPDATE plain SET b = b WHERE a = NEW.a; END;
+     ANALYZE;`
+  );
+  const before = snapshotFile(file);
+  const dirBefore = listDir(dir);
+
+  const record = collectOne(file);
+
+  assert.equal(record.ok, true);
+  assert.equal(record.error, null);
+  assert.equal(record.tableCount, 2);
+  // "plain" sorts before "x..."; the index, trigger, internal sqlite_stat1 table and trigger
+  // side effects are not visible, and the injected DROP TABLE never ran.
+  assert.deepEqual(record.tables, [
+    { name: "plain", rows: 2, columns: 2 },
+    { name: hostile, rows: 3, columns: 3 },
+  ]);
+  assert.deepEqual(snapshotFile(file), before);
+  assert.deepEqual(listDir(dir), dirBefore);
+});
+
+test("reads a database whose file carries the OS read-only attribute", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "readonly.sqlite");
+  createDb(
+    file,
+    "CREATE TABLE guard (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO guard (name) VALUES ('a'), ('b'), ('c');"
+  );
+  fs.chmodSync(file, 0o444);
+  try {
+    const before = snapshotFile(file);
+    const dirBefore = listDir(dir);
+
+    const record = collectOne(file);
+
+    assert.equal(record.ok, true);
+    assert.equal(record.error, null);
+    assert.equal(record.sizeBytes, before.size);
+    assert.deepEqual(record.tables, [{ name: "guard", rows: 3, columns: 2 }]);
+    assert.equal(record.tableCount, 1);
+    // A read-only database is still readable and stays byte-for-byte identical.
+    assert.deepEqual(snapshotFile(file), before);
+    assert.deepEqual(listDir(dir), dirBefore);
+  } finally {
+    fs.chmodSync(file, 0o666);
+  }
+});
