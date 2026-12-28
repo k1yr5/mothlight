@@ -1866,3 +1866,74 @@ test("runtime: a failing component keeps its previous data, records a deduped er
     assert.equal(demoMod.createDemo, realCreateDemo, "the demo factory is restored");
   }
 });
+
+// ---------------------------------------------------------------------------
+// token mode: mixed credentials; HEAD /api/stream slot accounting
+// ---------------------------------------------------------------------------
+
+test("token mode: any valid credential wins over a wrong one, and a wrong ?token= never redirects or sets a cookie", DEMO, async () => {
+  await withServer({ token: SECRET }, async ({ base }) => {
+    const exchange = await httpGet(base + "/api/healthz?token=" + SECRET);
+    assert.equal(exchange.status, 303, "?token= on an API route redirects");
+    const cookiePair = exchange.headers.get("set-cookie").split(";")[0];
+
+    // A stale or wrong credential alongside a valid one does not lock the caller out.
+    const mixed = [
+      ["valid cookie + wrong header", { Cookie: cookiePair, "X-Mothlight-Token": "wrong" }],
+      ["valid cookie + wrong bearer", { Cookie: cookiePair, Authorization: "Bearer wrong" }],
+      ["valid header + wrong bearer", { "X-Mothlight-Token": SECRET, Authorization: "Bearer wrong" }],
+      ["valid bearer + wrong header", { Authorization: `Bearer ${SECRET}`, "X-Mothlight-Token": "wrong" }],
+    ];
+    for (const [label, headers] of mixed) {
+      const r = await httpGet(base + "/api/snapshot", { headers });
+      assert.equal(r.status, 200, `${label}: 200`);
+      assert.equal(r.json.meta.remote, true, `${label}: meta.remote`);
+      assert.equal(r.headers.get("set-cookie"), null, `${label}: no new cookie`);
+      assert.equal(r.headers.get("cache-control"), "no-store", `${label}: cache-control`);
+      assertSecurityHeaders(r.headers, label);
+    }
+
+    // A wrong ?token= beside a valid cookie or header is ignored: no 303, no Location, no cookie.
+    for (const [label, headers] of [
+      ["cookie", { Cookie: cookiePair }],
+      ["header", { "X-Mothlight-Token": SECRET }],
+    ]) {
+      const r = await httpGet(base + "/api/healthz?token=wrong", { headers });
+      assert.equal(r.status, 200, `wrong ?token= with valid ${label}: 200, not a redirect`);
+      assert.deepEqual(r.json, { ok: true, name: "mothlight", version: PKG.version });
+      assert.equal(r.headers.get("location"), null, `wrong ?token= with valid ${label}: no Location`);
+      assert.equal(r.headers.get("set-cookie"), null, `wrong ?token= with valid ${label}: no Set-Cookie`);
+    }
+
+    // All-wrong credentials stay rejected; a valid cookie still opens the app page.
+    const allWrong = await httpGet(base + "/api/snapshot?token=wrong", { headers: { Cookie: "ml_token=wrong", "X-Mothlight-Token": "wrong" } });
+    assert.equal(allWrong.status, 401);
+    assert.deepEqual(allWrong.json, { error: "A token is required." });
+    assert.equal(allWrong.headers.get("set-cookie"), null, "401 sets no cookie");
+
+    const pageWrong = await httpGet(base + "/?token=wrong", { headers: { Cookie: cookiePair } });
+    assert.equal(pageWrong.status, 200, "a valid cookie on / still serves the app when ?token= is wrong");
+    assert.equal(pageWrong.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.equal(pageWrong.headers.get("set-cookie"), null, "no new cookie on the ignored query token");
+  });
+});
+
+test("HEAD /api/stream answers headers only and never consumes one of the 24 SSE client slots", BASE, async () => {
+  await withServer({}, async ({ base }) => {
+    // More HEADs than the live-client cap: if HEAD were counted as a client, the live stream below would get 503.
+    for (let i = 0; i < 30; i++) {
+      const r = await rawRequest(base + "/api/stream", { method: "HEAD" });
+      assert.equal(r.status, 200, `HEAD #${i + 1} status`);
+      assert.match(r.headers["content-type"], /^text\/event-stream/, `HEAD #${i + 1} content-type`);
+      assert.equal(r.text, "", `HEAD #${i + 1} has no body`);
+      assertRawSecurityHeaders(r.headers, `HEAD #${i + 1}`);
+    }
+    const sse = await openSse(base + "/api/stream");
+    try {
+      assert.equal(sse.status, 200, "a live stream still gets a slot after 30 HEAD requests");
+      await waitFor(() => sse.events.find((e) => e.event === "snapshot"), { timeoutMs: 3000, label: "live snapshot after HEADs" });
+    } finally {
+      sse.close();
+    }
+  });
+});

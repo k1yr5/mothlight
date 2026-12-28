@@ -123,6 +123,18 @@ test("node scripts/build.mjs --check exits 0 (bundle.js and mothlight.js are up 
   assert.match(r.stdout, /OK/);
 });
 
+test("build --check works from any working directory (paths resolve from the script location)", CHECK, () => {
+  const r = spawnSync(process.execPath, [BUILD_SCRIPT, "--check"], {
+    cwd: os.tmpdir(),
+    encoding: "utf8",
+    timeout: 15000,
+    windowsHide: true,
+  });
+  assert.equal(r.error, undefined, `spawn error: ${r.error && r.error.message}`);
+  assert.equal(r.status, 0, `build --check from another cwd failed:\nstdout: ${r.stdout}\nstderr: ${r.stderr}`);
+  assert.match(r.stdout, /OK/);
+});
+
 test("a copied mothlight.js --demo --json prints one demo snapshot and exits 0", DEMO_BUNDLE_TEST, async () => {
   const tmp = copyBundleToTemp();
   try {
