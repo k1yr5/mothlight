@@ -54,18 +54,74 @@ function normalizeAddr(addr) {
   return s;
 }
 
+/**
+ * Expand any IPv6 spelling into its eight 16-bit groups (numbers), or null
+ * when the text is not an IPv6 address. Handles "::" compression, surrounding
+ * brackets, a zone index, leading zeros and an embedded dotted-quad tail
+ * ("::ffff:127.0.0.1", "::127.0.0.1", "0:0:0:0:0:ffff:7f00:1").
+ */
+function expandIpv6(addr) {
+  let s = String(addr == null ? '' : addr).trim().toLowerCase();
+  if (s.startsWith('[')) {
+    const close = s.indexOf(']');
+    if (close !== s.length - 1) return null;
+    s = s.slice(1, close);
+  }
+  const zone = s.indexOf('%');
+  if (zone !== -1) s = s.slice(0, zone);
+  if (!s.includes(':')) return null;
+  const lastColon = s.lastIndexOf(':');
+  const tail = s.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const octets = tail.split('.');
+    if (octets.length !== 4) return null;
+    const nums = [];
+    for (const o of octets) {
+      if (!/^\d{1,3}$/.test(o)) return null;
+      const n = Number(o);
+      if (n > 255) return null;
+      nums.push(n);
+    }
+    const hi = ((nums[0] << 8) | nums[1]).toString(16);
+    const lo = ((nums[2] << 8) | nums[3]).toString(16);
+    s = `${s.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (part) => (part === '' ? [] : part.split(':'));
+  const head = parseSide(halves[0]);
+  const rest = halves.length === 2 ? parseSide(halves[1]) : [];
+  let groups;
+  if (halves.length === 2) {
+    const fill = 8 - head.length - rest.length;
+    if (fill < 1) return null;
+    groups = [...head, ...new Array(fill).fill('0'), ...rest];
+  } else {
+    if (head.length !== 8) return null;
+    groups = head;
+  }
+  const out = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    out.push(parseInt(g, 16));
+  }
+  return out;
+}
+
 function isWildcardAddr(addr) {
   const a = normalizeAddr(addr).toLowerCase();
-  return (
-    a === '' || a === '*' || a === '0.0.0.0' || a === '::' ||
-    a === '0:0:0:0:0:0:0:0' || a === '::0' || a === '0.0.0.0.0'
-  );
+  if (a === '' || a === '*' || a === '0.0.0.0' || a === '0.0.0.0.0') return true;
+  // Any all-zero IPv6 spelling: "::", "[::]", "::0", "0:0:0:0:0:0:0:0", "0::0".
+  const groups = expandIpv6(a);
+  return groups !== null && groups.every((g) => g === 0);
 }
+
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
 /**
  * True when a listening address is reachable from outside the loopback
  * interface. Wildcards (0.0.0.0, *, ::) and every non-loopback address are
- * public; 127.*, ::1, ::ffff:127.* and localhost are not.
+ * public; 127.*, ::1 and ::ffff:127.* (in any spelling) and localhost are not.
  */
 function isPublicAddr(addr) {
   const raw = normalizeAddr(addr);
@@ -73,17 +129,26 @@ function isPublicAddr(addr) {
   const a = raw.toLowerCase();
   if (a === 'localhost' || a === 'ip6-localhost' || a === 'ip6-loopback') return false;
   if (isWildcardAddr(a)) return true;
-  // Expand the full IPv4-mapped IPv6 prefix ("0:0:0:0:0:ffff:127.0.0.1") to
-  // the compressed form so every spelling of ::ffff:127.* stays loopback.
-  const expandedMapped = /^(?:0:){5}ffff:(.+)$/.exec(a);
-  const mappedAddr = expandedMapped ? `::ffff:${expandedMapped[1]}` : a;
-  if (mappedAddr.startsWith('::ffff:')) {
-    const mapped = mappedAddr.slice(7);
-    if (mapped.startsWith('127.') || /^7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(mapped)) return false;
+  const v4 = IPV4_RE.exec(a);
+  if (v4) return Number(v4[1]) !== 127;
+  const groups = expandIpv6(a);
+  if (groups) {
+    // ::1 written out: "::1", "::0001", "::0:1", "0:0:0:0:0:0:0:1".
+    if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 &&
+        groups[4] === 0 && groups[5] === 0 && groups[6] === 0 && groups[7] === 1) return false;
+    // IPv4-mapped "::ffff:a.b.c.d" and the IPv4-compatible "::a.b.c.d" form
+    // (both the dotted tail and hex groups, compressed or expanded) follow
+    // the 127.0.0.0/8 loopback rule of plain IPv4.
+    const mapped = groups[4] === 0 && groups[5] === 0xffff;
+    const compatible = groups[5] === 0 && groups[6] !== 0;
+    if (mapped || compatible) return (groups[6] >> 8) !== 127;
     return true;
   }
-  if (mappedAddr === '::1' || a === '0:0:0:0:0:0:0:1' || mappedAddr === '::0.0.0.1') return false;
-  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(a)) return false;
+  // Not a parseable address: keep classifying IPv4-mapped loopback text the
+  // same way rather than flagging it public.
+  if (a.startsWith('::ffff:') && (a.slice(7).startsWith('127.') || /^7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(a.slice(7)))) {
+    return false;
+  }
   return true;
 }
 
@@ -818,6 +883,7 @@ module.exports = {
   parseProcNetFile,
   parseProcNetSockets,
   decodeProcAddr,
+  expandIpv6,
   isPublicAddr,
   isWildcardAddr,
   splitAddrPort,

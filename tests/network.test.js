@@ -12,6 +12,8 @@ const {
   parseProcNetSockets,
   decodeProcAddr,
   isPublicAddr,
+  isWildcardAddr,
+  expandIpv6,
   splitAddrPort,
   finalizePorts,
   summarizeConnections,
@@ -1508,4 +1510,63 @@ test('collector (linux): header-only netstat output falls through to /proc/net t
   }).collect();
   assert.equal(blank.ports.length, 5);
   assert.equal(blank.connections.total, 10);
+});
+
+test('isPublicAddr: every IPv6 spelling of loopback, wildcard and mapped addresses', () => {
+  // loopback in non-canonical spellings (expanded, leading zeros, "::0:1", dotted tails)
+  for (const a of ['::0:1', '::0001', '0::1', '0000:0000:0000:0000:0000:0000:0000:0001',
+    '[::0:1]', '::0.0.0.1', '::127.0.0.1', '::7f00:1', '::ffff:7f00:1',
+    '0:0:0:0:0:ffff:7f00:1', '::FFFF:127.0.0.53', '0:0:0:0:0:ffff:127.0.0.1']) {
+    assert.equal(isPublicAddr(a), false, `expected ${JSON.stringify(a)} to be loopback`);
+  }
+  // wildcard binds in every all-zero spelling
+  for (const a of ['::', '[::]', '::0', '0::0', '::0:0', '0000::', '0:0:0:0:0:0:0:0',
+    '[0:0:0:0:0:0:0:0]', '0:0:0:0:0:0:0.0.0.0']) {
+    assert.equal(isWildcardAddr(a), true, `expected ${JSON.stringify(a)} to be wildcard`);
+    assert.equal(isPublicAddr(a), true, `expected wildcard ${JSON.stringify(a)} to be public`);
+  }
+  // neighbours stay public and are not mistaken for loopback or wildcard
+  for (const a of ['::2', '::8.8.8.8', '::ff00:1', '::ffff:8.8.8.8', '::ffff:8000:1',
+    '::ffff:7e00:1', '0:0:0:0:0:ffff:8.8.8.8', '2001:db8::1', 'fe80::1%eth0', '::1:631']) {
+    assert.equal(isWildcardAddr(a), false, `expected ${JSON.stringify(a)} not to be wildcard`);
+    assert.equal(isPublicAddr(a), true, `expected ${JSON.stringify(a)} to be public`);
+  }
+  assert.equal(isWildcardAddr('::1'), false);
+  assert.equal(isWildcardAddr('0.0.0.0'), true);
+  assert.equal(isWildcardAddr('*'), true);
+  assert.equal(isWildcardAddr(''), true);
+  assert.equal(isWildcardAddr('10.0.0.5'), false);
+});
+
+test('expandIpv6: group expansion and malformed input', () => {
+  assert.deepEqual(expandIpv6('::'), [0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(expandIpv6('::1'), [0, 0, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(expandIpv6('[2001:db8::1]:443'), null); // full endpoint, not a bare address
+  assert.deepEqual(expandIpv6('fe80::1%eth0'), [0xfe80, 0, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(expandIpv6('::ffff:127.0.0.1'), [0, 0, 0, 0, 0, 0xffff, 0x7f00, 1]);
+  assert.deepEqual(expandIpv6('1:2:3:4:5:6:7:8'), [1, 2, 3, 4, 5, 6, 7, 8]);
+  for (const bad of ['', '127.0.0.1', 'localhost', '1:2:3', ':::22', '1::2::3', '12345::1',
+    '::ffff:999.0.0.1', '::ffff:1.2.3', 'g::1', null, undefined]) {
+    assert.equal(expandIpv6(bad), null, `expected ${JSON.stringify(bad)} to be rejected`);
+  }
+});
+
+test('parseSs: expanded/zero-padded IPv6 listeners classify public correctly', () => {
+  const text = [
+    'tcp LISTEN 0 128 [0:0:0:0:0:0:0:1]:5432 [::]:* users:(("postgres",pid=77,fd=5))',
+    'tcp LISTEN 0 128 [::0:1]:6379 [::]:* users:(("redis-server",pid=78,fd=6))',
+    'tcp LISTEN 0 128 [0000:0000:0000:0000:0000:0000:0000:0000]:80 [::]:* users:(("nginx",pid=79,fd=7))',
+    'tcp LISTEN 0 128 [::ffff:7f00:35]:53 [::]:*',
+    'tcp LISTEN 0 128 [2001:db8::1]:8443 [::]:*',
+  ].join('\n');
+  const res = parseSs(text);
+  assert.deepEqual(res.map((p) => [p.port, p.family, p.public, p.process]), [
+    [53, 'ipv6', false, null],
+    [80, 'ipv6', true, 'nginx'],
+    [5432, 'ipv6', false, 'postgres'],
+    [6379, 'ipv6', false, 'redis-server'],
+    [8443, 'ipv6', true, null],
+  ]);
+  assert.equal(res[1].addr, '[0000:0000:0000:0000:0000:0000:0000:0000]');
+  assert.equal(res[3].addr, '[::0:1]');
 });
