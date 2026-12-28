@@ -21,7 +21,7 @@ The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are
 - **No guesswork.** Every rule is a fixed comparison against a number in the snapshot. The same snapshot always produces the same list, and there is no model, service or external call involved.
 - **Severities.** `warn` means look at this now. `notice` means worth knowing and probably worth acting on soon. `note` is context. The list is sorted `warn` → `notice` → `note`, then by `id`.
 - **Every rule that applies is reported**, not just the worst one. `all-clear` is the only rule that depends on the others: it fires only when nothing else did.
-- **Missing data simply doesn't fire.** Load average is `null` on Windows, so `load-high` never triggers there. No databases are configured, so no SQLite rule triggers. A rule that cannot see its number stays quiet instead of guessing.
+- **Missing data simply doesn't fire, and is never dressed up as zero.** Load average is `null` on Windows, so `load-high` never triggers there. No databases are configured, so no SQLite rule triggers. A rule that cannot see its number stays quiet instead of guessing, and when a rule does fire, any figure it could not measure reads "not reported".
 
 ## Thresholds at a glance
 
@@ -77,7 +77,7 @@ The `id` and `severity` come from the rule; `title`, `detail` and `evidence` are
 
 ### `cpu-high` — the processor is pegged
 
-**Fires when:** overall CPU usage is 90% or more, or the busiest process is at 95% or more (`notice` in either case). Evidence lists the three processes using the most CPU, with their PIDs.
+**Fires when:** overall CPU usage is 90% or more, or the busiest process is at 95% or more (`notice` in either case). Evidence lists the three processes using the most CPU, with their PIDs and CPU shares; a process whose CPU share was not measured reads "CPU share not reported" rather than 0%. When one process is at 95% or more the detail names it and gives the overall CPU reading alongside it; a missing overall reading or core count is written as "not reported", never as 0%.
 
 **What it means:** there is no spare processing power at this moment. That is expected during a build or a batch job, and a problem when it lasts and requests start queueing. Because the check runs on the sampled snapshot, a brief spike can trigger it; look at the CPU sparkline to see whether it is a spike or a plateau.
 
@@ -143,7 +143,7 @@ Row counts are refreshed gradually rather than on every sample: each table's `CO
 
 ### `all-clear` — nothing above fired
 
-**Fires when:** no other rule produced an observation (`note`). Its title is **All quiet** and its detail is one plain sentence with the current CPU percentage, memory percentage and the fullest disk (or "disk usage not measured" when there are no disk numbers).
+**Fires when:** no other rule produced an observation (`note`). Its title is **All quiet** and its detail is one plain sentence with the current CPU percentage, memory percentage and the fullest disk. A figure mothlight could not measure is written as "not reported" — "CPU usage not reported", "memory usage not reported" — or "disk usage not measured" when there are no disk numbers, never as 0%.
 
 **What it means:** against every threshold on this page, the machine looks unremarkable right now. Remember what that does and does not cover: mothlight only knows about the numbers it can read and the files you pointed it at. It is a calm reading, not a guarantee.
 

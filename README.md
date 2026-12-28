@@ -109,7 +109,7 @@ Packaging is included in the repository:
   TOKEN="$(openssl rand -hex 16)"
   docker run --rm -p 127.0.0.1:4280:4280 -e MOTHLIGHT_TOKEN="$TOKEN" mothlight
   # open http://127.0.0.1:4280/?token=$TOKEN once
-  # without -e, mothlight generates a token and prints the URL in `docker logs`
+  # without -e, mothlight creates a token and prints the URL in `docker logs`
   # or
   docker compose up -d --build
   ```
