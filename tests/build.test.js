@@ -483,3 +483,83 @@ test("node src/cli.js --demo --json produces the same snapshot as the bundled mo
   assert.equal(a.history.cpu.length, 1, "one history sample per printed snapshot (src/cli.js)");
   assert.equal(b.history.cpu.length, 1, "one history sample per printed snapshot (bundle)");
 });
+
+// ---------------------------------------------------------------------------
+// graceful shutdown (docs/SPEC.md §4: main() resolves 0 on SIGINT/SIGTERM)
+// ---------------------------------------------------------------------------
+
+// Runs main() in a fresh child process so the real SIGINT/SIGTERM listeners are exercised
+// without touching this test runner. Signals are delivered with process.emit() because
+// process.kill(pid, "SIGINT") terminates unconditionally on Windows.
+const SHUTDOWN_PROBE = `
+const { main } = require(process.argv[1]);
+const signal = process.argv[2];
+const chunks = [];
+let deliverUrl = null;
+const urlPromise = new Promise((resolve) => { deliverUrl = resolve; });
+const stdout = {
+  write(s) {
+    chunks.push(String(s));
+    const m = chunks.join("").match(/http:\\/\\/127\\.0\\.0\\.1:(\\d+)/);
+    if (m && deliverUrl) { const resolve = deliverUrl; deliverUrl = null; resolve(m[0]); }
+    return true;
+  },
+};
+const errChunks = [];
+const stderr = { write(s) { errChunks.push(String(s)); return true; } };
+let opened = 0;
+const run = main(["--demo", "--no-open", "--port", "0"], {
+  stdout,
+  stderr,
+  env: {},
+  openBrowser() { opened += 1; },
+});
+(async () => {
+  const url = await urlPromise;
+  const healthRes = await fetch(url + "/api/healthz");
+  const health = await healthRes.json();
+  const snap = await (await fetch(url + "/api/snapshot")).json();
+  const signalledAt = Date.now();
+  process.emit(signal);
+  const code = await run;
+  const stopMs = Date.now() - signalledAt;
+  let refused = false;
+  try { await fetch(url + "/api/healthz"); } catch { refused = true; }
+  process.stdout.write(JSON.stringify({
+    code, url, health, opened, refused, stopMs,
+    mode: snap.meta.mode, hostname: snap.meta.hostname,
+    banner: chunks.join(""), stderr: errChunks.join(""),
+  }));
+})().catch((err) => {
+  process.stderr.write(String((err && err.stack) || err));
+  process.exit(1);
+});
+`;
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  test(`main() on a demo server resolves with exit code 0 after ${signal}, closes the listener and prints the startup banner`, DEMO_BUNDLE_TEST, async () => {
+    const env = { ...process.env, CI: "1", MOTHLIGHT_PORT: "", MOTHLIGHT_HOST: "", MOTHLIGHT_TOKEN: "", MOTHLIGHT_NO_OPEN: "" };
+    const r = await runNode(["-e", SHUTDOWN_PROBE, path.join(ROOT, "src", "cli.js"), signal], { cwd: ROOT, timeoutMs: 15000, env });
+    assert.equal(r.timedOut, false, `${signal}: the process exits on its own (stdout: ${r.stdout}, stderr: ${r.stderr})`);
+    assert.equal(r.code, 0, `${signal}: probe exit code ${r.code}, stderr: ${r.stderr}`);
+    assert.equal(r.stderr, "", `${signal}: no stderr noise (got ${JSON.stringify(r.stderr)})`);
+    let out;
+    assert.doesNotThrow(() => {
+      out = JSON.parse(r.stdout);
+    }, `${signal}: probe prints a JSON summary (got ${r.stdout.slice(0, 200)})`);
+    assert.equal(out.opened, 0, `${signal}: --no-open never launches a browser`);
+    assert.deepEqual(out.health, { ok: true, name: "mothlight", version: PKG.version });
+    assert.equal(out.mode, "demo");
+    assert.equal(out.hostname, "kestrel-vps");
+    assert.equal(out.code, 0, `${signal}: main() resolves with 0 on ${signal}`);
+    assert.match(out.url, /^http:\/\/127\.0\.0\.1:\d+$/, `${signal}: an ephemeral loopback URL was printed`);
+    assert.equal(out.refused, true, `${signal}: the listener is closed by the time main() resolves`);
+    assert.ok(out.stopMs < 5000, `${signal}: shutdown finishes promptly (${out.stopMs} ms)`);
+    assert.match(out.banner, /^mothlight \d+\.\d+\.\d+ — hold a light up to your server/, `${signal}: banner first line`);
+    assert.ok(out.banner.includes(`  local     ${out.url}`), `${signal}: banner prints the actual local URL`);
+    assert.match(out.banner, /mode\s+demo/, `${signal}: banner reports demo mode`);
+    assert.match(out.banner, /read-only/, `${signal}: banner reminds that mothlight is read-only`);
+    assert.match(out.banner, /Ctrl\+C to stop/, `${signal}: banner mentions Ctrl+C`);
+    assert.equal(out.stderr, "", `${signal}: nothing on stderr during a clean start and shutdown`);
+  });
+}
