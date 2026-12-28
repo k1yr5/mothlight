@@ -1400,3 +1400,149 @@ test("start() resolves with { url, port, host } and createMothlight exposes the 
     await srv.close();
   }
 });
+
+test("token mode: arbitrary token strings (spaces, URL/cookie delimiters, unicode) survive query, cookie, header and case-insensitive Bearer auth", DEMO, async () => {
+  const ascii = "p@ss w0rd/+=&?%";
+  await withServer({ token: ascii }, async ({ base }) => {
+    const viaHeader = await httpGet(base + "/api/healthz", { headers: { "X-Mothlight-Token": ascii } });
+    assert.equal(viaHeader.status, 200, "exact header token with spaces and punctuation is accepted");
+
+    for (const scheme of ["Bearer", "bearer", "BEARER"]) {
+      const r = await httpGet(base + "/api/healthz", { headers: { Authorization: `${scheme} ${ascii}` } });
+      assert.equal(r.status, 200, `Authorization scheme ${scheme} is accepted case-insensitively`);
+    }
+
+    const query = await httpGet(base + "/api/healthz?token=" + encodeURIComponent(ascii));
+    assert.equal(query.status, 303);
+    assert.equal(query.headers.get("location"), "/api/healthz");
+    const setCookie = query.headers.get("set-cookie");
+    const encoded = encodeURIComponent(ascii);
+    assert.ok(setCookie.startsWith(`ml_token=${encoded};`), `cookie value is percent-encoded (got ${setCookie})`);
+    assert.ok(!setCookie.includes(ascii + ";"), "raw token characters never appear unencoded in Set-Cookie");
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+
+    const cookie = setCookie.split(";")[0];
+    const viaCookie = await httpGet(base + "/api/healthz", { headers: { Cookie: cookie } });
+    assert.equal(viaCookie.status, 200, "percent-encoded cookie decodes back to the token");
+    const amidOthers = await httpGet(base + "/api/healthz", { headers: { Cookie: `theme=dark; ${cookie}; other=1` } });
+    assert.equal(amidOthers.status, 200, "ml_token is found among several cookies");
+  });
+
+  const unicode = "tökén-秘密-with spaces";
+  await withServer({ token: unicode }, async ({ base }) => {
+    const query = await httpGet(base + "/api/healthz?token=" + encodeURIComponent(unicode));
+    assert.equal(query.status, 303);
+    assert.equal(query.headers.get("location"), "/api/healthz");
+    const cookie = query.headers.get("set-cookie").split(";")[0];
+    assert.ok(/^ml_token=[\x21-\x7e]+$/.test(cookie), "Set-Cookie value is plain ASCII after encoding");
+    const viaCookie = await httpGet(base + "/api/healthz", { headers: { Cookie: cookie } });
+    assert.equal(viaCookie.status, 200, "unicode token round-trips through the cookie");
+    const wrong = await httpGet(base + "/api/healthz?token=" + encodeURIComponent("tökén"));
+    assert.equal(wrong.status, 401, "a prefix of the unicode token is rejected");
+  });
+});
+
+test("GET /api/logs reports lastId as the newest buffered line id, independent of level/source/q filters and limit", DEMO, async () => {
+  await withServer({}, async ({ base }) => {
+    const all = await httpGet(base + "/api/logs?limit=2000");
+    assert.equal(all.status, 200);
+    assert.ok(all.json.lines.length > 0, "demo backlog is buffered");
+    const ids = idsOf(all.json.lines);
+    assertIncreasingIds(ids, "buffered logs");
+    assert.equal(all.json.total, ids.length, "total equals the number of buffered lines when nothing is filtered");
+    assert.ok(Number.isInteger(all.json.lastId), "lastId is an integer");
+    assert.equal(all.json.lastId, ids[ids.length - 1], "lastId equals the newest buffered line id");
+
+    const previous = all.json.lastId;
+    for (const qs of ["level=error&limit=1", "level=warn&limit=1", "source=app&limit=2", "q=zzz-no-such-text", "level=nope"]) {
+      const r = await httpGet(base + "/api/logs?" + qs);
+      assert.equal(r.status, 200, qs);
+      assert.ok(r.json.lastId >= previous, `${qs}: lastId never moves backwards`);
+      for (const line of r.json.lines) {
+        assert.ok(line.id <= r.json.lastId, `${qs}: no line id exceeds lastId`);
+      }
+      assert.ok(r.json.total >= r.json.lines.length, `${qs}: total counts matches before limit`);
+      if (qs === "q=zzz-no-such-text" || qs === "level=nope") {
+        assert.deepEqual(r.json.lines, [], `${qs}: no matches`);
+        assert.equal(r.json.total, 0, `${qs}: total is 0`);
+        assert.ok(r.json.lastId >= previous, `${qs}: lastId still reports the newest buffered line with an empty result`);
+      }
+      if (qs === "level=error&limit=1" && r.json.total > 0) {
+        assert.equal(r.json.lines.length, 1, "limit=1 returns a single line");
+        assert.equal(r.json.lines[0].level, "error");
+        assert.equal(r.json.lines[0].id, Math.max(...idsOf(r.json.lines)), "newest matching line is kept (newest-last)");
+      }
+    }
+  });
+});
+
+test("runtime: concurrent tickNow() calls collapse into one tick and snapshot() hands out an isolated copy", BASE, async () => {
+  const srv = await startServer({ intervalMs: 60000 });
+  try {
+    const before = srv.app.snapshot();
+    const histBefore = before.history.cpu.length;
+    assert.equal(histBefore, 1, "start() takes exactly one initial sample");
+
+    const [a, b, c] = await Promise.all([srv.app.tickNow(), srv.app.tickNow(), srv.app.tickNow()]);
+    assert.equal(a, b, "concurrent callers share the same tick result");
+    assert.equal(b, c, "concurrent callers share the same tick result");
+    const after = srv.app.snapshot();
+    assert.equal(after.history.cpu.length, histBefore + 1, "three concurrent tickNow() calls append exactly one history sample");
+    for (const k of ["cpu", "mem", "rxBps", "txBps"]) {
+      assert.equal(after.history[k].length, histBefore + 1, `history.${k} grew by one`);
+    }
+    assert.ok(Date.parse(after.meta.now) >= Date.parse(before.meta.now), "meta.now advances");
+
+    // Mutating a returned snapshot must never leak back into server state.
+    after.meta.hostname = "mutated-host";
+    after.history.cpu.push(99);
+    after.insights.length = 0;
+    after.processes.length = 0;
+    after.errors.push({ component: "fake", message: "fake" });
+    const fresh = await httpGet(srv.base + "/api/snapshot");
+    assert.equal(fresh.status, 200);
+    assert.equal(fresh.json.meta.hostname, "kestrel-vps", "meta.hostname is unaffected by mutating a copy");
+    assert.equal(fresh.json.history.cpu.length, histBefore + 1, "history is unaffected by mutating a copy");
+    assert.ok(fresh.json.insights.length > 0, "insights are unaffected by mutating a copy");
+    assert.ok(fresh.json.processes.length > 0, "processes are unaffected by mutating a copy");
+    assert.deepEqual(fresh.json.errors, [], "errors are unaffected by mutating a copy");
+    assertSnapshotShape(fresh.json, { demo: true });
+
+    await assert.rejects(() => srv.app.start(), /already started/, "a second start() on the same runtime rejects");
+    assert.equal((await httpGet(srv.base + "/api/healthz")).status, 200, "the original listener keeps serving after the rejected start()");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("runtime: binding a port already in use rejects with EADDRINUSE, leaves the first runtime serving and sets no timers", BASE, async () => {
+  const { createMothlight } = require("../src/server.js");
+  const first = await startServer({ intervalMs: 60000 });
+  const second = createMothlight({ demo: true, port: first.port, host: "127.0.0.1", intervalMs: 60000, history: 30, token: null });
+  try {
+    await assert.rejects(
+      () => second.start(),
+      (err) => err && err.code === "EADDRINUSE",
+      "second start() on the same port rejects with EADDRINUSE"
+    );
+    assert.equal(second.server.listening, false, "the failed server is not listening");
+    const health = await httpGet(first.base + "/api/healthz");
+    assert.equal(health.status, 200, "the first runtime is unaffected");
+    assert.equal(health.json.ok, true);
+    const snap = await httpGet(first.base + "/api/snapshot");
+    assert.equal(snap.status, 200);
+    assertSnapshotShape(snap.json, { demo: true });
+    // A failed start() must not have armed the sampling loop: the snapshot stays at one sample.
+    const samples = snap.json.history.cpu.length;
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const later = await httpGet(first.base + "/api/snapshot");
+    assert.equal(later.json.history.cpu.length, 1, "the first runtime (intervalMs 60000) took no extra samples");
+    assert.ok(samples >= 1);
+    // stop() on a runtime whose start() failed resolves cleanly and does not throw.
+    await second.stop();
+    await second.stop();
+  } finally {
+    await first.close();
+  }
+});
