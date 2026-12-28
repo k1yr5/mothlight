@@ -325,6 +325,9 @@ test("every response carries the exact security headers and CSP", BASE, async ()
       assert.equal(r.headers.get("referrer-policy"), "no-referrer", `${path} referrer-policy`);
       assert.equal(r.headers.get("x-frame-options"), "DENY", `${path} frame options`);
       assert.equal(r.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=()", `${path} permissions-policy`);
+      assert.equal(r.headers.get("cross-origin-resource-policy"), "same-origin", `${path} cross-origin-resource-policy`);
+      assert.equal(r.headers.get("cross-origin-opener-policy"), "same-origin", `${path} cross-origin-opener-policy`);
+      assert.equal(r.headers.get("x-permitted-cross-domain-policies"), "none", `${path} x-permitted-cross-domain-policies`);
       assertNoCors(r.headers, path);
     }
   });

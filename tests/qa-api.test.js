@@ -185,6 +185,9 @@ function assertSecurityHeaders(res, label, csp = CSP) {
     'camera=(), microphone=(), geolocation=()',
     `${label}: Permissions-Policy`
   );
+  assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin', `${label}: Cross-Origin-Resource-Policy`);
+  assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin', `${label}: Cross-Origin-Opener-Policy`);
+  assert.equal(res.headers.get('x-permitted-cross-domain-policies'), 'none', `${label}: X-Permitted-Cross-Domain-Policies`);
   assert.equal(res.headers.get('content-security-policy'), csp, `${label}: Content-Security-Policy`);
   assert.equal(res.headers.get('access-control-allow-origin'), null, `${label}: no CORS headers`);
 }
