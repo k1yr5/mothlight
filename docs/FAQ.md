@@ -12,7 +12,7 @@ What mothlight does **not** have is TLS. The page and the token travel as plain 
 
 No. mothlight reads and shows. It never writes to your log files, never writes to your databases (SQLite files are opened read-only: `{ readOnly: true }` where the runtime honours that option, and otherwise through a SQLite `mode=ro` URI with `PRAGMA query_only = ON` as a second layer — a read-write handle is never opened), never edits configuration, never restarts a process and never creates files of its own on disk. There is no cache directory, no state file and no config file. The one thing it stores is a cookie in your own browser (`ml_token`), and only when you use a token.
 
-One SQLite detail worth knowing: when mothlight opens a WAL-mode database, SQLite itself may create or rebuild the `-wal` and `-shm` sidecar files next to it, if the directory is writable. That is how SQLite opens a WAL database read-only; the database file's contents are never changed. On a directory that cannot be written to, the database opens from its existing sidecars if they are readable, and otherwise is reported as unavailable rather than opened writable.
+One SQLite detail worth knowing: when mothlight opens a WAL-mode database, SQLite itself may create or rebuild the `-wal` and `-shm` sidecar files next to it, if the directory is writable. That is how SQLite opens a WAL database read-only; the database file's contents are never changed. On a directory that cannot be written to, a cleanly closed WAL database (no pending `-wal` frames and no rollback journal) is read through `mode=ro&immutable=1`, which never creates or needs sidecars; one with pending sidecar data it cannot access is reported as unavailable rather than opened writable.
 
 ### Does it collect metrics history?
 

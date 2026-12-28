@@ -115,8 +115,7 @@ read-only data access. If you change the defaults, keep these in mind:
   does not apply, so set a token on shared machines or browsers you do not fully trust.
 - **Read-only data access:** logs are opened read-only from their current end. SQLite files are
   opened with `{ readOnly: true }`; on a runtime that rejects that option the collector falls back
-  to a SQLite `mode=ro` URI instead of a read-write handle, and a database that cannot be opened
-  read-only is reported as an error. Error text is capped and stripped of directory paths. Row
+  to a SQLite `mode=ro` URI instead of a read-write handle. If a cleanly closed WAL database sits in an unwritable directory (no non-empty `-wal`, no rollback journal) and SQLite cannot create the `-shm` wal-index, the collector retries once through a `mode=ro&immutable=1` URI, which creates no sidecars and takes no locks; a database that still cannot be opened read-only is reported as an error. Error text is capped and stripped of directory paths. Row
   counts are `COUNT(*)` queries cached per table for 30 seconds and refreshed a few at a time
   (at most 6 expired counts per database per sample, oldest first), so a 60-table database is
   fully recounted roughly every 30-50 seconds instead of every tick; tables seen for the first

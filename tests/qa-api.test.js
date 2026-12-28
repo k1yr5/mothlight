@@ -291,7 +291,8 @@ function assertSnapshot(snap, { mode, strict = false } = {}) {
       assert.ok(isPct(p.memPct), 'process.memPct 0..100');
       assert.ok(isNum(p.rssBytes) && p.rssBytes >= 0, 'process.rssBytes');
     } else {
-      assert.ok(p.cpuPct === null || isPct(p.cpuPct), 'process.cpuPct 0..100|null');
+      // Linux ps reports CPU per core, so a busy multi-threaded process can exceed 100 here.
+      assert.ok(p.cpuPct === null || (isNum(p.cpuPct) && p.cpuPct >= 0), 'process.cpuPct >=0|null');
       assert.ok(p.memPct === null || isPct(p.memPct), 'process.memPct 0..100|null');
       assert.ok(p.rssBytes === null || (isNum(p.rssBytes) && p.rssBytes >= 0), 'process.rssBytes number|null');
     }

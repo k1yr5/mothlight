@@ -1397,6 +1397,7 @@ test('collector (linux): ss and netstat both missing falls back to /proc/net soc
     platform: 'linux',
     interfaces: fakeInterfaces,
     readFile,
+    readdir: () => [],
     exec: fakeLinuxExec(calls, { ssThrows: true, netstatThrows: true }),
     now: () => 5000,
   });

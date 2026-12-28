@@ -81,6 +81,16 @@ function readOnlyUri(file) {
   return url.href;
 }
 
+// SQLite URI filename that opens the file read-only and tells SQLite the file cannot change
+// (immutable=1): no locks, no WAL/journal replay and no -shm / -wal sidecars. Only used as a
+// fallback for a cleanly closed database when SQLite cannot get the directory write access it
+// needs to create the wal-index, and never when a -wal or rollback journal may hold changes.
+function immutableUri(file) {
+  const url = pathToFileURL(path.resolve(file));
+  url.search = "mode=ro&immutable=1";
+  return url.href;
+}
+
 function openForInspection(DatabaseSync, file, { readOnlyOption = true } = {}) {
   if (readOnlyOption) {
     return new DatabaseSync(file, { readOnly: true });
@@ -112,6 +122,40 @@ function safeFileSize(file) {
   } catch {
     return 0;
   }
+}
+
+// Errors that mean SQLite could not get the write access it wants beside the database file
+// (SQLITE_CANTOPEN / SQLITE_READONLY, including extended codes). Locking errors (BUSY, LOCKED),
+// corrupt files and non-database files are deliberately not in this set: an immutable open
+// would bypass a lock or hide the real error.
+function isSidecarBlockedError(err) {
+  const raw = err && typeof err.errcode === "number" ? err.errcode : null;
+  const primary = raw === null ? null : raw & 0xff;
+  if (primary === 14 || primary === 8) return true;
+  const message = err && typeof err.message === "string" ? err.message : "";
+  return /unable to open database file|readonly|read-only/i.test(message);
+}
+
+// An immutable read is only exact when nothing can be pending in a sidecar: no non-empty -wal
+// and no rollback journal. A zero-length -wal (left behind by some tools) holds no frames and
+// is safe; any data in a -shm file is rebuilt from the database when the -wal is empty.
+function canUseImmutableFallback(file, walBytes) {
+  return walBytes === 0 && safeFileSize(file + "-journal") === 0;
+}
+
+function openImmutableForInspection(DatabaseSync, file) {
+  const db = new DatabaseSync(immutableUri(file));
+  try {
+    db.exec("PRAGMA query_only = ON");
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Ignore: the original error is the one worth reporting.
+    }
+    throw err;
+  }
+  return db;
 }
 
 function quoteIdent(name) {
@@ -211,6 +255,80 @@ function inspectTable(db, name, { count = true, cachedRows = null } = {}) {
 }
 
 // state = { counts: Map<path, Map<tableName, { rows, at }>>, now(), ttlMs, refreshBudget }
+function readInspection(db, file, state, { sizeBytes, walBytes, shmBytes }) {
+  const pageSize = readNumericPragma(db, "page_size");
+  const pageCount = readNumericPragma(db, "page_count");
+  const freelistCount = readNumericPragma(db, "freelist_count");
+
+  const tableRows = db.prepare(TABLE_LIST_SQL).all();
+  const names = [];
+  for (const row of Array.isArray(tableRows) ? tableRows : []) {
+    const name = row ? row.name : null;
+    if (typeof name !== "string") continue;
+    if (names.length >= MAX_TABLES) break;
+    names.push(name);
+  }
+
+  const nowMs = state.now();
+  let entry = state.counts.get(file);
+  if (!entry) {
+    entry = new Map();
+    state.counts.set(file, entry);
+  }
+  // Drop cached counts of tables that no longer exist (renamed or dropped since the last tick).
+  const present = new Set(names);
+  for (const cachedName of [...entry.keys()]) {
+    if (!present.has(cachedName)) entry.delete(cachedName);
+  }
+
+  // Expired cached counts, oldest first; only the first `refreshBudget` of them are redone
+  // during this call. Tables without a cached count are always counted.
+  const expired = [];
+  for (const name of names) {
+    const cached = entry.get(name);
+    if (cached && nowMs - cached.at >= state.ttlMs) expired.push(name);
+  }
+  expired.sort((a, b) => entry.get(a).at - entry.get(b).at || (a < b ? -1 : a > b ? 1 : 0));
+  const refreshNow = new Set(expired.slice(0, state.refreshBudget));
+
+  const tables = [];
+  for (const name of names) {
+    const cached = entry.get(name);
+    const countNow = !cached || refreshNow.has(name);
+    const table = inspectTable(db, name, {
+      count: countNow,
+      cachedRows: cached ? cached.rows : null,
+    });
+    if (countNow) entry.set(name, { rows: table.rows, at: nowMs });
+    tables.push(table);
+  }
+
+  return {
+    id: "db:" + file,
+    name: path.basename(file),
+    path: file,
+    sizeBytes,
+    walBytes,
+    shmBytes,
+    pageSize,
+    pageCount,
+    freelistCount,
+    tableCount: tables.length,
+    tables,
+    ok: true,
+    error: null,
+  };
+}
+
+function closeQuietly(db) {
+  if (!db) return;
+  try {
+    db.close();
+  } catch {
+    // Closing is best-effort; the handle is gone once this function returns either way.
+  }
+}
+
 function inspectFile(file, state) {
   let stat = null;
   try {
@@ -226,74 +344,28 @@ function inspectFile(file, state) {
   const sizeBytes = stat.size;
   const walBytes = safeFileSize(file + "-wal");
   const shmBytes = safeFileSize(file + "-shm");
+  const sizes = { sizeBytes, walBytes, shmBytes };
+  const immutableAllowed = canUseImmutableFallback(file, walBytes);
 
   let db = null;
   try {
     const DatabaseSync = getDatabaseSync();
-    db = openForInspection(DatabaseSync, file, { readOnlyOption: supportsReadOnlyOption() });
-
-    const pageSize = readNumericPragma(db, "page_size");
-    const pageCount = readNumericPragma(db, "page_count");
-    const freelistCount = readNumericPragma(db, "freelist_count");
-
-    const tableRows = db.prepare(TABLE_LIST_SQL).all();
-    const names = [];
-    for (const row of Array.isArray(tableRows) ? tableRows : []) {
-      const name = row ? row.name : null;
-      if (typeof name !== "string") continue;
-      if (names.length >= MAX_TABLES) break;
-      names.push(name);
+    try {
+      db = openForInspection(DatabaseSync, file, { readOnlyOption: supportsReadOnlyOption() });
+      return readInspection(db, file, state, sizes);
+    } catch (err) {
+      closeQuietly(db);
+      db = null;
+      // A cleanly closed WAL database in an unwritable directory (or on a read-only mount)
+      // fails because SQLite cannot get the directory write access it needs for the -shm
+      // wal-index. With no pending -wal or journal, an immutable read is exact and creates no
+      // sidecars. Locking, corruption and non-database errors are left alone: immutable would
+      // bypass a lock or hide the real error.
+      if (!immutableAllowed || !isSidecarBlockedError(err)) throw err;
+      state.counts.delete(file);
+      db = openImmutableForInspection(DatabaseSync, file);
+      return readInspection(db, file, state, sizes);
     }
-
-    const nowMs = state.now();
-    let entry = state.counts.get(file);
-    if (!entry) {
-      entry = new Map();
-      state.counts.set(file, entry);
-    }
-    // Drop cached counts of tables that no longer exist (renamed or dropped since the last tick).
-    const present = new Set(names);
-    for (const cachedName of [...entry.keys()]) {
-      if (!present.has(cachedName)) entry.delete(cachedName);
-    }
-
-    // Expired cached counts, oldest first; only the first `refreshBudget` of them are redone
-    // during this call. Tables without a cached count are always counted.
-    const expired = [];
-    for (const name of names) {
-      const cached = entry.get(name);
-      if (cached && nowMs - cached.at >= state.ttlMs) expired.push(name);
-    }
-    expired.sort((a, b) => entry.get(a).at - entry.get(b).at || (a < b ? -1 : a > b ? 1 : 0));
-    const refreshNow = new Set(expired.slice(0, state.refreshBudget));
-
-    const tables = [];
-    for (const name of names) {
-      const cached = entry.get(name);
-      const countNow = !cached || refreshNow.has(name);
-      const table = inspectTable(db, name, {
-        count: countNow,
-        cachedRows: cached ? cached.rows : null,
-      });
-      if (countNow) entry.set(name, { rows: table.rows, at: nowMs });
-      tables.push(table);
-    }
-
-    return {
-      id: "db:" + file,
-      name: path.basename(file),
-      path: file,
-      sizeBytes,
-      walBytes,
-      shmBytes,
-      pageSize,
-      pageCount,
-      freelistCount,
-      tableCount: tables.length,
-      tables,
-      ok: true,
-      error: null,
-    };
   } catch (err) {
     // A failed inspection leaves nothing worth reusing: the next collect() starts from fresh reads.
     state.counts.delete(file);
@@ -313,13 +385,7 @@ function inspectFile(file, state) {
       error: shortError(err, file),
     };
   } finally {
-    if (db) {
-      try {
-        db.close();
-      } catch {
-        // Closing is best-effort; the handle is gone once this function returns either way.
-      }
-    }
+    closeQuietly(db);
   }
 }
 
@@ -392,6 +458,8 @@ module.exports = {
   createSqliteCollector,
   openForInspection,
   readOnlyUri,
+  immutableUri,
+  canUseImmutableFallback,
   shortError,
   MAX_TABLES,
   MAX_ERROR_LENGTH,

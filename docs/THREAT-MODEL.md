@@ -253,7 +253,12 @@ opening at startup.
   actually enforces that option (`38-64`). On a runtime that rejects or ignores it, the collector
   opens the file through a `file:` URI with `mode=ro` (`readOnlyUri`, `69-73`), so SQLite itself uses
   `SQLITE_OPEN_READONLY`, and sets `PRAGMA query_only = ON` as a second layer (`75-97`); if that URI
-  cannot be opened the file is reported `ok:false`. There is no read-write open as a fallback
+  cannot be opened the file is reported `ok:false`. When a cleanly closed WAL database sits in
+  an unwritable directory (no non-empty `-wal`, no rollback journal) and the read-only open fails
+  because SQLite cannot create the `-shm` wal-index, the collector retries once through a `file:`
+  URI with `mode=ro&immutable=1` (`immutableUri`, `openImmutableForInspection`) and sets
+  `PRAGMA query_only = ON`; this path creates no sidecars and never takes locks, and it is skipped
+  for BUSY/LOCKED, corrupt and non-database errors. There is no read-write open as a fallback
   (`a1e9d33`). Only metadata is read — page size/count, freelist count, at most 60 table names from
   `sqlite_master` (`14`, `21-23`, `222-229`), column counts and `COUNT(*)` per table (`178-198`). Table
   names are always quoted as identifiers (embedded `"` is doubled, `108-110`, `179`, `183`, `191`); no

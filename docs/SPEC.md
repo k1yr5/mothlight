@@ -135,8 +135,10 @@ interfaces as the real collectors (`system.collect(prev)`, `network.collect(prev
 
 ## 6. Snapshot JSON (`GET /api/snapshot` and SSE `snapshot`)
 
-All byte counts are numbers (bytes, not rounded). Percentages are numbers 0..100. `null` means
-"not available on this platform" and the UI must render "—". Times are ISO-8601 UTC strings.
+All byte counts are numbers (bytes, not rounded). Percentages are numbers 0..100, except
+`processes[].cpuPct`: that is `ps`'s per-core percentage on unix and can exceed 100 when a
+multi-threaded process uses more than one core. `null` means "not available on this platform"
+and the UI must render "—". Times are ISO-8601 UTC strings.
 
 ```
 snapshot = {
@@ -205,7 +207,8 @@ factory returning `{ collect(prevData) }`. Parsers live in `src/parse/*.js` as p
   pid,ppid,user,pcpu,pmem,rss,etime,args -r` (parse `src/parse/processes.js: parsePs`), Windows
   PowerShell `Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 Id,ProcessName,CPU,WorkingSet64`
   → JSON (parse `parseWindowsProcesses`, cpuPct may be null). Top 15; `name` = basename of
-  command; `elapsed` string or null.
+  command; `elapsed` string or null. Unix `cpuPct` stays raw (`pcpu`, per core) and may exceed
+  100 on multi-core hosts; `memPct` is always clamped to 0..100.
 - **logs** (`createLogCollector({ files, commands } = {})`): follows files from their current end
   (initial tail: last 64 KB, up to 200 lines) and survives rotation/truncation. `src/ring.js`
   exports `createRing(capacity)` with `push(item)`, `toArray()` (oldest → newest), `filter(fn)`,

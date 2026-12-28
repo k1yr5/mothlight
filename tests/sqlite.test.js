@@ -13,6 +13,8 @@ const {
   createSqliteCollector,
   openForInspection,
   readOnlyUri,
+  immutableUri,
+  canUseImmutableFallback,
   shortError,
   MAX_TABLES,
   MAX_ERROR_LENGTH,
@@ -926,6 +928,51 @@ test("readOnlyUri builds an encoded file: URI with mode=ro from relative or abso
   assert.ok(/100%25/.test(uri), "a literal '%' must be encoded as %25");
   // Relative paths resolve against the working directory, exactly like path.resolve does.
   assert.equal(readOnlyUri(path.relative(process.cwd(), file)), uri);
+});
+
+test("immutableUri adds immutable=1 and reads a cleanly closed WAL database without sidecars", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "wal #1 100%.sqlite");
+  const uri = immutableUri(file);
+  assert.equal(uri, pathToFileURL(path.resolve(file)).href + "?mode=ro&immutable=1");
+  assert.equal(immutableUri(path.relative(process.cwd(), file)), uri);
+
+  createDb(
+    file,
+    "PRAGMA journal_mode = WAL; CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes (body) VALUES ('a'), ('b'), ('c');",
+    { transaction: false }
+  );
+  const before = snapshotFile(file);
+  const dirBefore = listDir(dir);
+  assert.deepEqual(dirBefore, ["wal #1 100%.sqlite"]);
+
+  const db = new DatabaseSync(uri);
+  try {
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM notes").get().n, 3);
+    assert.throws(() => db.exec("INSERT INTO notes (body) VALUES ('nope')"), isSqliteReadOnlyError);
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(listDir(dir), dirBefore);
+  assert.deepEqual(snapshotFile(file), before);
+});
+
+test("canUseImmutableFallback refuses pending -wal and rollback journal sidecars", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "app.sqlite");
+  fs.writeFileSync(file, "db");
+  assert.equal(canUseImmutableFallback(file, 0), true);
+
+  const wal = file + "-wal";
+  fs.writeFileSync(wal, "frame");
+  assert.equal(canUseImmutableFallback(file, fs.statSync(wal).size), false);
+  fs.writeFileSync(wal, "");
+  assert.equal(canUseImmutableFallback(file, 0), true, "a zero-length -wal holds no frames");
+  fs.unlinkSync(wal);
+
+  const journal = file + "-journal";
+  fs.writeFileSync(journal, "hot");
+  assert.equal(canUseImmutableFallback(file, 0), false);
 });
 
 test("fallback read-only open via URI refuses every write and leaves the file untouched", (t) => {
