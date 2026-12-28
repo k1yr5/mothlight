@@ -2024,6 +2024,21 @@ pre {
   border-radius: var(--radius);
 }
 
+/* the --db flag in the empty-state sentence reads as a small ledger code chip */
+.db-empty code {
+  display: inline-block;
+  padding: 1px 6px;
+  font-family: var(--font-mono);
+  font-style: normal;
+  font-size: 0.86em;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-xs);
+  overflow-wrap: anywhere;
+}
+
 /* ==========================================================================
    15. Logs
    ========================================================================== */
@@ -2415,38 +2430,26 @@ pre {
   color: var(--amber);
 }
 
-/* wide screens: spread About into two editorial columns so the page uses its width:
-   story + read-only promise on the left, commands + instance ledger on the right */
+/* wide screens: flow About into two balanced editorial columns, story + read-only promise
+   on the left and commands + instance ledger on the right, so the opening column never
+   leaves a hole under its first section while the command block sets the height */
 @media (min-width: 1180px) {
   #about-content {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
-    column-gap: 48px;
-    align-items: start;
+    display: block;
     max-width: none;
+    column-count: 2;
+    column-gap: 48px;
   }
 
-  #about-content > .about-section:nth-child(1) {
-    grid-column: 1;
-    grid-row: 1;
-  }
-
-  #about-content > .about-section:nth-child(2) {
-    grid-column: 1;
-    grid-row: 2;
+  #about-content > .about-section {
+    break-inside: avoid;
+    -webkit-column-break-inside: avoid;
   }
 
   #about-content > .about-section:nth-child(3) {
-    grid-column: 2;
-    grid-row: 1;
     margin-top: 0;
     padding-top: 0;
     border-top: 0;
-  }
-
-  #about-content > .about-section:nth-child(4) {
-    grid-column: 2;
-    grid-row: 2;
   }
 }
 
@@ -2473,6 +2476,8 @@ pre {
   border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-color: #3B4757 var(--ink);
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.7;
@@ -2762,6 +2767,23 @@ pre {
 @media (max-width: 1119.98px) {
   .proc-table {
     min-width: 760px;
+  }
+
+  /* keep the sideways-scroll hint above the table so it is in view before the reader
+     reaches the last row, instead of hiding below a tall 12-row table */
+  .table-card {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .table-card .table-wrap {
+    order: 1;
+  }
+
+  .table-card .table-hint {
+    order: 0;
+    justify-content: flex-start;
+    margin: 2px 6px 10px;
   }
 
   .table-hint {
@@ -3247,6 +3269,59 @@ pre {
 
   .about-meta {
     font-size: 12.5px;
+  }
+}
+
+/* large phones (380–480 px): keep host, mode, live and updated together on one status
+   row by tightening the chips, so the timestamp is not orphaned on a third header line */
+@media (min-width: 380px) and (max-width: 479.98px) {
+  .topbar-status {
+    gap: 4px;
+  }
+
+  .chip-host,
+  .chip-mode {
+    height: 27px;
+    gap: 4px;
+    padding: 0 6px;
+  }
+
+  .chip-key {
+    font-size: 8.5px;
+    letter-spacing: 0.08em;
+  }
+
+  .chip-val,
+  .updated-at {
+    font-size: 10.5px;
+  }
+
+  .chip-host .chip-val {
+    max-width: 104px;
+  }
+
+  .live {
+    height: 27px;
+    gap: 5px;
+    padding: 0 7px;
+  }
+
+  .live-label {
+    font-size: 9.5px;
+    letter-spacing: 0.1em;
+  }
+
+  .updated {
+    gap: 4px;
+  }
+
+  .updated::before {
+    display: none;
+  }
+
+  .updated-key {
+    font-size: 8.5px;
+    letter-spacing: 0.06em;
   }
 }
 
