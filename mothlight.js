@@ -4290,15 +4290,18 @@ function scanJsonValue(text, start) {
   return -1;
 }
 
-// Recover the JSON document from output that carries stray text around it
+// Recover JSON documents from output that carries stray text around them
 // (banner lines, warnings, CLIXML notices, colour escapes). Only tried after a
 // strict parse of the whole payload has failed. Candidates are scanned left to
 // right: balanced non-JSON brackets such as "[WARN]" are skipped as a unit,
 // prose with a stray unmatched "[" is skipped (the document after it still
 // parses), and an unbalanced opener that looks like a truncated JSON document
 // (an object, or an array followed by a value) ends the search so half a
-// listing is never reported as if it were complete.
-function extractEmbeddedJson(text) {
+// listing is never reported as if it were complete. Every balanced JSON value
+// is returned so an unrelated object printed before the process listing (for
+// example a warning payload) cannot hide the listing behind it.
+function extractEmbeddedJsonCandidates(text) {
+  const values = [];
   let start = 0;
   while (start < text.length) {
     const ch = text[start];
@@ -4308,21 +4311,21 @@ function extractEmbeddedJson(text) {
     }
     const end = scanJsonValue(text, start);
     if (end < 0) {
-      if (ch === '{') return undefined;
+      if (ch === '{') return values;
       const next = text.slice(start + 1).trimStart()[0];
-      if (next !== undefined && /[[{"\d-]/.test(next)) return undefined;
+      if (next !== undefined && /[[{"\d-]/.test(next)) return values;
       start += 1;
       continue;
     }
     try {
       const value = JSON.parse(text.slice(start, end + 1));
-      if (value && typeof value === 'object') return value;
+      if (value && typeof value === 'object') values.push(value);
     } catch {
       // Not JSON (for example "[WARN]"): keep looking after this bracket pair.
     }
     start = end + 1;
   }
-  return undefined;
+  return values;
 }
 
 /**
@@ -4331,7 +4334,8 @@ function extractEmbeddedJson(text) {
  *
  * Tolerates a leading BOM, a JSON array or a single object, an empty string
  * (no processes), an already-parsed value, null CPU values, and stray text
- * surrounding an otherwise valid JSON document. Unparseable input yields [].
+ * surrounding an otherwise valid JSON document (including unrelated JSON
+ * values in that noise before the process listing). Unparseable input yields [].
  *
  * @param {string|Buffer|object|Array} textOrJson
  * @returns {Array<object>}
@@ -4346,11 +4350,20 @@ function parseWindowsProcesses(textOrJson) {
     try {
       data = JSON.parse(text);
     } catch {
-      const recovered = extractEmbeddedJson(text);
-      if (recovered === undefined) return [];
-      data = recovered;
+      // Take the first embedded JSON value that actually contains process
+      // rows. Non-process objects (log lines, configuration banners) in the
+      // surrounding noise are skipped instead of ending the search.
+      for (const candidate of extractEmbeddedJsonCandidates(text)) {
+        const rows = mapWindowsList(candidate);
+        if (rows.length > 0) return rows;
+      }
+      return [];
     }
   }
+  return mapWindowsList(data);
+}
+
+function mapWindowsList(data) {
   if (data == null) return [];
   const list = Array.isArray(data) ? data : [data];
   const out = [];

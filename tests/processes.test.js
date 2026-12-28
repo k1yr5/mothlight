@@ -989,3 +989,39 @@ test('parseWindowsProcesses: unbalanced bracket noise before a complete document
   assert.deepEqual(parseWindowsProcesses('[WARN]'), []);
   assert.deepEqual(parseWindowsProcesses('{unclosed'), []);
 });
+
+test('parseWindowsProcesses: non-process JSON in surrounding noise does not hide the listing', () => {
+  const rows = [
+    { Id: 601, ProcessName: 'node', CPU: 12.5, WorkingSet64: 4096 },
+    { Id: 602, ProcessName: 'redis', CPU: 4, WorkingSet64: 2048 },
+  ];
+  const both = JSON.stringify(rows);
+  const cases = [
+    [`WARNING: profile {"level":"warn","scope":"config"}\r\n${both}`, [601, 602]],
+    [`[]\n${JSON.stringify(rows[0])}`, [601]],
+    [`{"code":0,"messages":["ready",{"ok":true}]} ${JSON.stringify(rows[1])}`, [602]],
+    [`\uFEFF[1,2,3] {"warning":"cache {cold}"} ${both}`, [601, 602]],
+    [`{"note":"[not a bracket] {nor this}"}\r\n${both}\r\n{"trailer":true}`, [601, 602]],
+  ];
+  for (const [raw, pids] of cases) {
+    const list = parseWindowsProcesses(raw);
+    assert.deepEqual(list.map((p) => p.pid), pids, `failed for ${JSON.stringify(raw.slice(0, 70))}`);
+    assert.ok(list.every((p) => p.cpuPct === null));
+  }
+
+  // A truncated listing stays rejected even when a valid non-process object precedes it.
+  assert.deepEqual(parseWindowsProcesses(`{"note":"start"} ${both.slice(0, -3)}`), []);
+  assert.deepEqual(parseWindowsProcesses(`[] [${JSON.stringify(rows[0])}`), []);
+  assert.deepEqual(parseWindowsProcesses('{"note":"only noise"}'), []);
+});
+
+test('collector (win32): PowerShell output with a JSON log line before the listing still yields rows', () => {
+  const payload = `\uFEFF{"level":"warn","msg":"profile fallback"}\r\n${JSON.stringify([
+    { Id: 701, ProcessName: 'worker', CPU: 9, WorkingSet64: 8192 },
+  ])}\r\n`;
+  const exec = makeExec(payload);
+  const list = createProcessCollector({ platform: 'win32', exec, totalmem: () => 0 }).collect();
+  assert.equal(exec.calls.length, 1);
+  assert.equal(exec.calls[0].file, 'powershell');
+  assert.deepEqual(list.map((p) => [p.pid, p.name, p.rssBytes]), [[701, 'worker', 8192]]);
+});
