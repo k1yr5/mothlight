@@ -24,8 +24,9 @@
  * caller supplies them, otherwise from the collector's own last sample); the
  * first sample reports null rates.
  *
- * Sockets: Linux runs `ss -H -tulpn` (falling back to `netstat -an` and then
- * to the /proc/net/{tcp,tcp6,udp,udp6} tables when neither tool exists) plus
+ * Sockets: Linux runs `ss -H -tulpn` (falling back to `netstat -an` when ss is
+ * missing or prints nothing, and then to the /proc/net/{tcp,tcp6,udp,udp6}
+ * tables when netstat is missing or sees no inet sockets) plus
  * `ss -H -tn state established` for connections; other unix platforms use
  * `netstat -an`; Windows uses `netstat -ano`.
  *
@@ -223,9 +224,15 @@ function createNetworkCollector(opts = {}) {
     let ports = [];
     let connections = emptyConnections();
     let ssOk = false;
+    // An empty stdout (some stripped-down ss builds exit 0 without listing
+    // anything) is treated like a failure so the netstat and /proc/net
+    // fallbacks still get their chance.
     try {
-      ports = parseSs(execText('ss', SS_ARGS.slice(), SS_TIMEOUT_MS));
-      ssOk = true;
+      const text = execText('ss', SS_ARGS.slice(), SS_TIMEOUT_MS);
+      if (text.trim() !== '') {
+        ports = parseSs(text);
+        ssOk = true;
+      }
     } catch {
       ssOk = false;
     }
@@ -259,11 +266,15 @@ function createNetworkCollector(opts = {}) {
       return { ports, connections };
     }
     // Fallback: netstat -an (pid/process columns are usually unavailable
-    // without privileges; parseNetstat keeps them null when missing).
+    // without privileges; parseNetstat keeps them null when missing). Output
+    // that parses to zero TCP and zero UDP rows is treated as "netstat could
+    // not see the socket table" and falls through to /proc/net as well.
     try {
-      const parsed = parseNetstat(execText('netstat', NETSTAT_UNIX_ARGS.slice(), NETSTAT_TIMEOUT_MS), {
-        platform: 'linux',
-      });
+      const text = execText('netstat', NETSTAT_UNIX_ARGS.slice(), NETSTAT_TIMEOUT_MS);
+      const parsed = parseNetstat(text, { platform: 'linux' });
+      if (parsed.connections.tcp === 0 && parsed.connections.udp === 0) {
+        return collectProcNetSockets();
+      }
       return { ports: parsed.ports, connections: sanitizeConnections(parsed.connections) };
     } catch {
       // Last resort on minimal hosts where neither ss nor netstat is

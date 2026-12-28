@@ -1452,3 +1452,60 @@ test('collector (linux): /proc/net fallback tolerates partially readable tables 
   assert.deepEqual(none.ports, []);
   assert.deepEqual(none.connections, emptyConnections());
 });
+
+test('collector (linux): empty ss stdout is treated as unavailable and falls back to netstat', () => {
+  const calls = [];
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile: () => PROC_NET_DEV_T0,
+    exec: fakeLinuxExec(calls, { ssText: '' }),
+    now: () => 5000,
+  });
+  const res = collector.collect();
+  assert.deepEqual(calls.map((c) => `${c.file} ${c.args.join(' ')}`), ['ss -H -tulpn', 'netstat -an']);
+  assert.deepEqual(res.ports.map((p) => p.port), [68, 80, 443, 3306, 51820]);
+  assert.equal(res.connections.tcp, 7);
+  assert.equal(res.connections.udp, 3);
+  assert.equal(res.connections.established, 3);
+});
+
+test('collector (linux): header-only netstat output falls through to /proc/net tables', () => {
+  const calls = [];
+  const tables = {
+    '/proc/net/tcp': PROC_NET_TCP,
+    '/proc/net/tcp6': PROC_NET_TCP6,
+    '/proc/net/udp': PROC_NET_UDP,
+    '/proc/net/udp6': PROC_NET_UDP6,
+  };
+  const readFile = (file) => {
+    if (file === '/proc/net/dev') return PROC_NET_DEV_T0;
+    if (Object.prototype.hasOwnProperty.call(tables, file)) return tables[file];
+    throw new Error(`unexpected read ${file}`);
+  };
+  const headerOnly = 'Active Internet connections (servers and established)\n' +
+    'Proto Recv-Q Send-Q Local Address Foreign Address State\n';
+  const collector = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile,
+    exec: fakeLinuxExec(calls, { ssThrows: true, netstatText: headerOnly }),
+    now: () => 5000,
+  });
+  const res = collector.collect();
+  assert.deepEqual(calls.map((c) => `${c.file} ${c.args.join(' ')}`), ['ss -H -tulpn', 'netstat -an']);
+  assert.equal(res.ports.length, 11);
+  assert.equal(res.connections.tcp, 11);
+  assert.equal(res.connections.udp, 6);
+  assert.equal(res.connections.established, 5);
+  // ss output that is only whitespace behaves the same way as empty output
+  const blank = createNetworkCollector({
+    platform: 'linux',
+    interfaces: fakeInterfaces,
+    readFile,
+    exec: fakeLinuxExec([], { ssText: '  \n\t\n' }),
+    now: () => 5000,
+  }).collect();
+  assert.equal(blank.ports.length, 5);
+  assert.equal(blank.connections.total, 10);
+});
