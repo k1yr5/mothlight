@@ -5,7 +5,10 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const os = require("node:os");
+const path = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
 const {
   DEMO_SKIP,
   sleep,
@@ -315,4 +318,113 @@ test("demo run: two runtimes on ephemeral ports are independent and stop() is id
     await b.close();
   }
   assert.equal(b.app.server.listening, false);
+});
+
+test("live wiring: config.logs and config.dbs are collected end to end and served by /api/logs, /api/stream and /api/snapshot", { timeout: 60000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mothlight-wiring-"));
+  const logFile = path.join(dir, "app.log");
+  const dbFile = path.join(dir, "shop.sqlite");
+  fs.writeFileSync(
+    logFile,
+    [
+      JSON.stringify({ time: "2026-01-02T03:04:05Z", level: "error", msg: "payment failed for order 1042" }),
+      JSON.stringify({ time: "2026-01-02T03:04:06Z", level: "info", msg: "worker restarted" }),
+      JSON.stringify({ time: "2026-01-02T03:04:07Z", level: "warn", msg: "slow query took 1.9s" }),
+      "",
+    ].join("\n")
+  );
+  const seed = new DatabaseSync(dbFile);
+  try {
+    seed.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL NOT NULL); INSERT INTO orders (total) VALUES (12.5), (40); CREATE TABLE sessions (id TEXT PRIMARY KEY);");
+  } finally {
+    seed.close();
+  }
+
+  let srv = null;
+  let sse = null;
+  try {
+    // One tick only (60 s interval): the first tick reads the initial log tail and the database once.
+    srv = await startServer({ demo: false, intervalMs: 60000, history: 10, logs: [logFile], dbs: [dbFile] });
+
+    const r = await httpGet(srv.base + "/api/snapshot");
+    assert.equal(r.status, 200);
+    const snap = r.json;
+    assertSnapshotShape(snap, { demo: false, token: false, intervalMs: 60000, history: 10 });
+    assert.equal(snap.meta.mode, "live");
+    assert.equal(snap.logs.sources.length, 1, "only the configured log file is followed");
+    const source = snap.logs.sources[0];
+    assert.equal(source.path, logFile, "log source reports the configured path");
+    assert.equal(source.errorCount, 1, "the JSON error line is counted");
+    assert.equal(source.warnCount, 1, "the JSON warn line is counted");
+    assert.equal(source.lineCount, 3, "all three seeded lines are counted");
+
+    assert.equal(snap.dbs.length, 1, "only the configured database is inspected");
+    const db = snap.dbs[0];
+    assert.equal(db.path, dbFile);
+    assert.equal(db.name, "shop.sqlite");
+    assert.equal(db.ok, true, `sqlite opens read-only (error: ${db.error})`);
+    assert.equal(db.error, null);
+    assert.ok(db.sizeBytes > 0 && db.pageSize > 0 && db.pageCount > 0, "sqlite sizes are real numbers");
+    assert.equal(db.tableCount, 2);
+    const orders = db.tables.find((t) => t.name === "orders");
+    assert.ok(orders, "orders table is listed");
+    assert.equal(orders.rows, 2, "row count is read from the database");
+    assert.equal(orders.columns, 2, "column count comes from table_info");
+    assert.deepEqual(snap.dbs.map((d) => d.name), ["shop.sqlite"]);
+
+    // /api/logs serves the parsed lines newest-last with the SPEC line shape.
+    const logs = await httpGet(srv.base + "/api/logs");
+    assert.equal(logs.status, 200);
+    assert.equal(logs.json.lines.length, 3);
+    assert.equal(logs.json.total, 3);
+    for (const line of logs.json.lines) assertLineShape(line);
+    const ids = logs.json.lines.map((l) => l.id);
+    for (let i = 1; i < ids.length; i++) assert.ok(ids[i] > ids[i - 1], "ids increase oldest -> newest");
+    const errLine = logs.json.lines.find((l) => l.level === "error");
+    assert.ok(errLine, "the error line is parsed as level error");
+    assert.ok(errLine.text.includes("payment failed for order 1042"), "the message text is preserved");
+    assert.ok(errLine.at === null || /^2026-01-02T03:04:05/.test(errLine.at), "the JSON timestamp is kept");
+    assert.equal(errLine.source, source.id, "line.source is the snapshot source id");
+    assert.equal(errLine.sourceName, source.name);
+
+    const filtered = await httpGet(srv.base + "/api/logs?level=error&q=payment&source=" + encodeURIComponent(source.id));
+    assert.equal(filtered.status, 200);
+    assert.equal(filtered.json.lines.length, 1);
+    assert.equal(filtered.json.total, 1);
+    assert.equal(filtered.json.lines[0].id, errLine.id);
+
+    const warnOnly = await httpGet(srv.base + "/api/logs?level=warn&limit=5");
+    assert.equal(warnOnly.json.lines.length, 1);
+    assert.equal(warnOnly.json.lines[0].level, "warn");
+
+    // The same wiring feeds SSE: the initial logs frame carries the buffered lines, then a snapshot.
+    sse = await openSse(srv.base + "/api/stream");
+    try {
+      assert.equal(sse.status, 200);
+      const logsEv = await waitFor(() => sse.events.find((e) => e.event === "logs"), { timeoutMs: 3000, label: "initial SSE logs" });
+      assert.equal(logsEv.data.initial, true);
+      assert.equal(logsEv.data.lines.length, 3, "SSE initial logs frame mirrors the buffered live lines");
+      for (const line of logsEv.data.lines) assertLineShape(line);
+      const snapEv = await waitFor(() => sse.events.find((e) => e.event === "snapshot"), { timeoutMs: 3000, label: "SSE snapshot" });
+      assert.equal(snapEv.data.meta.mode, "live");
+      assert.equal(snapEv.data.dbs[0].path, dbFile);
+    } finally {
+      sse.close();
+      sse = null;
+    }
+
+    // Insights were computed from the wired data (no "no-logs" with a configured source).
+    const ins = await httpGet(srv.base + "/api/insights");
+    assert.equal(ins.status, 200);
+    assertInsightsOrder(ins.json.insights);
+    assert.ok(!hasInsight(ins.json.insights, "no-logs"), "no-logs never fires when a log source is configured");
+  } finally {
+    if (sse) sse.close();
+    if (srv) await srv.close();
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Windows may keep a handle briefly; the temp dir is disposable.
+    }
+  }
 });
