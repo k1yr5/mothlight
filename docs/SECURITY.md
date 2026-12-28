@@ -117,8 +117,11 @@ read-only data access. If you change the defaults, keep these in mind:
   opened with `{ readOnly: true }`; on a runtime that rejects that option the collector falls back
   to a SQLite `mode=ro` URI instead of a read-write handle, and a database that cannot be opened
   read-only is reported as an error. Error text is capped and stripped of directory paths. Row
-  counts are exact `COUNT(*)` queries run every sample; on large or slow databases they delay every
-  tick.
+  counts are `COUNT(*)` queries cached per table for 30 seconds and refreshed a few at a time
+  (at most 6 expired counts per database per sample, oldest first), so a 60-table database is
+  fully recounted roughly every 30-50 seconds instead of every tick; tables seen for the first
+  time (and the first sample after start) are still counted immediately, and each count runs
+  synchronously, so a very slow or locked database can still delay the tick it runs in.
 - **What not to expose:** mothlight shows log lines and process arguments as-is. Do not point it
   at logs or processes whose contents you would not show to every viewer of the page.
 - **Keep watched logs modest:** each poll reads at most 1 MiB of new log bytes (a larger burst
@@ -137,6 +140,13 @@ read-only data access. If you change the defaults, keep these in mind:
   for a verifiable install pass the checksum from a trusted checkout (`sha256sum mothlight.js`) or
   release notes, set `VERSION` to a release tag instead of `main`, and save and read the script
   before running it.
+- **Container and service packaging:** the Docker base image is pinned by digest
+  (`node:24-alpine@sha256:deb5d667…ba6f`), so rebuilds use the same bytes until the pin is
+  refreshed deliberately; CI action versions stay on major tags. The systemd unit reads an
+  optional `/etc/mothlight/mothlight.env` (`MOTHLIGHT_TOKEN`, `MOTHLIGHT_HOST`, `MOTHLIGHT_PORT`,
+  `MOTHLIGHT_COOKIE_SECURE`). systemd parses that file as root before dropping to the `mothlight`
+  user, so keep it root-owned with mode `0600` and never group- or world-writable; put no `--token`
+  on `ExecStart`.
 
 The full model — assets, actors, controls, non-goals and residual risks — is in
 [docs/THREAT-MODEL.md](THREAT-MODEL.md).
