@@ -1217,6 +1217,82 @@ test("default 2 s interval: backlog and bursts drive log-errors to warn, backgro
   assert.ok((statuses[404] || 0) > accessErrors, "404 warnings outnumber 500/502 errors");
 });
 
+test("default seed (what the runtime uses): log-errors warn window and steady-state notices at 2 s", () => {
+  const { evaluate } = require("../src/insights.js");
+  const intervalMs = 2000;
+  const demo = createDemo({ intervalMs, now: FIXED_NOW }); // no seed option: runtime default
+  const windowMs = 5 * 60 * 1000;
+  const errorEvents = [];
+  const appLevels = { info: 0, debug: 0, warn: 0, error: 0 };
+  const statuses = {};
+  let appTotal = 0;
+  let accessTotal = 0;
+  let firstWarnTick = null;
+  let lastWarnTick = null;
+  let steady = { notice: 0, absent: 0, warn: 0 };
+
+  for (let t = 0; t < 600; t++) {
+    const { system, network, processes, logs, sqlite } = collectSnapshot(demo);
+    const nowMs = FIXED_NOW + t * intervalMs;
+    for (const line of logs.newLines) {
+      if (line.level === "error") errorEvents.push({ t: nowMs, source: line.source });
+      if (t === 0) continue;
+      if (line.source === "app") {
+        appLevels[JSON.parse(line.text).level] += 1;
+        appTotal += 1;
+      } else if (line.source === "nginx-access") {
+        const status = Number(line.text.match(/" (\d{3}) /)[1]);
+        statuses[status] = (statuses[status] || 0) + 1;
+        accessTotal += 1;
+      }
+    }
+    while (errorEvents.length && errorEvents[0].t < nowMs - windowMs) errorEvents.shift();
+    const errors5m = errorEvents.length;
+    const insights = evaluate({
+      system,
+      network,
+      processes,
+      logs,
+      dbs: sqlite.dbs,
+      logStats: { errors5m, errorsPrev5m: 0, topErrorSource: null },
+      mode: "demo",
+      justStarted: t === 0,
+    });
+    const light = insights.find((i) => i.id === "log-errors");
+    assert.ok(!insights.some((i) => i.id === "all-clear"), "never all-clear at tick " + t);
+    if (errors5m >= 25) {
+      if (firstWarnTick === null) firstWarnTick = t;
+      lastWarnTick = t;
+      assert.equal(light && light.severity, "warn", "log-errors warn at tick " + t);
+    } else if (errors5m >= 5) {
+      assert.equal(light && light.severity, "notice", "log-errors notice at tick " + t);
+    } else {
+      assert.equal(light, undefined, "log-errors absent below 5 errors at tick " + t);
+    }
+    if (t >= 175) {
+      if (errors5m >= 25) steady.warn += 1;
+      else if (errors5m >= 5) steady.notice += 1;
+      else steady.absent += 1;
+    }
+  }
+
+  // Same story as the documented seed: the backlog holds a notice, the bursts push the
+  // 5-minute window past 25 errors, and steady-state background traffic settles into notices.
+  assert.equal(firstWarnTick, 10, "log-errors turns warn on tick 10");
+  assert.equal(lastWarnTick, 168, "the warn ends once the bursts leave the 5-minute window");
+  assert.equal(steady.warn, 0, "steady state (ticks 175-599) never reaches warn");
+  assert.equal(steady.notice, 425, "steady state stays in the 5-24 notice band on all 425 ticks");
+  assert.equal(steady.absent, 0, "steady state never drops log-errors completely");
+
+  assert.ok(appLevels.info > appLevels.debug && appLevels.debug > appLevels.warn && appLevels.warn > appLevels.error, "app level mix is info > debug > warn > error");
+  assert.ok(appLevels.error / appTotal >= 0.01 && appLevels.error / appTotal <= 0.06, `app errors are rare (${appLevels.error}/${appTotal})`);
+  const okish = (statuses[200] || 0) + (statuses[204] || 0) + (statuses[304] || 0);
+  const accessErrors = (statuses[500] || 0) + (statuses[502] || 0);
+  assert.ok(okish / accessTotal >= 0.78, `200/204/304 dominate access traffic (${okish}/${accessTotal})`);
+  assert.ok(accessErrors / accessTotal >= 0.005 && accessErrors / accessTotal <= 0.04, `500/502 are rare outside bursts (${accessErrors}/${accessTotal})`);
+  assert.ok((statuses[404] || 0) > accessErrors, "404 warnings outnumber 500/502 errors");
+});
+
 test("runtime integration: createMothlight in demo mode keeps every component on the same tick", async () => {
   const { createMothlight } = require("../src/server.js");
   const intervalMs = 2000;

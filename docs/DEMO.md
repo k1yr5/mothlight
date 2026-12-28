@@ -76,7 +76,7 @@ tick 357, which keeps the disk notice lit without ever pretending the disk is co
 The first snapshot carries a 40-line backlog with normal access traffic, 404s, a few 500
 and 502 responses, two upstream error bursts of three lines each, and JSON application
 lines. After that each tick adds 2–6 new lines, including at least one access line and one
-application line. Access lines are mostly 200, 204 and 304 (about 58% / 11% / 15% of
+application line. Access lines are mostly 200, 204 and 304 (about 58% / 12% / 15% of
 background traffic) with occasional 301 redirects (5%), 404 warnings (9%) and rare 500/502
 errors (1.5%). `nginx-error` reports
 `connect() failed (111: Connection refused) while connecting to upstream` bursts at ticks
@@ -174,7 +174,10 @@ the backlog alone holds `log-errors` at a notice through tick 10, the bursts tur
 warn from tick 11, steady-state background traffic (ticks 175–599) keeps it in the notice
 band with no warn ticks and at most a handful of absent ticks, app levels run
 info > debug > warn > error with errors under 6%, and 200/204/304 dominate access traffic
-while 500/502 stay rare outside the bursts. Two runtime integration checks drive `createMothlight`
+while 500/502 stay rare outside the bursts. The default seed (the one the runtime uses when no
+seed is passed) goes through the same 600-tick check: `log-errors` turns warn on tick 10, the
+warn ends at tick 168, and all 425 steady-state ticks (175–599) stay in the notice band with
+no absent ticks. Two runtime integration checks drive `createMothlight`
 from `src/server.js` in demo mode through `tickNow()` without timers or sockets: the first
 confirms that a freshly built runtime reports `kestrel-vps` and that its first tick is tick 0
 with the 40-line backlog, and the second runs 14 ticks and asserts that the runtime's
