@@ -971,6 +971,18 @@ pre {
   overflow-wrap: anywhere;
 }
 
+/* network reads "rx" as part of the value: scale it to the tile so the unit never drops a line */
+.stat-tile-net {
+  container-type: inline-size;
+}
+
+.stat-tile-net .stat-value {
+  font-size: clamp(1.45rem, 1.2rem + 1vw, 2.35rem);
+  font-size: clamp(1.0625rem, 13.5cqw, 2.35rem);
+  white-space: nowrap;
+  letter-spacing: -0.012em;
+}
+
 .stat-sub {
   flex: 1 1 auto;
   margin-top: 7px;
@@ -1489,6 +1501,11 @@ pre {
   color: var(--muted);
 }
 
+.proc-table th:nth-child(2),
+.proc-table td:nth-child(2) {
+  min-width: 140px;
+}
+
 .proc-table td:nth-child(3) {
   color: var(--muted);
   font-size: 12.5px;
@@ -1498,6 +1515,11 @@ pre {
 .proc-name {
   font-weight: 650;
   color: var(--text);
+  white-space: nowrap;
+}
+
+.table-hint {
+  display: none;
 }
 
 .proc-cmd {
@@ -1699,10 +1721,25 @@ pre {
   display: flex;
   flex-direction: column;
   gap: 0;
+  min-width: 0;
+  padding: 20px 22px 22px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.2s var(--ease);
+}
+
+.db-card:hover {
+  border-color: #2B3644;
 }
 
 .db-card.db-bad {
   border-left: 3px solid var(--coral);
+}
+
+.db-card.db-bad:hover {
+  border-left-color: var(--coral);
 }
 
 .db-head {
@@ -1886,9 +1923,10 @@ pre {
    ========================================================================== */
 
 .log-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(140px, 1fr) minmax(220px, 2.3fr) auto;
+  grid-template-areas: "level source search clear";
+  align-items: end;
   gap: 12px 14px;
   padding: 16px 18px;
   background: var(--surface);
@@ -1897,16 +1935,24 @@ pre {
   box-shadow: var(--shadow-card);
 }
 
+.log-toolbar > .field:nth-child(1) {
+  grid-area: level;
+}
+
+.log-toolbar > .field:nth-child(2) {
+  grid-area: source;
+}
+
 .field {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  flex: 1 1 160px;
   min-width: 0;
 }
 
 .field-search {
-  flex: 3 1 230px;
+  grid-area: search;
+  min-width: 0;
 }
 
 .field-label {
@@ -1962,7 +2008,9 @@ pre {
 }
 
 .log-clear {
-  flex: 0 0 auto;
+  grid-area: clear;
+  align-self: end;
+  justify-self: end;
 }
 
 .log-bar {
@@ -2268,6 +2316,13 @@ pre {
   color: var(--text);
 }
 
+/* sections drawn by the client carry their own hairline; avoid doubled rules and top gaps */
+.prose .about-heading {
+  margin: 0 0 10px;
+  padding-top: 0;
+  border-top: 0;
+}
+
 .prose ul {
   margin: 0;
   padding-left: 1.15em;
@@ -2427,6 +2482,13 @@ pre {
   .main {
     padding: 26px 24px 44px;
   }
+
+  .log-toolbar {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    grid-template-areas:
+      "level source clear"
+      "search search search";
+  }
 }
 
 @media (max-width: 1149.98px) {
@@ -2436,6 +2498,82 @@ pre {
 
   .pulse-side {
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  }
+
+  /* stacked log lines: keep the message on its own full-width row */
+  .log-row {
+    grid-template-columns: 86px 64px minmax(0, 1fr);
+    grid-template-areas:
+      "time level source"
+      "text text text";
+    row-gap: 4px;
+    column-gap: 11px;
+    padding: 8px 16px 9px 14px;
+  }
+
+  .log-time {
+    grid-area: time;
+  }
+
+  .log-level {
+    grid-area: level;
+  }
+
+  .log-source {
+    grid-area: source;
+    justify-self: start;
+    max-width: 100%;
+  }
+
+  .log-text {
+    grid-area: text;
+  }
+}
+
+@media (max-width: 1119.98px) {
+  .proc-table {
+    min-width: 760px;
+  }
+
+  .table-hint {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin: 8px 6px 2px;
+    font-family: var(--font-sans);
+    font-size: 10px;
+    font-weight: 650;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .table-hint-arrow {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    letter-spacing: 0;
+  }
+
+  .proc-table th:nth-child(2),
+  .proc-table td:nth-child(2) {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--surface);
+    box-shadow: inset -1px 0 0 var(--hairline);
+  }
+
+  .proc-table th:nth-child(2) {
+    z-index: 2;
+  }
+
+  .proc-cmd {
+    min-width: 220px;
+    max-width: 320px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 
@@ -2703,7 +2841,8 @@ pre {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .card {
+  .card,
+  .db-card {
     padding: 15px 14px 16px;
     border-radius: var(--radius-sm);
   }
@@ -2735,20 +2874,17 @@ pre {
   }
 
   .log-toolbar {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas:
+      "level source"
+      "search clear";
     gap: 10px 12px;
     padding: 12px 12px 14px;
   }
 
-  .field {
-    flex: 1 1 132px;
-  }
-
-  .field-search {
-    flex: 1 1 100%;
-  }
-
   .log-clear {
-    flex: 1 1 100%;
+    justify-self: stretch;
+    padding: 0 10px;
   }
 
   .log-hint {
