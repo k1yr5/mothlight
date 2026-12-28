@@ -10,6 +10,8 @@
 #   docker run --rm -p 127.0.0.1:4280:4280 \
 #     -e MOTHLIGHT_TOKEN="$(openssl rand -hex 16)" mothlight
 #   # then open http://127.0.0.1:4280/?token=<the token you passed>
+#   # behind a TLS reverse proxy also pass -e MOTHLIGHT_COOKIE_SECURE=1 so the login cookie
+#   # carries the Secure attribute (plain-HTTP loopback works without it)
 #
 # If -e MOTHLIGHT_TOKEN is omitted, the CLI creates a token at startup and prints the full
 # URL (including ?token=...) in the container logs: `docker logs <container>`.

@@ -171,6 +171,10 @@ case "$reported" in
 	*) fail "the downloaded bundle did not run under Node.js v$node_version (got '${reported:-no version output}')." ;;
 esac
 
+# Record the checksum of what we are about to install (before the temporary name goes away) so
+# the operator can pin the same bytes on other machines. Best effort: never fail without a tool.
+bundle_sha="$(sha256_of "$tmp" 2>/dev/null || true)"
+
 # ---------- 4. Install ----------
 chmod 755 "$tmp" || fail "could not make '$tmp' executable."
 mv -f "$tmp" "$target" || fail "could not move mothlight.js to '$target'."
@@ -181,6 +185,9 @@ say ""
 bundle_version="${reported#mothlight }"
 say "Installed mothlight $bundle_version ($VERSION) to $target"
 say "Node.js v$node_version detected."
+if [ -n "$bundle_sha" ]; then
+	say "SHA-256: $bundle_sha"
+fi
 say ""
 say "Next steps:"
 say "  $target --demo"
@@ -193,4 +200,13 @@ else
 	say "  $target --logs /var/log/nginx/error.log --db /srv/app/data/shop.sqlite"
 fi
 say ""
+if [ -n "$bundle_sha" ] && [ -z "$expected_sha" ]; then
+	# VERSION=main moves; only suggest reusing it when it names a tag, otherwise point at one.
+	pin_version="<tag>"
+	case "$VERSION" in
+		v*) pin_version="$VERSION" ;;
+	esac
+	say "This download was not checksum-pinned. To require exactly these bytes on another install:"
+	say "  VERSION=$pin_version SHA256=$bundle_sha sh install.sh"
+fi
 say "mothlight listens on 127.0.0.1:4280 by default; any other bind address requires a token."

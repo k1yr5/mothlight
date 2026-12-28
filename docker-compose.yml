@@ -22,6 +22,9 @@ services:
       - "127.0.0.1:4280:4280"
     environment:
       MOTHLIGHT_TOKEN: "${MOTHLIGHT_TOKEN:?set MOTHLIGHT_TOKEN in .env or the environment}"
+      # Behind a TLS reverse proxy, uncomment this so the login cookie carries `Secure`.
+      # Plain-HTTP loopback (SSH tunnel or local browser) works without it.
+      # MOTHLIGHT_COOKIE_SECURE: "1"
     read_only: true
     tmpfs:
       - /tmp
