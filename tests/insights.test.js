@@ -1408,6 +1408,83 @@ test('insights show carried byte sizes in plain units at the rollover boundaries
   assert.deepEqual(walIns.evidence, ['shop.sqlite \u2014 WAL 32.0 MiB, database 1.0 GiB']);
 });
 
+// ------------------------------------------------------------------ demo snapshots
+
+test('demo snapshots: evaluate stays clean, sorted, unique and never all-clear across ticks', () => {
+  const { createDemo } = require('../src/demo.js');
+  const TICK_MS = 2000;
+  const WINDOW_MS = 5 * 60 * 1000;
+
+  function runDemo(ticks) {
+    const demo = createDemo({ intervalMs: TICK_MS });
+    const seen = new Set();
+    const results = [];
+    let errorEvents = [];
+    for (let tick = 0; tick < ticks; tick++) {
+      const nowMs = tick * TICK_MS;
+      // Same collection order the runtime uses: system, network, processes, logs, sqlite.
+      const system = demo.system.collect();
+      const network = demo.network.collect();
+      const processes = demo.processes.collect();
+      const logs = demo.logs.collect();
+      const dbs = demo.sqlite.collect().dbs;
+
+      for (const line of logs.newLines || []) {
+        if (line && line.level === 'error') errorEvents.push({ t: nowMs, source: line.source });
+      }
+      errorEvents = errorEvents.filter((e) => e.t > nowMs - WINDOW_MS);
+      const counts = new Map();
+      for (const e of errorEvents) counts.set(e.source, (counts.get(e.source) || 0) + 1);
+      const topErrorSource = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+
+      // Round-trip through JSON the way the snapshot travels to the API and the page.
+      const input = JSON.parse(JSON.stringify({
+        system,
+        network,
+        processes,
+        logs,
+        dbs,
+        logStats: { errors5m: errorEvents.length, errorsPrev5m: 0, topErrorSource },
+        mode: 'demo',
+        justStarted: tick === 0,
+      }));
+      const out = evaluateChecked(input);
+      assert.equal(out.some((i) => i.id === 'all-clear'), false, `demo tick ${tick} must never be all-clear`);
+      assert.equal(new Set(out.map((i) => i.id)).size, out.length, `demo tick ${tick} has unique ids`);
+      for (const ins of out) {
+        const text = [ins.id, ins.title, ins.detail, ...ins.evidence].join('\n');
+        assert.doesNotMatch(text, /\[object|NaN|undefined|Infinity|%%/, `demo tick ${tick} ${ins.id}: ${text}`);
+        assert.equal(ins.title, ins.title.trim(), `demo tick ${tick} ${ins.id} title is trimmed`);
+        assert.equal(ins.detail, ins.detail.trim(), `demo tick ${tick} ${ins.id} detail is trimmed`);
+        for (const line of ins.evidence) {
+          assert.ok(!/127\.0\.0\.1|\[::1\]|localhost/.test(line), `demo tick ${tick} ${ins.id} must not list loopback listeners: ${line}`);
+        }
+      }
+      for (const ins of out) seen.add(ins.id);
+      results.push(out);
+    }
+    return { seen, results };
+  }
+
+  const first = runDemo(40);
+  for (const id of ['disk-high', 'log-errors', 'port-open-22', 'port-open-5432', 'port-open-443', 'port-open-80', 'sqlite-wal', 'sqlite-big']) {
+    assert.ok(first.seen.has(id), `demo should surface ${id}`);
+  }
+  // The demo is deterministic, so the same tick always yields the same observations.
+  const second = runDemo(40);
+  assert.deepEqual(second.results, first.results, 'two fresh demo runs produce identical observations');
+
+  // Spot-check plain wording on the demo host's recurring findings.
+  const tick0 = first.results[0];
+  assert.equal(find(tick0, 'port-open-5432').severity, 'notice');
+  assert.ok(find(tick0, 'port-open-5432').evidence[0].includes('postgres (pid 1533)'));
+  assert.equal(find(tick0, 'port-open-443').severity, 'note');
+  assert.equal(find(tick0, 'port-open-80').severity, 'note');
+  assert.ok(find(tick0, 'sqlite-big').evidence.some((line) => line.startsWith('shop.sqlite.orders \u2014 1,4')));
+  assert.ok(find(tick0, 'sqlite-wal').detail.startsWith('shop.sqlite has a 4'));
+  assert.ok(find(tick0, 'log-errors').detail.includes('most of them from nginx-error'));
+});
+
 test('exported thresholds and severity order are frozen so one caller cannot change later evaluations', () => {
   assert.ok(Object.isFrozen(THRESHOLDS));
   assert.ok(Object.isFrozen(SEVERITY_ORDER));
