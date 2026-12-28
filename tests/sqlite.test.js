@@ -203,7 +203,8 @@ test("inspects a SQLite database: header fields, PRAGMAs and table details", (t)
        ('linus', 7800, 'express');
      CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT);
      INSERT INTO users (email) VALUES ('ada@example.test'), ('grace@example.test');
-     CREATE VIEW big_orders AS SELECT * FROM orders WHERE total_cents > 1000;`
+     CREATE VIEW big_orders AS SELECT * FROM orders WHERE total_cents > 1000;
+     ANALYZE;`
   );
 
   const before = snapshotFile(file);
@@ -225,7 +226,8 @@ test("inspects a SQLite database: header fields, PRAGMAs and table details", (t)
   assert.equal(record.freelistCount, 0);
   assert.ok(Number.isInteger(record.pageCount) && record.pageCount > 0);
   assert.equal(record.tableCount, 2);
-  // sqlite_sequence (from AUTOINCREMENT) and the view are not listed; tables are sorted by name.
+  // sqlite_sequence (from AUTOINCREMENT), sqlite_stat1 (from ANALYZE) and the view are not
+  // listed; tables are sorted by name.
   assert.deepEqual(record.tables, [
     { name: "orders", rows: 3, columns: 4 },
     { name: "users", rows: 2, columns: 2 },
@@ -238,6 +240,11 @@ test("inspects a SQLite database: header fields, PRAGMAs and table details", (t)
   );
   const direct = openReadOnly(file);
   try {
+    const internal = direct
+      .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_%' ORDER BY name")
+      .all()
+      .map((row) => row.name);
+    assert.deepEqual(internal, ["sqlite_sequence", "sqlite_stat1"]);
     assert.equal(direct.prepare('SELECT COUNT(*) AS n FROM "orders"').get().n, 3);
     assert.equal(direct.prepare('SELECT COUNT(*) AS n FROM "users"').get().n, 2);
     const columns = direct.prepare('PRAGMA table_info("orders")').all().length;
@@ -423,6 +430,75 @@ test("reports a non-SQLite text file as an error without modifying it", (t) => {
   assert.deepEqual(listDir(dir), dirBefore);
 });
 
+test("reports a corrupt file as an error with its size and leaves it untouched", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "corrupt.sqlite");
+  // A plausible size with a garbage header: SQLite can open the handle but not read the schema.
+  fs.writeFileSync(file, Buffer.alloc(8192, 0x41));
+  const before = snapshotFile(file);
+  const dirBefore = listDir(dir);
+
+  const record = collectOne(file);
+
+  assert.equal(record.ok, false);
+  assert.match(record.error, /not a database/i);
+  assert.ok(record.error.length <= 200);
+  assert.ok(!record.error.includes(dir), "error text should not leak the directory path");
+  assert.equal(record.sizeBytes, 8192);
+  assert.equal(record.walBytes, 0);
+  assert.equal(record.shmBytes, 0);
+  assert.equal(record.pageSize, null);
+  assert.equal(record.pageCount, null);
+  assert.equal(record.freelistCount, null);
+  assert.equal(record.tableCount, 0);
+  assert.deepEqual(record.tables, []);
+  assert.deepEqual(snapshotFile(file), before);
+  assert.deepEqual(listDir(dir), dirBefore);
+});
+
+test("reports a database held under an exclusive lock as an error, then recovers", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "busy.sqlite");
+  createDb(file, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('a'), ('b');");
+
+  const writer = new DatabaseSync(file);
+  let dirBefore;
+  let locked;
+  try {
+    writer.exec("BEGIN EXCLUSIVE; INSERT INTO items (name) VALUES ('uncommitted');");
+    // The writer's own -journal file is part of the fixture; collect() must not add anything.
+    dirBefore = listDir(dir);
+    locked = collectOne(file);
+    assert.deepEqual(listDir(dir), dirBefore, "the collector adds no files while the writer is open");
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+  }
+  const dirAfterClose = listDir(dir);
+
+  assert.equal(locked.ok, false);
+  assert.match(locked.error, /locked|busy/i);
+  assert.ok(locked.error.length <= 200);
+  assert.ok(!locked.error.includes(dir), "error text should not leak the directory path");
+  // The file's size is still reported from stat; everything read through SQLite is unavailable.
+  assert.equal(locked.sizeBytes, fs.statSync(file).size);
+  assert.equal(locked.walBytes, 0);
+  assert.equal(locked.shmBytes, 0);
+  assert.equal(locked.pageSize, null);
+  assert.equal(locked.pageCount, null);
+  assert.equal(locked.freelistCount, null);
+  assert.equal(locked.tableCount, 0);
+  assert.deepEqual(locked.tables, []);
+
+  // Once the lock is gone the same file reads normally and only committed rows are visible.
+  const recovered = collectOne(file);
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.error, null);
+  assert.deepEqual(recovered.tables, [{ name: "items", rows: 2, columns: 2 }]);
+  assert.deepEqual(listDir(dir), dirAfterClose);
+  assert.deepEqual(dirAfterClose, ["busy.sqlite"]);
+});
+
 test("reports a missing path as File not found and never creates it", (t) => {
   const dir = tempDir(t);
   const missing = path.join(dir, "nope.sqlite");
@@ -533,10 +609,17 @@ test("sorts multiple databases by name", (t) => {
 
   const dbs = collectAll([zeta, missing, alpha, beta]);
 
+  // Plain code-unit order, like SQLite's ORDER BY name: "Beta.sqlite" (B) precedes
+  // "alpha.sqlite" (a), and a plain `<=` check on names holds for every entry.
   assert.deepEqual(
     dbs.map((d) => d.name),
-    ["alpha.sqlite", "Beta.sqlite", "missing.sqlite", "zeta.sqlite"]
+    ["Beta.sqlite", "alpha.sqlite", "missing.sqlite", "zeta.sqlite"]
   );
+  for (let i = 1; i < dbs.length; i += 1) {
+    assert.ok(dbs[i - 1].name <= dbs[i].name, "names are in ascending code-unit order");
+  }
+  // The result does not depend on the order paths were passed in.
+  assert.deepEqual(collectAll([alpha, beta, missing, zeta]), dbs);
   const byName = Object.fromEntries(dbs.map((d) => [d.name, d]));
   assert.equal(byName["alpha.sqlite"].tableCount, 1);
   assert.equal(byName["Beta.sqlite"].tableCount, 0);
@@ -602,6 +685,8 @@ test("handles table names with double quotes, apostrophes, spaces and keywords",
      CREATE TABLE "select" (k TEXT, v INTEGER);
      INSERT INTO "select" VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 4);
      CREATE TABLE "empty one" (p, q);
+     CREATE TABLE "Zebra" (z);
+     INSERT INTO "Zebra" VALUES ('upper-case sorts before lower-case');
      CREATE VIEW "quoted view" AS SELECT a FROM "we""ird 'name'";
      CREATE TABLE "auto" (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT);
      INSERT INTO "auto" (label) VALUES ('first');`
@@ -612,8 +697,10 @@ test("handles table names with double quotes, apostrophes, spaces and keywords",
 
   assert.equal(record.ok, true);
   assert.equal(record.error, null);
-  assert.equal(record.tableCount, 5);
+  assert.equal(record.tableCount, 6);
+  // SQLite's ORDER BY name puts "Zebra" (Z) ahead of the lower-case names.
   assert.deepEqual(record.tables, [
+    { name: "Zebra", rows: 1, columns: 1 },
     { name: "auto", rows: 1, columns: 2 },
     { name: "empty one", rows: 0, columns: 2 },
     { name: "odd table name", rows: 1, columns: 1 },

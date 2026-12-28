@@ -1187,7 +1187,8 @@ const path = require("node:path");
 const MAX_TABLES = 60;
 const MAX_ERROR_LENGTH = 200;
 const TABLE_LIST_SQL =
-  "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 60";
+  `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ` +
+  `ORDER BY name LIMIT ${MAX_TABLES}`;
 
 // Loaded lazily so requiring this module never fails on a runtime without node:sqlite;
 // collect() turns a missing module into a per-file error instead.
@@ -1442,13 +1443,11 @@ function normalizeFiles(files) {
   return resolved;
 }
 
-// Sorted by name: case-insensitive first, then exact name, then path, so the order is total
-// and stable regardless of the order paths were passed in.
+// Sorted by name using plain code-unit order, the same order SQLite's `ORDER BY name` gives
+// the table list inside each database, so the snapshot validator's `a.name <= b.name` check
+// holds on every host regardless of locale. Ties (two directories holding the same file name)
+// fall back to the absolute path, which keeps the order total and input-independent.
 function compareDbs(a, b) {
-  const an = a.name.toLowerCase();
-  const bn = b.name.toLowerCase();
-  if (an < bn) return -1;
-  if (an > bn) return 1;
   if (a.name < b.name) return -1;
   if (a.name > b.name) return 1;
   if (a.path < b.path) return -1;
