@@ -119,14 +119,17 @@ function parseArgs(argv, env = process.env) {
   }
   if (env && env.MOTHLIGHT_TOKEN) cfg.token = String(env.MOTHLIGHT_TOKEN);
 
-  const takeValue = (flag, i) => {
+  const takeValue = (flag, i, allowNegativeNumber = false) => {
     if (i + 1 >= args.length) throw new UsageError(`${flag} needs a value.`);
     const value = args[i + 1];
     // An option-looking token (e.g. `--logs --demo`) means the value is missing,
     // not a path or address that happens to start with a dash. Values that really
-    // begin with `-` can be written inline: `--logs=--odd-name`.
+    // begin with `-` can be written inline: `--logs=--odd-name`. Numeric options
+    // also take a space-separated negative number (`--interval -5`) so out-of-range
+    // values clamp to their minimum instead of looking like a missing value.
     if (typeof value === "string" && value.length > 1 && value.startsWith("-")) {
-      throw new UsageError(`${flag} needs a value.`);
+      const negativeNumber = allowNegativeNumber && /^-\d/.test(value);
+      if (!negativeNumber) throw new UsageError(`${flag} needs a value.`);
     }
     return value;
   };
@@ -181,12 +184,12 @@ function parseArgs(argv, env = process.env) {
         break;
       }
       case "--interval": {
-        const v = inline !== null ? inline : takeValue(arg, i++);
+        const v = inline !== null ? inline : takeValue(arg, i++, true);
         cfg.intervalMs = parseIntInRange(v, "--interval", MIN_INTERVAL, MAX_INTERVAL);
         break;
       }
       case "--history": {
-        const v = inline !== null ? inline : takeValue(arg, i++);
+        const v = inline !== null ? inline : takeValue(arg, i++, true);
         cfg.history = parseIntInRange(v, "--history", MIN_HISTORY, MAX_HISTORY);
         break;
       }
