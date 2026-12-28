@@ -170,7 +170,11 @@ const PS_BASIC_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/;
 
 /**
  * Parse BusyBox `ps -o pid,ppid,user,rss,etime,args` output. CPU and memory
- * percentages are not available from this column set and stay null.
+ * percentages are not available from this column set and stay null. Like
+ * parsePs, rows are matched against the PID/PPID column edges of the first row
+ * (header rows reset them) and any line that does not start an aligned row —
+ * for example a wrapped command whose continuation begins with numbers — is
+ * appended to the previous row's command instead of becoming a phantom process.
  *
  * @param {string|Buffer} text
  * @returns {Array<object>}
@@ -179,11 +183,26 @@ function parsePsBasic(text) {
   const raw = toText(text);
   if (!raw.trim()) return [];
   const out = [];
+  let edges = null;
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
-    if (isPsHeader(line)) continue;
+    if (isPsHeader(line)) {
+      edges = null;
+      continue;
+    }
     const m = PS_BASIC_ROW.exec(line);
-    if (!m) continue;
+    const candEdges = m ? columnEdges(line) : null;
+    if (!m || (edges !== null && candEdges !== edges)) {
+      if (out.length > 0) {
+        const prev = out[out.length - 1];
+        const extra = line.trim();
+        if (!extra) continue;
+        prev.command = prev.command ? `${prev.command} ${extra}` : extra;
+        if (!prev.name) prev.name = processNameFromCommand(prev.command);
+      }
+      continue;
+    }
+    edges = candEdges;
     const pid = toFiniteNumber(m[1], 0);
     const ppid = toFiniteNumber(m[2], 0);
     const command = (m[6] || '').trim();

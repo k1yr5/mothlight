@@ -1107,13 +1107,13 @@ test('parsePs: BSD-style header and concatenated listings with different column 
 
 test('parsePsBasic: BusyBox reduced ps columns map rows with null cpuPct and memPct', () => {
   const text = [
-    '\uFEFF  PID  PPID USER       RSS     ELAPSED COMMAND',
+    '\uFEFFjunk line before the header is ignored',
+    '  PID  PPID USER       RSS     ELAPSED COMMAND',
     '    1     0 root      1680       12:34 /sbin/init splash',
     '  101     2 root         0       9h35 [kworker/0:1-events]',
     ' 1337     1 www-data  9876      2d04 nginx: worker process',
     ' 2048  1900 postgres 331776    03:15:09 /usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/16/main',
     '  501     1 app      4096       00:05 /bin/sh -c sleep 10',
-    'junk line that is not a process row',
     '',
   ].join('\r\n');
   const list = parsePsBasic(text);
@@ -1150,6 +1150,49 @@ test('parsePsBasic: BusyBox reduced ps columns map rows with null cpuPct and mem
   assert.deepEqual(parsePsBasic('PID PPID USER RSS ELAPSED COMMAND'), []);
   assert.deepEqual(parsePsBasic('not a row\nfoo'), []);
   assert.deepEqual(parsePsBasic(Buffer.from(text, 'utf8')).length, 5);
+});
+
+test('parsePsBasic: wrapped continuations and misaligned numeric lines stay part of the previous command', () => {
+  const text = [
+    'junk before the header is ignored',
+    '  PID  PPID USER       RSS     ELAPSED COMMAND',
+    '    1     0 root      1680       12:34 /sbin/init splash',
+    '  300     1 app       4096       00:05 /usr/bin/node /srv/app/server.js --endpoint',
+    // Same PID width as the rows, but the PPID column ends earlier: a wrapped argument, not a process.
+    ' 8080 2 4 1 0.5 2048 00:10 --retry 3',
+    '                    --max-old-space-size=512',
+    '  301     1 app       2048       00:07 /opt/bin/worker --run',
+    // A repeated header starts a second listing whose columns are wider.
+    '  PID  PPID USER       RSS     ELAPSED COMMAND',
+    ' 123456     1 postgres 331776 1-02:03:04 /usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/16/main',
+    '   9000     1 app      1024 00:01 /usr/bin/redis-server *:6379',
+    '      9000     1 app      1024 00:01 --stray flag',
+    '',
+  ].join('\n');
+  const list = parsePsBasic(text);
+  assert.deepEqual(list.map((p) => p.pid), [1, 300, 301, 123456, 9000]);
+  assert.equal(list[0].command, '/sbin/init splash');
+  assert.equal(list[0].name, 'init');
+  assert.equal(
+    list[1].command,
+    '/usr/bin/node /srv/app/server.js --endpoint 8080 2 4 1 0.5 2048 00:10 --retry 3 --max-old-space-size=512'
+  );
+  assert.equal(list[1].name, 'node');
+  assert.equal(list[1].rssBytes, 4096 * 1024);
+  assert.equal(list[1].elapsed, '00:05');
+  assert.equal(list[2].command, '/opt/bin/worker --run');
+  assert.equal(list[2].name, 'worker');
+  assert.equal(list[3].name, 'postgres');
+  assert.equal(list[3].elapsed, '1-02:03:04');
+  assert.equal(list[3].rssBytes, 331776 * 1024);
+  assert.equal(list[4].name, 'redis-server');
+  assert.equal(list[4].command, '/usr/bin/redis-server *:6379 9000     1 app      1024 00:01 --stray flag');
+  assert.ok(list.every((p) => p.cpuPct === null && p.memPct === null));
+
+  // Header-less listings align against their own first row.
+  const compact = parsePsBasic('77 1 app 2048 00:05 /opt/app/bin/worker --run\n78  2 app 4096 00:06 1 2 3 /not-a-row');
+  assert.deepEqual(compact.map((p) => [p.pid, p.name]), [[77, 'worker']]);
+  assert.equal(compact[0].command, '/opt/app/bin/worker --run 78  2 app 4096 00:06 1 2 3 /not-a-row');
 });
 
 test('collector (linux): ps without -r is tried when the sort flag is rejected', () => {
