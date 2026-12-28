@@ -253,7 +253,8 @@ factory returning `{ collect(prevData) }`. Parsers live in `src/parse/*.js` as p
 - `GET /api/snapshot` → snapshot JSON.
 - `GET /api/insights` → `{ insights: [...] }`.
 - `GET /api/logs?limit=&level=&source=&q=` → `{ lines: [...], total }` newest-last, `limit` default 300, max 2000; a finite numeric `limit` is floored to an integer and clamped to 1..2000 (`0`, `-1`, `0.5` → 1; `1.5` → 1; `99999` → 2000; empty/omitted → 300), a non-numeric `limit` → 400 `{ error }`; `level` exact match; `source` exact source id; `q` case-insensitive substring on text.
-- `GET /api/stream` → SSE (`text/event-stream`, `Cache-Control: no-store`, `Connection: keep-alive`, `X-Accel-Buffering: no`). On connect: `event: logs` (last ≤400 buffered lines) then `event: snapshot`; then per tick `event: logs` (only when there are new lines) and `event: snapshot`. Comment `: ping` every 15 s. Event payloads are single-line JSON in `data:`.
+- `GET /api/stream` → SSE (`text/event-stream`, `Cache-Control: no-store, no-transform`, `Connection: keep-alive`, `X-Accel-Buffering: no`; `no-transform` asks reverse proxies not to buffer or recompress the stream). On connect: `event: logs` (last ≤400 buffered lines) then `event: snapshot`; then per tick `event: logs` (only when there are new lines) and `event: snapshot`. Comment `: ping` every 15 s. Event payloads are single-line JSON in `data:`.
+- JSON responses (`/api/healthz`, `/api/snapshot`, `/api/insights`, `/api/logs`) and error responses carry `Cache-Control: no-store`.
 - Unknown `/api/*` → 404 `{ error }`. Unknown other path → 404 `text/plain`.
 - Every response: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `X-Frame-Options: DENY`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`,

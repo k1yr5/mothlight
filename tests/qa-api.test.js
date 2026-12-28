@@ -604,6 +604,7 @@ test('demo server: HTTP contract, security headers, logs filters, SSE and 404s',
       const res = await get(srv.base, '/api/healthz');
       assert.equal(res.status, 200);
       assert.match(res.headers.get('content-type') || '', /application\/json/);
+      assert.equal(res.headers.get('cache-control'), 'no-store', '/api/healthz Cache-Control no-store');
       assertSecurityHeaders(res, '/api/healthz');
       assert.deepEqual(await res.json(), { ok: true, name: 'mothlight', version: VERSION });
     });
@@ -611,6 +612,7 @@ test('demo server: HTTP contract, security headers, logs filters, SSE and 404s',
     await t.test('GET /api/snapshot deep type check', async () => {
       const res = await get(srv.base, '/api/snapshot');
       assert.equal(res.status, 200);
+      assert.equal(res.headers.get('cache-control'), 'no-store', '/api/snapshot Cache-Control no-store');
       assertSecurityHeaders(res, '/api/snapshot');
       const snap = await res.json();
       assertSnapshot(snap, { mode: 'demo', strict: true });
@@ -747,7 +749,9 @@ test('demo server: HTTP contract, security headers, logs filters, SSE and 404s',
       const r = await readSse(srv.port, '/api/stream', 2300);
       assert.equal(r.status, 200);
       assert.match(String(r.headers['content-type'] || ''), /^text\/event-stream/, 'content-type text/event-stream');
-      assert.match(String(r.headers['cache-control'] || ''), /no-store/, 'Cache-Control no-store');
+      // SPEC §8: SSE responses are `no-store, no-transform` so proxies neither cache nor
+      // buffer/recompress the stream; plain JSON responses stay exactly `no-store`.
+      assert.equal(String(r.headers['cache-control'] || ''), 'no-store, no-transform', 'Cache-Control no-store, no-transform');
       assert.equal(String(r.headers['connection'] || '').toLowerCase(), 'keep-alive', 'Connection keep-alive');
       assert.equal(r.headers['x-accel-buffering'], 'no', 'X-Accel-Buffering no');
       assert.equal(r.headers['x-content-type-options'], 'nosniff', 'nosniff on SSE');
