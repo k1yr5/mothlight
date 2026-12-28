@@ -28,6 +28,8 @@ const NEGATED_RE = /\b(?:no|zero|0|without)\s+(?:errors?|warnings?|failures?|pro
 const TIME_KEYS = ["time", "ts", "timestamp", "@timestamp"];
 const LEVEL_KEYS = ["level", "severity", "lvl", "levelname", "log.level", "priority"];
 const MSG_KEYS = ["msg", "message", "log", "text"];
+// Numeric HTTP status fields written by access-log style JSON (nginx, caddy, ...).
+const STATUS_KEYS = ["status", "status_code", "statusCode", "response_status", "responseStatus", "http_status", "httpStatus"];
 const RESERVED_KEYS = new Set([...TIME_KEYS, ...LEVEL_KEYS, ...MSG_KEYS]);
 
 const ISO_LOCAL_RE = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$/;
@@ -89,6 +91,20 @@ function dominantLevel(a, b) {
   if (sa === undefined) return b;
   if (sb === undefined) return a;
   return sa >= sb ? a : b;
+}
+
+/** Level from an HTTP status field (500+ error, 400+ warn, else info); null when absent or not a status. */
+function statusFieldLevel(raw) {
+  for (const key of STATUS_KEYS) {
+    const v = raw[key];
+    if (v === null || v === undefined || typeof v === "boolean") continue;
+    if (typeof v !== "number" && typeof v !== "string") continue;
+    if (typeof v === "string" && !/^\s*\d{3}\s*$/.test(v)) continue;
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 100 || n > 599) continue;
+    return n >= 500 ? "error" : n >= 400 ? "warn" : "info";
+  }
+  return null;
 }
 
 function priorityLevel(pri) {
@@ -330,7 +346,11 @@ function parseJsonObject(raw, hint) {
       // The wrapper time is when docker read the line; keep it unless it is unusable.
       if (!at && parsed.at) at = parsed.at;
     } else {
-      level = detectLevel(text, hint);
+      // Not app JSON: flatten the captured line like any other log line so wrapped nginx/access
+      // records keep their status-based level (and timestamp when the wrapper time is unusable).
+      const flattened = parseLogLine(text, hint !== undefined ? { hint } : undefined);
+      level = flattened.level;
+      if (!at && flattened.at) at = flattened.at;
     }
     return { at, text, level };
   }
@@ -376,8 +396,9 @@ function parseJsonObject(raw, hint) {
   if (mapped) {
     level = mapped;
   } else {
-    const kw = keywordLevel(text);
-    level = kw || mapLevelToken(hint) || "info";
+    // An explicit level field wins; next comes an HTTP status field (access-style JSON),
+    // then keywords, the caller's hint, and finally "info" for app JSON lines.
+    level = statusFieldLevel(raw) || keywordLevel(text) || mapLevelToken(hint) || "info";
   }
   return { at, text, level };
 }

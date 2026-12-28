@@ -276,6 +276,44 @@ test("parseLogLine: JSON keywords use the composed message and extras", () => {
   assert.equal(out.text, "request done result=timeout");
 });
 
+test("parseLogLine: JSON access records take their level from an HTTP status field", () => {
+  const at = "2026-12-28T04:12:03.000Z";
+  const cases = [
+    [200, "info"], [301, "info"], [304, "info"], [399, "info"],
+    [400, "warn"], [404, "warn"], [499, "warn"],
+    [500, "error"], [502, "error"], [503, "error"], [599, "error"],
+    ["502", "error"], ["404", "warn"], ["200", "info"],
+  ];
+  for (const [status, expected] of cases) {
+    const out = parseLogLine(JSON.stringify({ time: at, status, request: "GET /x" }));
+    assert.deepEqual(out, { at, level: expected, text: `status=${status} request="GET /x"` }, `status ${status}`);
+  }
+  // Common aliases for the status field.
+  assert.equal(parseLogLine('{"time":"2026-12-28T04:12:03Z","status_code":502,"msg":"handled request"}').level, "error");
+  assert.equal(parseLogLine('{"time":"2026-12-28T04:12:03Z","statusCode":404,"msg":"handled request"}').level, "warn");
+  assert.equal(parseLogLine('{"time":"2026-12-28T04:12:03Z","response_status":503,"msg":"handled request"}').level, "error");
+  assert.equal(parseLogLine('{"time":"2026-12-28T04:12:03Z","http_status":"429","msg":"handled request"}').level, "warn");
+});
+
+test("parseLogLine: JSON status level yields to explicit levels and ignores non-status values", () => {
+  // An explicit level field always wins, even against a 5xx status.
+  assert.equal(parseLogLine('{"level":"info","status":502,"msg":"upstream page"}').level, "info");
+  assert.equal(parseLogLine('{"severity":"warning","status":200,"msg":"slow"}').level, "warn");
+  // Values that are not HTTP status codes are left to keywords, hint, then info.
+  assert.equal(parseLogLine('{"status":"ok","msg":"all good"}').level, "info");
+  assert.equal(parseLogLine('{"status":"failed","msg":"sync job"}').level, "error");
+  assert.equal(parseLogLine('{"status":42,"msg":"all good"}').level, "info");
+  assert.equal(parseLogLine('{"status":9999,"msg":"all good"}').level, "info");
+  assert.equal(parseLogLine('{"status":true,"msg":"all good"}').level, "info");
+  assert.equal(parseLogLine('{"status":500.5,"msg":"all good"}').level, "info");
+  assert.equal(parseLogLine('{"status":[],"msg":"connection refused"}').level, "error");
+  assert.equal(parseLogLine('{"status":"500","msg":"no error here"}').level, "error");
+  assert.equal(parseLogLine('{"status":"nope","msg":"started"}', { hint: "debug" }).level, "debug");
+  // Status beats keywords, the same way access-log status beats keywords in the request line.
+  assert.equal(parseLogLine('{"time":"2026-12-28T04:12:03Z","status":502,"msg":"no error logged by app"}').level, "error");
+  assert.equal(parseLogLine('{"time":"2026-12-28T04:12:03Z","status":200,"request":"GET /q?q=fatal+error"}').level, "info");
+});
+
 test("parseLogLine: JSON unicode and escaped characters survive", () => {
   const raw = JSON.stringify({ level: "info", msg: "привет 世界 🦋 café", note: "naïve" });
   const out = parseLogLine(raw);
@@ -337,6 +375,37 @@ test("parseLogLine: docker wrapper trims CR/LF at end only", () => {
 test("parseLogLine: docker wrapper with only log and time", () => {
   const out = parseLogLine('{"log":"scheduler tick\\n","time":"2026-12-28T04:12:03Z"}');
   assert.deepEqual(out, { at: "2026-12-28T04:12:03.000Z", level: "plain", text: "scheduler tick" });
+});
+
+test("parseLogLine: docker wrapper around structured text keeps status and syslog levels", () => {
+  const access = '10.0.0.5 - - [28/Dec/2026:04:12:03 +0000] "GET /x HTTP/1.1" 502 157 "-" "curl/8.5.0"';
+  const wrapped = JSON.stringify({ log: `${access}\r\n`, stream: "stdout", time: "2026-12-28T04:12:04.000000000Z" });
+  assert.deepEqual(parseLogLine(wrapped), { at: "2026-12-28T04:12:04.000Z", level: "error", text: access });
+
+  const warn = JSON.stringify({ log: `${access.replace("502 157", "404 9")}\n`, stream: "stdout", time: "2026-12-28T04:12:05Z" });
+  assert.equal(parseLogLine(warn).level, "warn");
+  assert.equal(parseLogLine(warn).at, "2026-12-28T04:12:05.000Z");
+
+  const ok = JSON.stringify({ log: `${access.replace("502 157", "200 512")}\n`, stream: "stdout", time: "2026-12-28T04:12:06Z" });
+  assert.equal(parseLogLine(ok).level, "info");
+
+  // No usable wrapper time: the timestamp inside the captured line is used instead.
+  const noWrapperTime = JSON.stringify({ log: `${access}\n`, time: "not-a-date" });
+  const out = parseLogLine(noWrapperTime);
+  assert.equal(out.at, "2026-12-28T04:12:03.000Z");
+  assert.equal(out.level, "error");
+  assert.equal(out.text, access);
+
+  // A structured timestamp-led line inside the wrapper also supplies the time when needed.
+  const tsLine = "2026-12-28T04:12:07.250Z [http] request finished";
+  const tsWrapped = JSON.stringify({ log: `${tsLine}\n`, time: "" });
+  assert.equal(parseLogLine(tsWrapped).at, "2026-12-28T04:12:07.250Z");
+  assert.equal(parseLogLine(tsWrapped).text, tsLine);
+
+  // nginx error lines inside the wrapper keep their bracket level.
+  const nginxErr = "2026/12/28 04:12:03 [crit] 1234#0: *5 open() failed";
+  const nginxWrapped = JSON.stringify({ log: `${nginxErr}\n`, stream: "stderr", time: "2026-12-28T04:12:08Z" });
+  assert.deepEqual(parseLogLine(nginxWrapped), { at: "2026-12-28T04:12:08.000Z", level: "error", text: nginxErr });
 });
 
 test("parseLogLine: app JSON with log plus extra fields is not treated as docker", () => {
