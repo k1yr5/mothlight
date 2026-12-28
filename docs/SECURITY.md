@@ -91,7 +91,11 @@ read-only data access. If you change the defaults, keep these in mind:
   case-sensitive).
 - **One token, all access:** anyone with the token (or the `ml_token` cookie, valid 30 days) sees
   every log line and process command line, which often include credentials. Rotate by restarting
-  with a new token; that invalidates all cookies.
+  with a new token; that invalidates all cookies. The cookie is scoped to the hostname, not the
+  port: any other web service on the same hostname in the same browser profile (for example
+  another app on `127.0.0.1` or `localhost` at a different port) is sent the `ml_token` cookie as
+  well, so keep untrusted local services out of that browser profile or call the API with
+  `X-Mothlight-Token` / `Authorization: Bearer` instead.
 - **Reverse proxies:** a proxy in front of a loopback bind exposes mothlight to everyone who can
   reach the proxy. Always set a token when proxying, redact `?token=` from proxy access logs, and
   forward `X-Mothlight-Token` or rely on the cookie. Do not cache responses. The `ml_token` cookie
@@ -122,9 +126,12 @@ read-only data access. If you change the defaults, keep these in mind:
   `docker-compose.yml`, keep it out of version control: `.gitignore` ignores `.env` and `.env.*`,
   so never force-add it, and keep the file out of backups and shared archives.
 - **Installer downloads:** `scripts/install.sh` fetches `mothlight.js` from GitHub over HTTPS
-  without a checksum or signature check. Save the script and read it before running it, set
-  `VERSION` to a release tag instead of `main`, and verify the downloaded bundle against the
-  release checksum (or run it from a checkout you trust).
+  (curl is restricted to HTTPS on redirects with TLS 1.2) and accepts an optional
+  `SHA256=<64 hex digits>` pin that is verified after download and before the bundle is run,
+  moved or made executable. Without `SHA256` it trusts the URL and the default `main` branch, so
+  for a verifiable install pass the checksum from a trusted checkout (`sha256sum mothlight.js`) or
+  release notes, set `VERSION` to a release tag instead of `main`, and save and read the script
+  before running it.
 
 The full model — assets, actors, controls, non-goals and residual risks — is in
 [docs/THREAT-MODEL.md](THREAT-MODEL.md).

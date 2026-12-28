@@ -1,6 +1,6 @@
 # mothlight threat model (v0.1)
 
-Status: living document, reviewed against `main` at commit `786b579` (core server, CLI, all five
+Status: living document, reviewed against `main` at commit `a29e9c4` (core server, CLI, all five
 collectors and parsers, `src/ui/index.html`, `src/ui/app.js`, `src/ui/app.css`, `src/insights.js`,
 `src/demo.js`, `scripts/build.mjs` and the packaging files — see
 [Review status](#review-status)). That revision includes the loopback `Host` guard, SSE client cap,
@@ -8,8 +8,11 @@ server timeouts and banner echo fix (`b414f13`), token digest comparison (`3d3f1
 `mode=ro` fallback (`a1e9d33`), blank `MOTHLIGHT_HOST` fix (`948bc2a`), `df`/thermal parsing fixes
 (`f9e10ae`/`31b6e43`), CLI value parsing and help-example env name fix (`25fefe4`), network/log
 parser hardening (`407edc7`/`458d226`), server-side log-line ingestion limits plus cookie-parser
-hygiene and dead-code removal (`c05f1e0`), and network top-peer grouping by endpoint and state
-(`5ac4dd8`). Line numbers refer to the files as of `786b579`.
+hygiene and dead-code removal (`c05f1e0`), network top-peer grouping by endpoint and state
+(`5ac4dd8`), the 401 token page style allowed by its exact sha256 hash (`a29e9c4`), and the
+packaging pass (`3526e71`: optional installer `SHA256` pin, `VERSION` validation, HTTPS-only curl,
+health check without the token on `wget`'s command line). Line numbers refer to the files as of
+`a29e9c4`.
 
 mothlight is a read-only window into a single machine: live logs, listening ports and connections,
 CPU / memory / disks / network, processes, SQLite databases and plain-language observations. It is
@@ -102,10 +105,13 @@ opening at startup.
   `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self';
   frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, plus `X-Content-Type-Options:
   nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a `Permissions-Policy` that
-  disables camera, microphone and geolocation. No CORS headers are ever sent, and no
-  `Access-Control-Allow-Origin` is configured anywhere. JSON/SSE/error responses use
-  `Cache-Control: no-store`; HTML and bundled assets use `no-cache` (`src/server.js:563-569`,
-  `621-627`, `646-649`, `658`, `664-667`, `676-678`, `689-700`).
+  disables camera, microphone and geolocation. The single exception is the 401 `/` token page,
+  whose inline `<style>` block is allowed by adding that exact block's sha256 hash to `style-src`
+  on that response only (`TOKEN_PAGE_STYLE` / `TOKEN_PAGE_CSP`, `src/server.js:33-41`, `676`);
+  `script-src 'self'` and every other directive are unchanged, and no other response gets the
+  hash. No CORS headers are ever sent, and no `Access-Control-Allow-Origin` is configured anywhere.
+  JSON/SSE/error responses use `Cache-Control: no-store`; HTML and bundled assets use `no-cache`
+  (`src/server.js:563-569`, `621-627`, `646-649`, `658`, `664-667`, `676-678`, `689-700`).
 - **Extra hardening headers are still missing** (finding F-10, open, low):
   `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin` and
   `X-Permitted-Cross-Domain-Policies: none` are absent on every route, including the 401 page.
@@ -134,9 +140,13 @@ opening at startup.
   has no `url()`, `@import`, `@font-face`, `expression()`, `behavior:` or external origin; its
   `content:` values are static labels. CSP `script-src 'self'` and `style-src 'self'` forbid inline
   code and styles as a second layer.
-- **401 page inline style is blocked by CSP** (finding F-07, open, low, cosmetic): the token page
-  embeds a `<style>` block (`src/server.js:144`) while the header sends `style-src 'self'`, so the
-  form works but is unstyled. No script is involved.
+- **401 token page styling is allowed by hash** (finding F-07, fixed at `a29e9c4`): the token
+  page embeds a `<style>` block (`src/server.js:145`, built from the `TOKEN_PAGE_STYLE` constant)
+  and its response CSP appends `'sha256-25mcFvthhpbyySli8AZv9w2j9AvqJriVKq/iCftwmB8='` to
+  `style-src`. The page's only script is none — the form is plain HTML — and the hash cannot be
+  reused for any other style because it matches only that constant. Live probe at `a29e9c4`: 401
+  `/` carries the hash in CSP, `/` with a valid token and every other route keep the plain
+  `style-src 'self'` policy.
 - **Clickjacking:** `frame-ancestors 'none'` plus `X-Frame-Options: DENY`.
 - **No state-changing requests.** Only `GET` and `HEAD` are allowed; other methods on known paths
   get `405` with `Allow: GET, HEAD`, and unknown paths get `404` (`src/server.js:681-727`). There are
@@ -291,7 +301,11 @@ mothlight 0.1.x is **not**:
 2. **Plain HTTP.** Token, cookie, log lines and process lists cross the network in clear unless
    wrapped in SSH or TLS. A LAN attacker on a remote bind can read the token from the wire. The
    `ml_token` cookie has no `Secure` attribute (F-05), so keep the backend on loopback and terminate
-   TLS at a proxy or tunnel when the network is not trusted.
+   TLS at a proxy or tunnel when the network is not trusted. The cookie is also **host-scoped, not
+   port-scoped** (finding F-26, info): any other web service on the same hostname in the same
+   browser profile — for example another app on `127.0.0.1` or `localhost` at a different port —
+   receives the `ml_token` cookie too. Keep the browser profile free of untrusted local services,
+   or prefer sending `X-Mothlight-Token` / `Authorization: Bearer` from clients you control.
 3. **Token handling.** For a remote bind without a supplied token, the banner prints the full URL
    including the startup-created token, so it lands in terminal scrollback, the systemd journal or
    `docker logs`; a supplied token is not echoed, but `--token` on the command line is visible in
@@ -310,10 +324,13 @@ mothlight 0.1.x is **not**:
    shell history.
 7. **Demo mode** never touches real system state, but the same server and token rules apply to its
    port; anyone reaching it sees the simulated host.
-8. **Operator-facing packaging notes.** `install.sh` downloads from a mutable ref without a
-   checksum (F-20, open, low), the container base image and CI actions use floating tags (F-21,
-   open, low), and the container health check passes `MOTHLIGHT_TOKEN` on `wget`'s argument list
-   (F-22, info).
+8. **Operator-facing packaging notes.** `install.sh` gained an optional `SHA256=<64 hex>` pin that
+   is verified before anything runs or is installed, validates `VERSION` to a plain tag/branch
+   name, and restricts curl to HTTPS and TLS 1.2 (`3526e71`); without `SHA256` it still downloads
+   the mutable `main` ref on trust in the GitHub URL (F-20, open, low). The container base image
+   and CI actions still use floating tags (F-21, open, low). The container health check no longer
+   passes `MOTHLIGHT_TOKEN` on `wget`'s argument list — it treats an unauthenticated `401` from
+   `/api/healthz` as proof the listener is up (F-22, fixed at `3526e71`).
 
 ## 6. Security review: what was checked
 
@@ -353,23 +370,43 @@ GitHub link with `rel="noopener noreferrer"`).
 
 Concrete findings are recorded in the working notes (`security-findings.md`, kept outside the
 public repository). Fixed and verified: F-01 (`3954433`), F-03 and F-04 (`b414f13`), F-06
-(`3d3f1a0`), F-08 (`948bc2a`), F-09, F-11 and F-25 (`c05f1e0`), F-14/F-15 (`0ce9be7`), F-17
-(`a1e9d33`), F-19 (`594b2b8`), F-24 (`25fefe4`), and F-23 (network collector landed at `90f58b9`).
-F-02 is fixed for the banner echo: a supplied token is never echoed (`b414f13`); a
-startup-created token is still printed once as `/?token=…` for remote binds without a token and
-lands in the journal/container logs, and `--token` on argv remains supported — operational notes
-remain in §5.3. Still open: F-05 (cookie has no `Secure`), F-07 (401 inline style blocked by CSP),
-F-10 (extra CORP/COOP/X-Permitted-Cross-Domain-Policies headers), F-16 (synchronous SQLite
-`COUNT(*)`), F-20 (installer downloads a mutable ref without checksum/signature), F-21 (floating
-container/action tags). Informational and accepted: F-12 (query token in proxy logs/history), F-13
-(secrets shown verbatim), F-18 (`PATH`-resolved binaries), F-22 (health check token on `wget`
-argv).
+(`3d3f1a0`), F-07 (`a29e9c4`), F-08 (`948bc2a`), F-09, F-11 and F-25 (`c05f1e0`), F-14/F-15
+(`0ce9be7`), F-17 (`a1e9d33`), F-19 (`594b2b8`), F-22 (`3526e71`), F-24 (`25fefe4`), and F-23
+(network collector landed at `90f58b9`). F-02 is fixed for the banner echo: a supplied token is
+never echoed (`b414f13`); a startup-created token is still printed once as `/?token=…` for remote
+binds without a token and lands in the journal/container logs, and `--token` on argv remains
+supported — operational notes remain in §5.3. Partially addressed: F-20 (optional `SHA256` pin
+and ref/transport hardening at `3526e71`; the default `main` download is still trusted without a
+checksum unless `SHA256` is set). Still open: F-05 (cookie has no `Secure`), F-10 (extra
+CORP/COOP/X-Permitted-Cross-Domain-Policies headers), F-16 (synchronous SQLite `COUNT(*)`), F-20
+(remaining default-trust gap), F-21 (floating container/action tags). Informational and accepted:
+F-12 (query token in proxy logs/history), F-13 (secrets shown verbatim), F-18 (`PATH`-resolved
+binaries), F-26 (cookie is host-scoped, so other services on the same hostname receive it).
+
+Live re-probe at `a29e9c4` (fresh clone, Node 26.13.1, in-process `--demo`): 401 `/` carries
+`style-src 'self' 'sha256-25mcF…'` and the `<style>` block (no script); `/?token=wrong<script>`
+returns 401 without reflecting the probe; the cookie string on 303 is still
+`ml_token=…; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict` (no `Secure`); redirect probes
+(`/..//evil.example`, `/%2e%2e//evil.example`, `///evil.example`, `/\evil.example`,
+`/api/snapshot`, `/?token=…&view=logs`, `/%0d%0aX-Injected:%201`) all answer 303 with single-slash
+same-origin `Location`, token stripped, no injected header; `POST /api/healthz` with token → 405
+`Allow: GET, HEAD`, without token → 401; 27 concurrent `/api/stream` → 24 × 200 and 3 × 503 with
+`Retry-After: 5`; `maxConnections` 256, `headersTimeout` 20000, `requestTimeout` 30000; Host
+allowlist in token-less loopback mode gives 200 for `127.0.0.1`, `localhost`, `foo.localhost`,
+`127.0.0.2`, `[::1]` and 403 for `evil.example`, `localhost.evil.example`, `localhost.`,
+`127.0.0.1.evil.example` and HTTP/1.0 without a `Host`; supplied tokens are not echoed in the
+banner, generated 24-character tokens are; blank `MOTHLIGHT_HOST` keeps `127.0.0.1` without a
+token. `Cross-Origin-Resource-Policy`, `Cross-Origin-Opener-Policy` and
+`X-Permitted-Cross-Domain-Policies` are still absent (F-10 open). Packaging re-read at `3526e71`:
+installer `VERSION`/`SHA256` validation and checksum-before-run order are correct; `FROM
+node:24-alpine` and `actions/checkout@v4` / `actions/setup-node@v4` are still floating (F-21
+open); the Docker health check uses the unauthenticated 401 fallback (F-22 fixed).
 
 ### Review status
 
 | Area | Files | Status |
 | --- | --- | --- |
-| Core | `src/server.js`, `src/cli.js`, `scripts/build.mjs` | reviewed at `c05f1e0`. F-01 fixed (`3954433`); F-03 fixed (`b414f13`: loopback `Host` guard, live-probed with allowed/forbidden `Host` values and HTTP/1.0); F-04 fixed (`b414f13`: 24-stream cap with 503 + `Retry-After: 5`, `maxConnections` 256, 20 s/30 s timeouts; live 24 × 200 + 3 × 503); F-06 fixed (`3d3f1a0`: SHA-256 both sides then `timingSafeEqual`, no length early-return); F-08 fixed (`948bc2a`: blank `MOTHLIGHT_HOST` keeps `127.0.0.1`); F-09 fixed (`c05f1e0`: `normalizeLogLine`/`capLogText` clamp ingest text to 4000 chars and levels to the five allowed values); F-11 fixed (`c05f1e0`: cookie jar is `Object.create(null)`); F-24 fixed (`25fefe4`: `--help` example now uses `MOTHLIGHT_TOKEN=`, value flags reject option-looking values); F-25 fixed (`c05f1e0`: dead `isLoopbackBind` removed); F-02 banner echo fixed (supplied token never echoed; startup-created token printed once as `/?token=…`; `--token` argv remains an operator choice). Open: F-05 (cookie has no `Secure`), F-07 (401 page inline `<style>` still blocked by CSP), F-10 (no CORP/COOP/X-Permitted-Cross-Domain-Policies headers), F-16 (SQLite `COUNT(*)`, in the SQLite row). |
+| Core | `src/server.js`, `src/cli.js`, `scripts/build.mjs` | reviewed at `c05f1e0`. F-01 fixed (`3954433`); F-03 fixed (`b414f13`: loopback `Host` guard, live-probed with allowed/forbidden `Host` values and HTTP/1.0); F-04 fixed (`b414f13`: 24-stream cap with 503 + `Retry-After: 5`, `maxConnections` 256, 20 s/30 s timeouts; live 24 × 200 + 3 × 503); F-06 fixed (`3d3f1a0`: SHA-256 both sides then `timingSafeEqual`, no length early-return); F-08 fixed (`948bc2a`: blank `MOTHLIGHT_HOST` keeps `127.0.0.1`); F-09 fixed (`c05f1e0`: `normalizeLogLine`/`capLogText` clamp ingest text to 4000 chars and levels to the five allowed values); F-11 fixed (`c05f1e0`: cookie jar is `Object.create(null)`); F-24 fixed (`25fefe4`: `--help` example now uses `MOTHLIGHT_TOKEN=`, value flags reject option-looking values); F-25 fixed (`c05f1e0`: dead `isLoopbackBind` removed); F-02 banner echo fixed (supplied token never echoed; startup-created token printed once as `/?token=…`; `--token` argv remains an operator choice); F-07 fixed (`a29e9c4`: 401 `/` response only adds the sha256 hash of the constant inline style block to `style-src`; live probe at `a29e9c4` shows the hash on 401 `/` and plain `style-src 'self'` everywhere else). Open: F-05 (cookie has no `Secure`), F-10 (no CORP/COOP/X-Permitted-Cross-Domain-Policies headers), F-16 (SQLite `COUNT(*)`, in the SQLite row). |
 | Processes | `src/collectors/processes.js`, `src/parse/processes.js` | reviewed at `3b22522` / `9683583` (unchanged through `c05f1e0`); `ps`, `tasklist /NH` and the constant PowerShell command use fixed arg arrays, timeouts 1.5–2.5 s, 4 MB cap, stderr ignored; the tasklist row regex runs only on local OS output; no findings beyond `PATH`-resolved binaries (F-18, info) |
 | Logs | `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js` | reviewed at `458d226` (changed since `027a2df`: vhost-prefixed access lines, comma-fraction timestamps and corrupt `time` fallback in `logline.js`; `missed` flag re-reads files that vanish and reappear even at the same inode). F-14/F-15 fixed at `0ce9be7` (1 MiB per-poll read cap, 64 KB burst tail with dropped-byte count, 64 KiB unterminated-line cap). New regexes are linear and still run only on 4000-char-capped text where applicable; Unicode/parse branches never produce HTML; no new findings |
 | SQLite | `src/collectors/sqlite.js` | reviewed at `a1e9d33` (unchanged since): F-17 fixed — fallback opens through a `file:` URI with `mode=ro` (`readOnlyUri`, `openForInspection`) plus `PRAGMA query_only`, never read-write, and fails closed as `ok:false`; no write-capable fallback remains. F-16 open: synchronous `COUNT(*)` (`186`, up to 60 tables at `217-224`) still runs on the event loop each tick and delays HTTP/SSE while a slow or locked database is counted |
@@ -378,5 +415,5 @@ argv).
 | Insights | `src/insights.js` | reviewed at `62b6cfb` (unchanged since): pure, no I/O, bounded loops; titles, details and evidence built from process/database/table/mount/address strings stay plain strings and reach the DOM only through `textContent` and `data-*` values (never HTML); no findings |
 | Demo | `src/demo.js` | reviewed at `1c93c9e` / `011820a` (unchanged since): no `require` calls, zero filesystem/process/socket/database/env access, seeded PRNG plus a base clock; no findings |
 | UI shell | `src/ui/index.html`, `src/ui/icon.svg` | reviewed at `8d8c6a9` / `0185628`: one local stylesheet (`index.html:12`), one deferred local script (`13`), `meta name="referrer" content="no-referrer"` (`8`), inline SVG only (no `<script>` or external references in the icon), no `<style>`, `style=` attributes, `on*` handlers, `javascript:`/`data:` URLs, `<iframe>`/`<object>`/`<embed>` or external assets; only external URL is the navigational GitHub link with `rel="noopener noreferrer"` (`335`); later edits were ARIA roles, a scroll hint and icon sizing |
-| UI dynamic | `src/ui/app.js`, `src/ui/app.css` | `app.js` reviewed at `460c5ed` / `78f5512`: pause now snapshots the visible log buffer (`frozenBuf`), new-line counter is capped at 1500, About renders from the first snapshot; still all server strings via `textContent`/`createElement`, no `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`createContextualFragment`/`DOMParser`, no `eval`/`new Function`, no dynamic `href`/`src`, `setAttribute` only `aria-*`/`aria-current`/`aria-pressed`/`aria-hidden`, `style.width` receives a computed percentage and About sets a zero margin, no `localStorage`/`sessionStorage`/`document.cookie`/`window.open`, `EventSource("/api/stream")` carries no token, `JSON.parse` in try/catch, routing reads `location.hash` only to pick a view — no findings. `app.css` reviewed at `a00a719` / `0185628`: only `@media` and `@keyframes` at-rules, no `url()`, `@import`, `@font-face`, `expression()`, `behavior:`, `javascript:` or external origin; `content:` values are static labels — no findings. `build.mjs --check` passes at `c05f1e0` |
-| Packaging | `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `packaging/mothlight.service`, `scripts/install.sh`, `.github/workflows/ci.yml`, `.gitignore` | reviewed at `7f236c4` / `594b2b8` / `35d978c`: Docker runs as unprivileged `node`, binds `0.0.0.0` explicitly with the token from runtime env, copies only four files; compose publishes on `127.0.0.1`, requires `MOTHLIGHT_TOKEN`, runs `read_only`, `tmpfs /tmp`, `cap_drop: ALL`, `no-new-privileges`; `.dockerignore` excludes `.env`, logs and SQLite files; `.gitignore` ignores `.env` and `.env.*` (F-19 fixed at `594b2b8`); systemd unit uses `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=read-only`, empty capability set, env-file guidance and no `--token` in `ExecStart`; CI has `permissions: contents: read`, uses placeholder tokens only, and its container smoke check accepts both banner URL spellings (`35d978c`). Open: F-20 (installer downloads a mutable ref with no checksum/signature and runs it with `--version` before install; `scripts/install.sh:29`, `89`, `101`, `116-120`), F-21 (floating `node:24-alpine` tag at `Dockerfile:18`; GitHub Actions `@v4` at `ci.yml:15`, `18`, `42`, `45`, `105`), F-22 (health check passes `${MOTHLIGHT_TOKEN}` on `wget` argv at `Dockerfile:43-48`, info) |
+| UI dynamic | `src/ui/app.js`, `src/ui/app.css` | `app.js` reviewed at `460c5ed` / `78f5512`: pause now snapshots the visible log buffer (`frozenBuf`), new-line counter is capped at 1500, About renders from the first snapshot; still all server strings via `textContent`/`createElement`, no `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`createContextualFragment`/`DOMParser`, no `eval`/`new Function`, no dynamic `href`/`src`, `setAttribute` only `aria-*`/`aria-current`/`aria-pressed`/`aria-hidden`, `style.width` receives a computed percentage and About sets a zero margin, no `localStorage`/`sessionStorage`/`document.cookie`/`window.open`, `EventSource("/api/stream")` carries no token, `JSON.parse` in try/catch, routing reads `location.hash` only to pick a view — no findings. `app.css` reviewed at `a00a719` / `0185628` / `1674754` (now 3112 lines): only `@media` and `@keyframes` at-rules, no `url()`, `@import`, `@font-face`, `expression()`, `behavior:`, `javascript:` or external origin; `content:` values are static labels, arrows and a check mark (`"\2192"`, `"\2713"`) — no findings. `app.js` was unchanged at `a29e9c4`. `build.mjs --check` passes at `a29e9c4` |
+| Packaging | `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `packaging/mothlight.service`, `scripts/install.sh`, `.github/workflows/ci.yml`, `.gitignore` | reviewed at `7f236c4` / `594b2b8` / `35d978c` / `3526e71`: Docker runs as unprivileged `node`, binds `0.0.0.0` explicitly with the token from runtime env, copies only four files; compose publishes on `127.0.0.1`, requires `MOTHLIGHT_TOKEN`, runs `read_only`, `tmpfs /tmp`, `cap_drop: ALL`, `no-new-privileges`, quotes the token value and tells operators to `chmod 600 .env`; CI adds a check that compose refuses to resolve without `MOTHLIGHT_TOKEN` and `concurrency` cancellation; `.dockerignore` excludes `.env`, logs and SQLite files; `.gitignore` ignores `.env` and `.env.*` (F-19 fixed at `594b2b8`); systemd unit uses `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=read-only`, empty capability set, env-file guidance and no `--token` in `ExecStart`; CI has `permissions: contents: read`, uses placeholder tokens only, and its container smoke check accepts both banner URL spellings (`35d978c`). F-22 fixed at `3526e71`: the Docker health check no longer sends `${MOTHLIGHT_TOKEN}` to `wget`, it accepts an unauthenticated 401 from `/api/healthz` as proof the listener is up. F-20 partially addressed at `3526e71`: `VERSION` is validated to `[A-Za-z0-9._-]` with no `.`/`..`, curl is limited to `https` on redirects with TLS 1.2, and an optional `SHA256=<64 hex>` pin is checked after download and before the bundle is run, moved or chmod-ed; without `SHA256` the default still fetches mutable `main` on trust in the GitHub URL (open, low; `scripts/install.sh:35-36`, `61-84`, `143-180`). F-21 open: floating `node:24-alpine` tag at `Dockerfile:18` and GitHub Actions `@v4` at `ci.yml:19`, `22`, `54`, `57`, `117` |
