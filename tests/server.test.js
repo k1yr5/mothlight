@@ -40,6 +40,13 @@ function assertSecurityHeaders(headers, label, { csp = CSP } = {}) {
   }
 }
 
+// Same check for rawRequest() results, whose headers are a plain lowercase object.
+function assertRawSecurityHeaders(headers, label, { csp = CSP } = {}) {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    assert.equal(headers[name], name === "content-security-policy" ? csp : value, `${label}: ${name} header`);
+  }
+}
+
 function tokenPageCsp(html) {
   const match = html.match(/<style>([\s\S]*?)<\/style>/);
   assert.ok(match, "token page carries its inline style block");
@@ -1587,4 +1594,101 @@ test("runtime: binding a port already in use rejects with EADDRINUSE, leaves the
   } finally {
     await first.close();
   }
+});
+
+// ---------------------------------------------------------------------------
+// token gate vs method checks, token-mode SSE exchange
+// ---------------------------------------------------------------------------
+
+test("token mode: auth runs before method checks (401 without a token, 405 with one), and ?token= on /api/stream opens SSE via the cookie", DEMO, async () => {
+  await withServer({ token: SECRET }, async ({ base }) => {
+    for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      for (const path of ["/api/snapshot", "/api/logs", "/api/stream", "/api/nope"]) {
+        const bare = await rawRequest(base + path, { method });
+        assert.equal(bare.status, 401, `${method} ${path} without a token: 401 before any method check`);
+        assert.match(bare.headers["content-type"], /^application\/json/, `${method} ${path}: 401 is JSON`);
+        assert.deepEqual(JSON.parse(bare.text), { error: "A token is required." });
+        assert.equal(bare.headers.allow, undefined, `${method} ${path}: 401 carries no Allow header`);
+        assert.equal(bare.headers["set-cookie"], undefined, `${method} ${path}: 401 sets no cookie`);
+        for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+          assert.equal(bare.headers[name], value, `${method} ${path}: 401 ${name} header`);
+        }
+
+        const wrong = await rawRequest(base + path, { method, headers: { "X-Mothlight-Token": "wrong" } });
+        assert.equal(wrong.status, 401, `${method} ${path} with a wrong token: 401`);
+
+        const authed = await rawRequest(base + path, { method, headers: { "X-Mothlight-Token": SECRET } });
+        assert.equal(authed.status, 405, `${method} ${path} with a token: 405`);
+        assert.match(authed.headers["content-type"], /^application\/json/, `${method} ${path}: 405 is JSON`);
+        assert.equal(authed.headers.allow, "GET, HEAD", `${method} ${path}: Allow header`);
+        assert.equal(authed.headers["cache-control"], "no-store");
+        const body = JSON.parse(authed.text);
+        assert.ok(body && typeof body.error === "string" && body.error.length > 0, `${method} ${path}: 405 JSON carries { error }`);
+        assert.equal(authed.headers["access-control-allow-origin"], undefined, `${method} ${path}: no CORS header`);
+        for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+          assert.equal(authed.headers[name], value, `${method} ${path}: 405 ${name} header`);
+        }
+      }
+
+      // The browser shell is gated too: without a token a non-GET gets the 401 token page,
+      // with a token the same method gets the 405 JSON used for every known route.
+      const rootBare = await rawRequest(base + "/", { method });
+      assert.equal(rootBare.status, 401, `${method} / without a token: 401 token page`);
+      assert.match(rootBare.headers["content-type"], /^text\/html/, `${method} /: 401 is HTML`);
+      assert.match(rootBare.text, /<form[\s>]/i, `${method} /: token page carries its form`);
+      assert.equal(rootBare.headers.allow, undefined, `${method} /: 401 carries no Allow header`);
+      assert.equal(rootBare.headers["set-cookie"], undefined, `${method} /: 401 sets no cookie`);
+      assertRawSecurityHeaders(rootBare.headers, `${method} / 401`, { csp: tokenPageCsp(rootBare.text) });
+
+      const rootAuthed = await rawRequest(base + "/", { method, headers: { "X-Mothlight-Token": SECRET } });
+      assert.equal(rootAuthed.status, 405, `${method} / with a token: 405`);
+      assert.equal(rootAuthed.headers.allow, "GET, HEAD", `${method} /: Allow header`);
+      assert.match(rootAuthed.headers["content-type"], /^application\/json/, `${method} /: 405 is JSON`);
+      assertRawSecurityHeaders(rootAuthed.headers, `${method} / 405`);
+    }
+
+    // ?token= on the stream endpoint is exchanged for the cookie with a 303 to the clean URL.
+    const exchange = await httpGet(base + "/api/stream?token=" + SECRET);
+    assert.equal(exchange.status, 303, "stream query token redirects");
+    assert.equal(exchange.headers.get("location"), "/api/stream", "redirect drops only the token query");
+    assert.equal(exchange.text, "", "303 has an empty body");
+    const setCookie = exchange.headers.get("set-cookie");
+    assert.ok(setCookie && /^ml_token=s3cret-token;/.test(setCookie), "303 sets the ml_token cookie");
+    assert.match(setCookie, /HttpOnly/i, "cookie is HttpOnly");
+    assert.match(setCookie, /SameSite=Strict/i, "cookie is SameSite=Strict");
+    assert.match(setCookie, /Max-Age=2592000/, "cookie lasts 30 days");
+    assertSecurityHeaders(exchange.headers, "303 /api/stream");
+    const cookiePair = setCookie.split(";")[0];
+
+    const sse = await openSse(base + "/api/stream", { headers: { Cookie: cookiePair } });
+    try {
+      assert.equal(sse.status, 200, "exchanged cookie opens the event stream");
+      assert.match(sse.headers.get("content-type"), /^text\/event-stream/);
+      assert.equal(sse.headers.get("x-accel-buffering"), "no");
+      assert.equal(sse.headers.get("access-control-allow-origin"), null, "no CORS header on token-mode SSE");
+      const logsEv = await waitFor(() => sse.events.find((e) => e.event === "logs"), {
+        timeoutMs: 3000,
+        label: "token-cookie SSE logs frame",
+      });
+      assert.ok(Array.isArray(logsEv.data.lines) && logsEv.data.lines.length >= 1, "SSE logs frame carries the demo backlog");
+      const snapEv = await waitFor(() => sse.events.find((e) => e.event === "snapshot"), {
+        timeoutMs: 3000,
+        label: "token-cookie SSE snapshot frame",
+      });
+      assert.equal(snapEv.data.meta.remote, true, "SSE snapshot reports remote mode");
+      assert.equal(snapEv.data.meta.hostname, "kestrel-vps");
+    } finally {
+      sse.close();
+    }
+
+    // A bare stream connect stays a JSON 401, never an event stream.
+    const bareStream = await openRaw(base + "/api/stream");
+    try {
+      assert.equal(bareStream.status, 401);
+      assert.match(bareStream.headers["content-type"], /^application\/json/);
+      assert.equal(bareStream.headers["x-accel-buffering"], undefined, "401 is not an SSE response");
+    } finally {
+      bareStream.destroy();
+    }
+  });
 });

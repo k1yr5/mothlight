@@ -165,10 +165,23 @@ test("demo run: kestrel-vps snapshot, insights fire, history grows, SSE streams 
       label: "SSE snapshot frame",
     });
 
-    await waitFor(() => sse.events.filter((e) => e.event === "logs").length >= 4, {
-      timeoutMs: 5000,
-      label: "several live SSE logs batches",
-    });
+    await waitFor(
+      () => {
+        const logsN = sse.events.filter((e) => e.event === "logs").length;
+        const snapsN = sse.events.filter((e) => e.event === "snapshot").length;
+        return logsN >= 4 && snapsN >= logsN;
+      },
+      { timeoutMs: 5000, label: "several live SSE logs batches, each followed by its snapshot" }
+    );
+    // Frames arrive in pairs: the initial logs backlog then snapshot, and on every tick the new
+    // log lines before the snapshot that includes them. Demo emits 2..6 lines per tick, so no
+    // tick is skipped and no empty live logs frame is sent.
+    assert.ok(sse.events.length % 2 === 0, "SSE frames arrive in logs/snapshot pairs");
+    assert.deepEqual(
+      sse.events.map((e) => e.event),
+      Array.from({ length: sse.events.length / 2 }, () => ["logs", "snapshot"]).flat(),
+      "SSE frames alternate logs, snapshot"
+    );
     const logEvents = sse.events.filter((e) => e.event === "logs");
     const backlogIds = firstLogs.data.lines.map((l) => l.id);
     for (let i = 1; i < backlogIds.length; i++) {
