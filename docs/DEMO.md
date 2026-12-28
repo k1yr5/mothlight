@@ -1,0 +1,113 @@
+# Demo host: kestrel-vps
+
+`--demo` runs mothlight against a simulated Linux server named **kestrel-vps**. Nothing on
+the real machine is read: no log files, processes, sockets, interfaces or SQLite databases
+are touched. It is the quickest way to try the UI, and it gives screenshots and tests a
+stable host that behaves the same on Windows, macOS and Linux.
+
+## Run it
+
+From the repository root:
+
+```sh
+node mothlight.js --demo
+```
+
+Then open `http://127.0.0.1:4280` (the startup banner prints the exact address). The same
+host works with normal flags, for example:
+
+```sh
+node mothlight.js --demo --port 0 --no-open
+node mothlight.js --demo --interval 1000
+node mothlight.js --json --demo
+```
+
+`npm run demo` is a shortcut for `node mothlight.js --demo`. If you changed files under
+`src/`, run `npm run build` first so `mothlight.js` picks up the changes.
+
+## What the demo host is
+
+kestrel-vps is a small 4-core Linux VPS (`linux`, `x64`, kernel `6.8.0-51-generic`) running
+an nginx front end, a Node application server, PostgreSQL, Redis, Docker and the usual
+system services. It is a busy but plausible night-shift machine: one disk is creeping
+toward full, the database WAL is large, a couple of ports are public, and the application
+has short bursts of errors.
+
+Every sample is computed from a seeded mulberry32 PRNG keyed by the tick index, so the same
+tick always produces the same numbers and log messages. `createDemo({ intervalMs, seed })`
+also accepts an optional `seed` and `now` for tests. Timestamps (`at` and `lastAt`) are
+anchored to the base time captured when the demo is created.
+
+## What you should see
+
+**Host and mode.** The header shows `kestrel-vps`, mode `demo`, and the read-only indicator.
+The demo never reports "All quiet": disk, port, WAL and log observations are always present.
+
+**Pulse.** CPU sits around 18–45% and bursts toward 82% around ticks 8–12. Memory runs at
+58–72% of 8 GiB, swap is steady at 0.4 of 2 GiB, load stays within 0.4–2.1, and the four
+core temperatures stay between 41 and 55 °C. Uptime starts at nine days. Disk `/` is 14 of
+38 GiB (ext4, about 37%), `/boot` is 0.2 of 1 GiB (xfs), and `/var` starts near 86.9% of
+96 GiB (ext4) and creeps upward by 0.02 percentage points per tick, which triggers the
+disk notice.
+
+**Logs.** Three sources are followed:
+
+| Source | Kind | Path |
+| --- | --- | --- |
+| `nginx-access` | file | `/var/log/nginx/access.log` |
+| `nginx-error` | file | `/var/log/nginx/error.log` |
+| `app` | file | `/srv/app/app.log` |
+
+The first snapshot carries a 40-line backlog with normal access traffic, 404s, a few 500
+and 502 responses, two short upstream error bursts, and JSON application lines. After that
+each tick adds 2–6 new lines. Access lines are mostly 200, 204 and 304 with occasional 301
+redirects, 404 warnings and 500/502 errors. `nginx-error` reports
+`connect() failed (111: Connection refused) while connecting to upstream` bursts at ticks
+8–12 and 20–23. Application lines are JSON objects with `time`, `level`, `msg`, `reqId`
+and `ms` (12–180), including `sqlite busy, retrying (1)` warnings and
+`upstream timeout after 5000ms` errors.
+
+Line ids increase monotonically, levels are one of `info`, `warn`, `error` and `debug`, and
+each source's `lineCount`, `warnCount`, `errorCount` and `lastAt` reflect everything
+delivered so far. Line text uses a fixed simulated clock so two runs produce identical
+messages; the `at` and `lastAt` fields use the run's own base time.
+
+**Network.** `eth0` has `10.0.0.24` and a `fe80::` link-local address; `lo` has the loopback
+addresses. Receive rates are 40–900 KB/s with a 4–12 MB/s spike around ticks 16–18, and
+cumulative byte counters grow with every tick. Listening ports are `0.0.0.0:22` (sshd,
+pid 812), `0.0.0.0:80` and `0.0.0.0:443` (nginx, pid 1204), `[::]:80` (nginx),
+`0.0.0.0:5432` (postgres, pid 1533, public), `127.0.0.1:6379` (redis-server, pid 1477) and
+`127.0.0.1:3000` (node, pid 23119). Connections vary between 23 and 41 established inside
+26–48 TCP sockets, plus 6 UDP sockets, with top remotes such as `203.0.113.24:443` (9) and
+`198.51.100.7:80` (5).
+
+**Processes.** Twelve rows are shown, highest CPU first. `node` (pid 23119, user `app`,
+`node /srv/app/server.js`) is always on top: 38–72% CPU, 6.2–7.8% memory, about 520 MB RSS,
+elapsed `3-04:12:07`, with a 96% spike at ticks 9–11. The rest of the list holds postgres,
+three nginx rows (master and two workers), redis-server, sshd, systemd, dockerd,
+fail2ban-server, cron and unattended-upgr.
+
+**Databases.** Two SQLite files are listed by name:
+
+- `sessions.sqlite` — `/srv/app/data/sessions.sqlite`, about 1.9 MB, 12 KB WAL, tables
+  `sessions` (1,204 rows, 4 columns) and `remember_tokens` (89 rows, 5 columns).
+- `shop.sqlite` — `/srv/app/data/shop.sqlite`, about 214 MB and growing slightly, 4 KiB
+  pages, WAL wavering between 38 and 46 MB, 32 KB shared memory, tables `orders`
+  (1,412,xxx rows, 14 columns, growing 3–9 rows per tick), `order_items`, `products`,
+  `customers` and `schema_migrations`.
+
+## Ticks and snapshots
+
+There is one shared internal tick, starting at 0. Every component's `collect()` reads the
+current tick. `logs.collect()` returns the lines for the current tick and then advances the
+clock. The runtime calls `system`, `network`, `processes`, `logs` and `sqlite` in order,
+so the `sqlite.collect()` call that immediately follows `logs.collect()` still belongs to
+the tick the logs just closed. The first snapshot is therefore tick 0 for all five
+components, and later snapshots move forward together: for example, /var usage, orders row
+count, node CPU and the log batch in one snapshot all correspond to the same tick.
+
+## Notes for tests
+
+`tests/demo.test.js` covers the interface, 60 ticks of realistic values, log ids, levels
+and counters, database fields, determinism across two instances and the absence of any
+filesystem, OS or module access. A 60-tick run takes only a few milliseconds.

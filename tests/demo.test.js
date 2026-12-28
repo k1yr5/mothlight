@@ -1,0 +1,405 @@
+// Contract tests for the kestrel-vps demo host. See docs/SPEC.md §7 and docs/DEMO.md.
+
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const Module = require("node:module");
+const { performance } = require("node:perf_hooks");
+
+const { createDemo } = require("../src/demo.js");
+
+const KIB = 1024;
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+const FIXED_NOW = Date.UTC(2026, 11, 28, 6, 30, 0);
+const LEVELS = new Set(["error", "warn", "info", "debug", "plain"]);
+const BURST_TICKS = new Set([8, 9, 10, 11, 12, 20, 21, 22, 23]);
+
+function isIso(v) {
+  return typeof v === "string" && !Number.isNaN(Date.parse(v)) && /^\d{4}-\d{2}-\d{2}T/.test(v);
+}
+
+// The runtime calls the five components in this order inside one snapshot.
+function collectSnapshot(demo) {
+  const system = demo.system.collect(null);
+  const network = demo.network.collect(null);
+  const processes = demo.processes.collect();
+  const logs = demo.logs.collect();
+  const sqlite = demo.sqlite.collect();
+  return { system, network, processes, logs, sqlite };
+}
+
+test("createDemo exposes meta and the six component interfaces", () => {
+  const demo = createDemo();
+  assert.deepEqual(demo.meta, {
+    hostname: "kestrel-vps",
+    platform: "linux",
+    release: "6.8.0-51-generic",
+    arch: "x64",
+  });
+  for (const name of ["system", "network", "processes", "logs", "sqlite"]) {
+    assert.equal(typeof demo[name], "object", name + " exists");
+    assert.equal(typeof demo[name].collect, "function", name + ".collect is a function");
+  }
+  assert.equal(createDemo().meta.hostname, "kestrel-vps");
+  assert.equal(createDemo({ intervalMs: 500 }).meta.platform, "linux");
+});
+
+test("60 ticks: tick 0 first, every value stays realistic, logs and counters accumulate", () => {
+  const intervalMs = 2000;
+  const demo = createDemo({ intervalMs, seed: 0x51a7c0de, now: FIXED_NOW });
+  const sourceIds = ["nginx-access", "nginx-error", "app"];
+  const sourcePaths = {
+    "nginx-access": "/var/log/nginx/access.log",
+    "nginx-error": "/var/log/nginx/error.log",
+    app: "/srv/app/app.log",
+  };
+  const expectedCounts = {};
+  for (const id of sourceIds) expectedCounts[id] = { lineCount: 0, errorCount: 0, warnCount: 0, lastAt: null };
+  const lastLineAt = {};
+  let prevId = 0;
+  let prevEthRx = -1;
+  let prevEthTx = -1;
+  let prevOrders = null;
+  const cpuSeries = [];
+  const nodeCpu = [];
+  const varPct = [];
+  const burstNode = [];
+
+  for (let t = 0; t < 60; t++) {
+    const snap = collectSnapshot(demo);
+    const { system, network, processes, logs, sqlite } = snap;
+
+    // ---- system: tick 0 is first (uptime), burst 8-12, disk creep, bounds
+    assert.equal(system.uptimeSec, 86400 * 9 + (t * intervalMs) / 1000, "uptime is on tick " + t);
+    assert.equal(system.cpu.cores, 4);
+    assert.equal(system.cpu.perCore.length, system.cpu.cores);
+    assert.equal(typeof system.cpu.model, "string");
+    assert.ok(system.cpu.usagePct >= 18 && system.cpu.usagePct <= 82.5, `cpu ${system.cpu.usagePct} in bounds at tick ${t}`);
+    if (t >= 8 && t <= 12) assert.ok(system.cpu.usagePct >= 50, "burst tick has elevated CPU");
+    else assert.ok(system.cpu.usagePct >= 18 && system.cpu.usagePct <= 45, "non-burst CPU is 18-45");
+    for (const p of system.cpu.perCore) assert.ok(p >= 0 && p <= 100, "perCore 0..100");
+    cpuSeries.push(system.cpu.usagePct);
+
+    const mem = system.mem;
+    assert.equal(mem.totalBytes, 8 * GIB);
+    assert.ok(mem.usedPct >= 58 && mem.usedPct <= 72, "mem 58-72%");
+    assert.equal(mem.usedBytes + mem.availableBytes, mem.totalBytes);
+    assert.ok(Math.abs(mem.usedBytes / mem.totalBytes * 100 - mem.usedPct) < 0.02);
+    assert.equal(mem.swapTotalBytes, 2 * GIB);
+    assert.ok(Math.abs(mem.swapUsedBytes - 0.4 * GIB) <= 1, "swap used 0.4 GiB");
+    assert.equal(mem.swapUsedPct, 20);
+    assert.equal(system.load.length, 3);
+    for (const l of system.load) assert.ok(l >= 0.4 && l <= 2.1, `load ${l} in 0.4-2.1`);
+
+    const byMount = Object.fromEntries(system.disks.map((d) => [d.mount, d]));
+    assert.deepEqual(system.disks.map((d) => d.mount), ["/", "/var", "/boot"]);
+    assert.equal(byMount["/"].fs, "ext4");
+    assert.equal(byMount["/"].totalBytes, 38 * GIB);
+    assert.equal(byMount["/"].usedBytes, 14 * GIB);
+    assert.ok(Math.abs(byMount["/"].usedPct - 36.84) < 0.05);
+    assert.equal(byMount["/var"].fs, "ext4");
+    assert.equal(byMount["/var"].totalBytes, 96 * GIB);
+    assert.ok(Math.abs(byMount["/var"].usedPct - (86.875 + 0.02 * t)) < 0.02, "/var creep +0.02%/tick");
+    assert.equal(byMount["/var"].availBytes, byMount["/var"].totalBytes - byMount["/var"].usedBytes);
+    assert.equal(byMount["/boot"].fs, "xfs");
+    assert.equal(byMount["/boot"].totalBytes, 1 * GIB);
+    assert.ok(Math.abs(byMount["/boot"].usedBytes - 0.2 * GIB) <= 1);
+    varPct.push(byMount["/var"].usedPct);
+    assert.equal(system.temps.length, 4);
+    for (const temp of system.temps) {
+      assert.equal(typeof temp.label, "string");
+      assert.ok(temp.celsius >= 41 && temp.celsius <= 55, `temp ${temp.celsius} in 41-55`);
+    }
+
+    // ---- network: interfaces, spike 16-18, cumulative bytes, ports, connections
+    const eth0 = network.interfaces.find((i) => i.name === "eth0");
+    const lo = network.interfaces.find((i) => i.name === "lo");
+    assert.ok(eth0 && lo, "eth0 and lo exist");
+    assert.ok(eth0.addresses.some((a) => a.address === "10.0.0.24" && a.family === "IPv4" && a.internal === false));
+    assert.ok(eth0.addresses.some((a) => a.address.startsWith("fe80:") && a.family === "IPv6"));
+    assert.ok(lo.addresses.some((a) => a.address === "127.0.0.1" && a.internal === true));
+    assert.ok(eth0.rxBytes > prevEthRx && eth0.txBytes > prevEthTx, "eth0 cumulative bytes grow");
+    prevEthRx = eth0.rxBytes;
+    prevEthTx = eth0.txBytes;
+    if (t >= 16 && t <= 18) {
+      assert.ok(eth0.rxBps >= 4 * MIB && eth0.rxBps <= 12 * MIB, `spike rx ${eth0.rxBps} in 4-12 MiB/s`);
+    } else {
+      assert.ok(eth0.rxBps >= 40 * KIB && eth0.rxBps <= 900 * KIB, `normal rx ${eth0.rxBps} in 40-900 KiB/s`);
+    }
+    assert.ok(eth0.txBps > 0 && lo.rxBps > 0 && lo.txBps > 0);
+
+    assert.equal(network.ports.length, 7);
+    for (let i = 1; i < network.ports.length; i++) {
+      const a = network.ports[i - 1];
+      const b = network.ports[i];
+      assert.ok(a.port < b.port || (a.port === b.port && String(a.addr) <= String(b.addr)), "ports sorted by port then addr");
+    }
+    const port = (p, proto = "tcp") => network.ports.find((x) => x.port === p && x.proto === proto);
+    assert.deepEqual([port(22).process, port(22).pid, port(22).public], ["sshd", 812, true]);
+    assert.deepEqual([port(80).process, port(80).public, port(80).addr], ["nginx", true, "0.0.0.0"]);
+    assert.deepEqual([port(443).process, port(443).public], ["nginx", true]);
+    assert.deepEqual([port(5432).process, port(5432).pid, port(5432).public], ["postgres", 1533, true]);
+    assert.deepEqual([port(6379).process, port(6379).pid, port(6379).public], ["redis-server", 1477, false]);
+    assert.deepEqual([port(3000).process, port(3000).pid, port(3000).public], ["node", 23119, false]);
+    const v6 = network.ports.find((x) => x.family === "ipv6" && x.port === 80);
+    assert.ok(v6 && v6.proto === "tcp" && v6.process === "nginx" && v6.public === true && v6.addr.includes("::"));
+    const c = network.connections;
+    assert.ok(c.established >= 23 && c.established <= 41);
+    assert.ok(c.tcp >= 26 && c.tcp <= 48 && c.tcp >= c.established);
+    assert.equal(c.udp, 6);
+    assert.equal(c.total, c.tcp + c.udp);
+    const topSum = c.top.reduce((a, x) => a + x.count, 0);
+    assert.ok(topSum <= c.established, "top remote counts fit inside established");
+    assert.ok(c.top.some((x) => x.remoteAddr === "203.0.113.24" && x.remotePort === 443 && x.count === 9));
+    assert.ok(c.top.some((x) => x.remoteAddr === "198.51.100.7" && x.remotePort === 80 && x.count === 5));
+    assert.ok(c.top.some((x) => x.remoteAddr === "192.0.2.88" && x.remotePort === 5432 && x.count === 2));
+
+    // ---- processes: 12 rows, sorted, node spike to 96 at ticks 9-11
+    assert.equal(processes.length, 12);
+    for (let i = 1; i < processes.length; i++) {
+      assert.ok(processes[i - 1].cpuPct >= processes[i].cpuPct, "processes sorted by cpuPct desc at tick " + t);
+    }
+    for (const p of processes) {
+      assert.ok(Number.isInteger(p.pid));
+      assert.ok(p.cpuPct >= 0 && p.cpuPct <= 100);
+      assert.ok(p.memPct >= 0 && p.memPct <= 100);
+      assert.ok(p.rssBytes > 0);
+      assert.equal(typeof p.elapsed, "string");
+    }
+    const names = processes.map((p) => p.name);
+    for (const want of ["node", "postgres", "nginx", "redis-server", "sshd", "systemd", "dockerd", "fail2ban-server", "cron", "unattended-upgr"]) {
+      assert.ok(names.includes(want), "process " + want + " present");
+    }
+    assert.equal(names.filter((n) => n === "nginx").length, 3, "nginx master + two workers");
+    const node = processes.find((p) => p.name === "node");
+    assert.equal(processes[0], node, "node is the top process");
+    assert.deepEqual([node.pid, node.user, node.command, node.elapsed], [23119, "app", "node /srv/app/server.js", "3-04:12:07"]);
+    assert.ok(node.memPct >= 6.2 && node.memPct <= 7.8, "node mem 6.2-7.8%");
+    assert.ok(node.rssBytes >= 520 * MIB && node.rssBytes <= 535 * MIB, "node rss ~520 MB");
+    if (t >= 9 && t <= 11) {
+      assert.equal(node.cpuPct, 96, "node spike at tick " + t);
+      burstNode.push(node.cpuPct);
+    } else {
+      assert.ok(node.cpuPct >= 38 && node.cpuPct <= 72, `node cpu ${node.cpuPct} in 38-72 at tick ${t}`);
+    }
+    nodeCpu.push(node.cpuPct);
+
+    // ---- logs: 40 backlog, then 2-6 per tick; ids, levels, shapes, counters, bursts
+    assert.equal(logs.sources.length, 3);
+    assert.deepEqual(logs.sources.map((s) => s.id), sourceIds);
+    for (const s of logs.sources) {
+      assert.equal(s.name, s.id);
+      assert.equal(s.kind, "file");
+      assert.equal(s.path, sourcePaths[s.id]);
+      assert.equal(typeof s.lineCount, "number");
+    }
+    if (t === 0) assert.equal(logs.newLines.length, 40, "tick 0 returns the 40-line backlog");
+    else assert.ok(logs.newLines.length >= 2 && logs.newLines.length <= 6, `tick ${t} returns 2-6 lines (got ${logs.newLines.length})`);
+
+    for (const line of logs.newLines) {
+      assert.ok(Number.isInteger(line.id) && line.id > prevId, "line ids strictly increase");
+      prevId = line.id;
+      assert.ok(isIso(line.at), "line at is ISO");
+      assert.ok(LEVELS.has(line.level), "valid level " + line.level);
+      assert.ok(sourceIds.includes(line.source), "line source is a source id");
+      assert.equal(line.sourceName, line.source);
+      assert.equal(typeof line.text, "string");
+      assert.ok(line.text.length > 0 && line.text.length <= 4000);
+      assert.ok(!line.text.includes("\n"), "one log event per line");
+      const exp = expectedCounts[line.source];
+      exp.lineCount += 1;
+      if (line.level === "error") exp.errorCount += 1;
+      if (line.level === "warn") exp.warnCount += 1;
+      lastLineAt[line.source] = line.at;
+
+      if (line.source === "nginx-access") {
+        const m = line.text.match(/^(\S+) - - \[[^\]]+\] "([A-Z]+) (\S+) HTTP\/1\.1" (\d{3}) (\d+) "-" "[^"]+"$/);
+        assert.ok(m, "nginx access line shape: " + line.text);
+        const status = Number(m[4]);
+        const expectedLevel = status >= 500 ? "error" : status >= 400 ? "warn" : "info";
+        assert.equal(line.level, expectedLevel, "access level follows status " + status);
+        if (status === 404) assert.equal(line.level, "warn");
+        if (status === 500 || status === 502) assert.equal(line.level, "error");
+      } else if (line.source === "nginx-error") {
+        assert.equal(line.level, "error");
+        assert.match(line.text, /\[error\] \d+#\d+: \*\d+ connect\(\) failed \(111: Connection refused\) while connecting to upstream/);
+      } else {
+        const obj = JSON.parse(line.text);
+        assert.ok(isIso(obj.time), "app JSON time is ISO");
+        assert.ok(["info", "warn", "error", "debug"].includes(obj.level));
+        assert.equal(obj.level, line.level);
+        assert.equal(typeof obj.msg, "string");
+        assert.ok(obj.msg.length > 0);
+        assert.match(obj.reqId, /^[0-9a-f]{6}$/);
+        assert.ok(Number.isInteger(obj.ms) && obj.ms >= 12 && obj.ms <= 180, "app ms 12-180");
+      }
+    }
+
+    if (t > 0) {
+      const errLines = logs.newLines.filter((l) => l.source === "nginx-error");
+      if (BURST_TICKS.has(t)) assert.ok(errLines.length >= 1, "nginx-error burst at tick " + t);
+      else assert.equal(errLines.length, 0, "no nginx-error outside burst ticks (" + t + ")");
+    }
+
+    for (const s of logs.sources) {
+      const exp = expectedCounts[s.id];
+      assert.equal(s.lineCount, exp.lineCount, `lineCount for ${s.id} at tick ${t}`);
+      assert.equal(s.errorCount, exp.errorCount, `errorCount for ${s.id} at tick ${t}`);
+      assert.equal(s.warnCount, exp.warnCount, `warnCount for ${s.id} at tick ${t}`);
+      assert.equal(s.lastAt, lastLineAt[s.id], `lastAt for ${s.id} at tick ${t}`);
+      assert.ok(isIso(s.lastAt));
+    }
+
+    // ---- sqlite: same tick as the rest of the snapshot, sorted names, coherent fields
+    assert.deepEqual(sqlite.dbs.map((d) => d.name), ["sessions.sqlite", "shop.sqlite"], "dbs sorted by name");
+    const shop = sqlite.dbs.find((d) => d.name === "shop.sqlite");
+    const sessions = sqlite.dbs.find((d) => d.name === "sessions.sqlite");
+    assert.equal(shop.ok, true);
+    assert.equal(shop.error, null);
+    assert.equal(shop.path, "/srv/app/data/shop.sqlite");
+    assert.equal(shop.pageSize, 4096);
+    assert.equal(shop.pageCount, 52352 + t, "sqlite shares the snapshot tick " + t);
+    assert.equal(shop.sizeBytes, shop.pageSize * shop.pageCount);
+    assert.ok(shop.sizeBytes > 214_000_000 && shop.sizeBytes < 215_500_000, "shop ~214 MB");
+    assert.ok(shop.walBytes >= 38 * MIB && shop.walBytes <= 46 * MIB, "shop WAL 38-46 MiB");
+    assert.ok(shop.walBytes >= 38_000_000 && shop.walBytes <= 46_000_000, "shop WAL also inside 38-46 MB decimal");
+    assert.equal(shop.shmBytes, 32768);
+    assert.equal(shop.freelistCount, 1180);
+    assert.equal(shop.tableCount, shop.tables.length);
+    const tables = Object.fromEntries(shop.tables.map((x) => [x.name, x]));
+    assert.deepEqual(Object.keys(tables), ["orders", "order_items", "products", "customers", "schema_migrations"]);
+    assert.equal(tables.orders.columns, 14);
+    assert.equal(tables.order_items.rows, 3208441);
+    assert.equal(tables.order_items.columns, 9);
+    assert.deepEqual([tables.products.rows, tables.products.columns], [412, 11]);
+    assert.deepEqual([tables.customers.rows, tables.customers.columns], [48210, 8]);
+    assert.deepEqual([tables.schema_migrations.rows, tables.schema_migrations.columns], [31, 2]);
+    assert.ok(tables.orders.rows >= 1_412_000 && tables.orders.rows < 1_413_000, "orders 1,412,xxx");
+    if (prevOrders !== null) {
+      const delta = tables.orders.rows - prevOrders;
+      assert.ok(delta >= 3 && delta <= 9, `orders rows grow 3-9/tick (got ${delta})`);
+    }
+    prevOrders = tables.orders.rows;
+
+    assert.equal(sessions.ok, true);
+    assert.equal(sessions.error, null);
+    assert.equal(sessions.path, "/srv/app/data/sessions.sqlite");
+    assert.equal(sessions.walBytes, 12288);
+    assert.equal(sessions.shmBytes, 32768);
+    assert.equal(sessions.pageSize, 4096);
+    assert.equal(sessions.sizeBytes, sessions.pageSize * sessions.pageCount);
+    assert.ok(sessions.sizeBytes > 1.8 * MIB && sessions.sizeBytes < 2.0 * MIB, "sessions ~1.9 MiB");
+    assert.equal(sessions.tableCount, sessions.tables.length);
+    const stables = Object.fromEntries(sessions.tables.map((x) => [x.name, x]));
+    assert.deepEqual([stables.sessions.rows, stables.sessions.columns], [1204, 4]);
+    assert.deepEqual([stables.remember_tokens.rows, stables.remember_tokens.columns], [89, 5]);
+  }
+
+  assert.equal(prevId, expectedCounts["nginx-access"].lineCount + expectedCounts["nginx-error"].lineCount + expectedCounts.app.lineCount);
+  assert.ok(expectedCounts["nginx-error"].errorCount > 0);
+  assert.ok(expectedCounts["nginx-access"].errorCount > 0);
+  assert.ok(expectedCounts["nginx-access"].warnCount > 0);
+  assert.equal(burstNode.length, 3, "node spikes on ticks 9, 10 and 11");
+  assert.ok(Math.max(...cpuSeries.slice(8, 13)) >= 80, "CPU burst reaches ~82%");
+  assert.ok(Math.max(...cpuSeries.slice(8, 13)) <= 82.5);
+  assert.ok(varPct[59] > varPct[0] + 1.0, "/var creeps upward over 60 ticks");
+});
+
+test("60-tick run stays well under 300 ms and is safe for repeated calls", () => {
+  const demo = createDemo({ intervalMs: 2000, now: FIXED_NOW });
+  const started = performance.now();
+  for (let t = 0; t < 60; t++) {
+    const prev = t === 0 ? null : undefined;
+    demo.system.collect(prev);
+    demo.network.collect(prev);
+    demo.processes.collect();
+    demo.logs.collect();
+    demo.sqlite.collect();
+  }
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 300, `60 ticks took ${elapsed.toFixed(1)} ms (must be < 300 ms)`);
+
+  // Calling sqlite again in the same snapshot must not throw or go backwards.
+  const extra = demo.sqlite.collect();
+  assert.equal(extra.dbs.length, 2);
+  for (const db of extra.dbs) assert.equal(db.ok, true);
+});
+
+test("determinism: same seed gives identical CPU, logs and full snapshot with a fixed base time", () => {
+  const opts = { intervalMs: 2000, seed: 0x0badf00d, now: FIXED_NOW };
+  const a = createDemo(opts);
+  const b = createDemo(opts);
+  let snapA = null;
+  let snapB = null;
+  for (let t = 0; t <= 5; t++) {
+    snapA = collectSnapshot(a);
+    snapB = collectSnapshot(b);
+    assert.deepEqual(
+      snapA.logs.newLines.map((l) => l.text),
+      snapB.logs.newLines.map((l) => l.text),
+      "log texts match at tick " + t
+    );
+    assert.deepEqual(snapA.system.cpu, snapB.system.cpu, "CPU matches at tick " + t);
+  }
+  assert.deepEqual(snapA, snapB, "entire snapshot at tick 5 is identical when base time is fixed");
+
+  // Two default instances created at different wall-clock times still share deterministic
+  // values and log text (timestamps are the only fields tied to the creation time).
+  const c = createDemo({ intervalMs: 2000 });
+  const d = createDemo({ intervalMs: 2000 });
+  for (let t = 0; t <= 5; t++) {
+    const sc = collectSnapshot(c);
+    const sd = collectSnapshot(d);
+    assert.deepEqual(sc.system.cpu, sd.system.cpu, "default-seed CPU identical at tick " + t);
+    assert.deepEqual(sc.processes, sd.processes, "default-seed processes identical at tick " + t);
+    assert.deepEqual(sc.logs.newLines.map((l) => l.text), sd.logs.newLines.map((l) => l.text), "default-seed log texts identical at tick " + t);
+  }
+});
+
+test("demo module performs no filesystem, OS, process, socket or SQLite access", () => {
+  const demoPath = require.resolve("../src/demo.js");
+  const source = fs.readFileSync(demoPath, "utf8");
+  assert.doesNotMatch(source, /require\s*\(\s*["'](?:node:)?(?:fs|os|child_process|net|http|https|dns|tls|worker_threads|sqlite|process)["']\s*\)/);
+  assert.doesNotMatch(source, /\bprocess\.(?:platform|version|arch|cwd|env|binding|memoryUsage)\b/);
+  assert.doesNotMatch(source, /\b(?:readFile|writeFile|execSync|spawnSync|statSync|readdirSync|DatabaseSync|fetch\s*\()/);
+
+  // Load a fresh copy and confirm it never asks Node for a built-in module or package.
+  const originalLoad = Module._load;
+  const requested = [];
+  delete require.cache[demoPath];
+  let fresh;
+  try {
+    Module._load = function hookedLoad(request, parent, isMain) {
+      if (parent && parent.filename === demoPath) requested.push(request);
+      return originalLoad.apply(this, arguments);
+    };
+    fresh = require(demoPath);
+    const demo = fresh.createDemo({ intervalMs: 500 });
+    for (let t = 0; t < 10; t++) collectSnapshot(demo);
+  } finally {
+    Module._load = originalLoad;
+    // Restore the normal cached module for any test that runs later.
+    delete require.cache[demoPath];
+    require(demoPath);
+  }
+  assert.deepEqual(requested, [], "demo.js requested no modules while loading or collecting");
+  assert.ok(fresh && typeof fresh.createDemo === "function");
+});
+
+test("documented seed option changes PRNG output and intervalMs drives uptime and log spacing", () => {
+  const a = createDemo({ intervalMs: 500, seed: 1, now: FIXED_NOW });
+  const b = createDemo({ intervalMs: 500, seed: 2, now: FIXED_NOW });
+  const sa = collectSnapshot(a);
+  const sb = collectSnapshot(b);
+  assert.equal(sa.system.uptimeSec, 86400 * 9);
+  assert.equal(sb.system.uptimeSec, 86400 * 9);
+  assert.notDeepEqual(sa.system.cpu, sb.system.cpu, "different seeds give different CPU samples");
+  const nextA = a.system.collect(sa.system);
+  assert.equal(nextA.uptimeSec, 86400 * 9 + 0.5, "uptime follows intervalMs");
+  a.logs.collect();
+  assert.equal(a.sqlite.collect().dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352 + 1, "tick advances after logs");
+});
