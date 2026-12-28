@@ -1,31 +1,28 @@
 # mothlight threat model (v0.1)
 
-Status: living document, reviewed against `main` at commit `8a95fde` (core server, CLI, all five
+Status: living document, reviewed against `main` at commit `6b71f91` (core server, CLI, all five
 collectors and parsers, `src/ui/index.html`, `src/ui/app.js`, `src/ui/app.css`, `src/insights.js`,
-`src/demo.js`, `scripts/build.mjs` and the packaging files — see
-[Review status](#review-status)). An eleventh pass re-read the commits between `8ff4de8` and
-`8a95fde`: `cc82303` (network collector falls back to `/proc/net/{tcp,tcp6,udp,udp6}` when neither
-`ss` nor `netstat` is available; the new `parseProcNetSockets` decoder was reviewed in full and
-carries one low false-classification finding, F-28), `6b17a8d` (`src/parse/processes.js`: tasklist
-image names may contain spaces and digits, still local OS output only), `32de8ca` and `26851fc`
-(`src/insights.js`: plain-text label helpers and bracketed IPv6 listener addresses, no I/O),
-`5fcfdf8` (`src/collectors/logs.js`: 64-byte fingerprint before the read offset to detect
-copytruncate regrowth, plus `src/parse/logline.js` leading logfmt timestamps), `55e258b` /
-`ff79c18` / `a3cbadf` (UI CSS and a static scroll hint, refreshed screenshots), `6e60005` (tests
-only), `f25d383` (docs), `8c83345` (CI actions moved to `@v5`, installer end-to-end check pinned to
-the pushed commit for the byte comparison and a separate default `main` install), and `8a95fde`
-(finding F-10 fixed: `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy:
-same-origin` and `X-Permitted-Cross-Domain-Policies: none` added to `SECURITY_HEADERS` and SPEC §8,
-so every response now carries them). Open after this pass: F-05 (cookie has no `Secure`), F-16
-(synchronous SQLite `COUNT(*)`), F-20 (default `main` install still trusted without a checksum),
-F-21 (floating `node:24-alpine` and action major tags), F-27 and F-28 (both low, local or
-display-only). Four commits landed on `main` while this pass was being pushed and were re-read by
-diff after a rebase: `4255f04` (Windows process-list recovery collects every balanced JSON candidate
-and returns the first with process rows; F-27 still reproduces — 80 KB of `[a` → 9.6 s), `26e724f`
-(UI: cleared log ids move to a bounded 600-entry `mutedIds` set, snapshots keep the reader's scroll
-position, static tooltip text on the total pill; `app.js` re-grepped, no new HTML sink),
-`03bc9a8` (screenshots) and `c93ad4c` (qa-api tests). The previous full passes were at
-`f3f1756`, `a29e9c4`, `c05f1e0` and `8ff4de8`.
+`src/demo.js`, `scripts/build.mjs` and the packaging files — see [Review status](#review-status)).
+A twelfth pass re-read the commits between `9a99dfe` and `6b71f91`: `3a4921d`
+(`src/collectors/sqlite.js`: the internal-table filter changed from `name NOT LIKE 'sqlite_%'` to
+`name NOT GLOB 'sqlite_*'`, so user tables whose names merely begin with those letters (for example
+`SQLiteUsers`, `sqliteXlog`, `sqlite3`) are listed again while `sqlite_sequence` and `sqlite_stat1`
+stay hidden; the statement is a constant, table names still come only from `sqlite_master`, are
+quoted as identifiers and every handle stays read-only — no new finding), `8d64d41`
+(`src/insights.js`: load-high evidence prints "not reported" for missing 5m/15m averages, port-open
+ignores non-integer or out-of-range ports and lists identical listeners once — pure string
+formatting, no I/O, no HTML — no new finding), `3736bb6` (tests only) and `6b71f91` (this
+document). `src/server.js`, `src/cli.js`, `src/ui/index.html`, `Dockerfile`, `docker-compose.yml`,
+`scripts/install.sh`, `packaging/mothlight.service` and `.github/workflows/ci.yml` are unchanged
+since `8a95fde` / `3526e71`. Live re-probe at `6b71f91` (Node 26.13.1, in-process `--demo`, token
+`tok<&>"'123`) confirmed every control below; `npm test` passed 376 of 380 with 4 skipped and 0
+failures; `node scripts/build.mjs --check` is OK (16 modules). Open after this pass: F-05 (cookie
+has no `Secure`), F-16 (synchronous SQLite `COUNT(*)`), F-20 (default `main` install still trusted
+without a checksum), F-21 (floating `node:24-alpine` and action major tags), F-27 and F-28 (both
+low, local or display-only). The eleventh pass at `8a95fde` reviewed the `/proc/net` socket-table
+fallback (`cc82303`, which added F-28), the copytruncate fingerprint (`5fcfdf8`), CI action bumps
+and the F-10 header fix. The previous full passes were at `f3f1756`, `a29e9c4`, `c05f1e0` and
+`8ff4de8`.
 Earlier revisions include the loopback `Host` guard, SSE client cap, server timeouts and banner
 echo fix (`b414f13`), token digest comparison (`3d3f1a0`), SQLite `mode=ro` fallback (`a1e9d33`),
 blank `MOTHLIGHT_HOST` fix (`948bc2a`), `df`/thermal parsing fixes (`f9e10ae`/`31b6e43`), CLI value
@@ -35,7 +32,7 @@ dead-code removal (`c05f1e0`), network top-peer grouping by endpoint and state (
 token page style allowed by its exact sha256 hash (`a29e9c4`), the packaging pass (`3526e71`),
 `ps`/PowerShell parser hardening (`80a20a8`, `f7e8cba`), insights robustness fixes (`fb77044`,
 `32de8ca`, `26851fc`), and HTTP-status level classification plus docker-wrapper flattening in the
-log-line parser (`f3f1756`). Line numbers refer to the files as of `8a95fde` unless a paragraph
+log-line parser (`f3f1756`). Line numbers refer to the files as of `6b71f91` unless a paragraph
 names an earlier commit.
 
 mothlight is a read-only window into a single machine: live logs, listening ports and connections,
@@ -90,16 +87,16 @@ opening at startup.
   (`src/cli.js:258-286`).
 - **Token mode** is also enforced when a token is given while bound to loopback. Accepted
   credentials: `X-Mothlight-Token` header, `Authorization: Bearer`, `?token=`, or the `ml_token`
-  cookie (`src/server.js:539-556`). All four sources are always compared (no early exit); both sides
+  cookie (`src/server.js:551-568`). All four sources are always compared (no early exit); both sides
   are hashed with SHA-256 to a fixed 32-byte digest and compared with `crypto.timingSafeEqual`, so
-  differing lengths take the same path (`src/server.js:150-156`).
+  differing lengths take the same path (`src/server.js:162-168`).
 - **Token exchange.** A valid `?token=` sets the cookie and answers `303` to the same URL with the
-  `token` query parameter removed (`src/server.js:669-679`). The path is rebuilt from the normalised
+  `token` query parameter removed (`src/server.js:682-692`). The path is rebuilt from the normalised
   pathname with leading slashes collapsed to one, so the `Location` is always a single-slash
   same-origin path (fixed in `3954433`). `Referrer-Policy: no-referrer` keeps the token out of
   outbound referrers and `Cache-Control: no-store` is sent on the exchange.
 - **Cookie flags.** `ml_token=<secret>; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict`
-  (`src/server.js:676`). No `Domain` attribute; the value is URL-encoded so token characters cannot
+  (`src/server.js:689`). No `Domain` attribute; the value is URL-encoded so token characters cannot
   inject attributes. `Secure` is not set because mothlight does not terminate TLS (finding F-05,
   open, low). The cookie carries the shared secret itself and lasts 30 days; changing the token and
   restarting invalidates every cookie.
@@ -108,11 +105,11 @@ opening at startup.
   accounts.
 - **Missing or wrong token** → `401`; API routes get JSON `{"error":"A token is required."}`, other
   paths get a small token form; neither reveals configuration or whether a token was close
-  (`src/server.js:662-668`). The only variable text on that page (the "not right" note) is a fixed
+  (`src/server.js:673-680`). The only variable text on that page (the "not right" note) is a fixed
   string escaped with `htmlEscape`; the token from the query is never written into the page
-  (`src/server.js:113-148`).
+  (`src/server.js:125-160`).
 - **DNS-rebinding guard (token-less loopback mode).** When no token is configured, every request's
-  `Host` header is checked before anything else (`src/server.js:50-72`, `606-615`, `656-659`). Only
+  `Host` header is checked before anything else (`src/server.js:62-84`, `619-627`, `668-671`). Only
   `localhost`, `*.localhost`, `127.x.x.x`, `[::1]` / `::1`, the configured bind address and this
   machine's own hostname are accepted (port stripped, case-folded); anything else — including a
   missing `Host` in HTTP/1.0 — gets `403` (JSON for `/api/*`, plain text otherwise). A page that
@@ -131,11 +128,11 @@ opening at startup.
   nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a `Permissions-Policy` that
   disables camera, microphone and geolocation. The single exception is the 401 `/` token page,
   whose inline `<style>` block is allowed by adding that exact block's sha256 hash to `style-src`
-  on that response only (`TOKEN_PAGE_STYLE` / `TOKEN_PAGE_CSP`, `src/server.js:33-41`, `676`);
+  on that response only (`TOKEN_PAGE_STYLE` / `TOKEN_PAGE_CSP`, `src/server.js:38-43`, `676`);
   `script-src 'self'` and every other directive are unchanged, and no other response gets the
   hash. No CORS headers are ever sent, and no `Access-Control-Allow-Origin` is configured anywhere.
   JSON/SSE/error responses use `Cache-Control: no-store`; HTML and bundled assets use `no-cache`
-  (`src/server.js:563-569`, `621-627`, `646-649`, `658`, `664-667`, `676-678`, `689-700`).
+  (`src/server.js:575-581`, `670`, `676-680`, `687-691`, `697`, `704`, `712`, `733-735`, `739`).
 - **Extra hardening headers** (finding F-10, fixed at `8a95fde`): `Cross-Origin-Resource-Policy:
   same-origin`, `Cross-Origin-Opener-Policy: same-origin` and
   `X-Permitted-Cross-Domain-Policies: none` were added to `SECURITY_HEADERS` and SPEC §8, so every
@@ -155,8 +152,8 @@ opening at startup.
   in script or URL.
 - **Server-side HTML** is limited to the bundled `index.html` and the 401 token page. The only
   variable on the 401 page is the escaped error line; only two fixed strings are ever passed to it
-  (`src/server.js:664`). JSON is served as `application/json; charset=utf-8` with `nosniff`
-  (`src/server.js:563-569`), so HTML sniffing is stopped.
+  (`src/server.js:676`). JSON is served as `application/json; charset=utf-8` with `nosniff`
+  (`src/server.js:575-581`), so HTML sniffing is stopped.
 - **No inline script, no inline handlers, no `javascript:` URLs, no external origins.** The bundled
   HTML has a `referrer` meta tag set to `no-referrer` (`index.html:8`), one local stylesheet
   (`/assets/app.css`, `index.html:12`) and one deferred local script (`/assets/app.js`,
@@ -167,7 +164,7 @@ opening at startup.
   `content:` values are static labels. CSP `script-src 'self'` and `style-src 'self'` forbid inline
   code and styles as a second layer.
 - **401 token page styling is allowed by hash** (finding F-07, fixed at `a29e9c4`): the token
-  page embeds a `<style>` block (`src/server.js:145`, built from the `TOKEN_PAGE_STYLE` constant)
+  page embeds a `<style>` block (`src/server.js:156`, built from the `TOKEN_PAGE_STYLE` constant)
   and its response CSP appends `'sha256-25mcFvthhpbyySli8AZv9w2j9AvqJriVKq/iCftwmB8='` to
   `style-src`. The page's only script is none — the form is plain HTML — and the hash cannot be
   reused for any other style because it matches only that constant. Live probe at `a29e9c4`: 401
@@ -175,7 +172,7 @@ opening at startup.
   `style-src 'self'` policy.
 - **Clickjacking:** `frame-ancestors 'none'` plus `X-Frame-Options: DENY`.
 - **No state-changing requests.** Only `GET` and `HEAD` are allowed; other methods on known paths
-  get `405` with `Allow: GET, HEAD`, and unknown paths get `404` (`src/server.js:681-727`). There are
+  get `405` with `Allow: GET, HEAD`, and unknown paths get `404` (`src/server.js:694-739`). There are
   no POST forms, no API writes, no DELETE/PUT/PATCH, so there is nothing for a cross-site request to
   change. The only cookie mutation is the token exchange on a valid `?token=`, which requires
   knowing the secret; `SameSite=Strict` keeps the cookie off cross-site requests anyway.
@@ -183,17 +180,17 @@ opening at startup.
 ### 3.3 Read-only guarantees
 
 - **SQLite** (`src/collectors/sqlite.js`): every file is opened read-only. A missing or non-regular
-  file is reported as `ok:false` without ever being created (`195-202`). The primary path uses
-  `new DatabaseSync(file, { readOnly: true })` (`70-73`); a one-time probe checks that the runtime
-  actually enforces that option (`33-59`). On a runtime that rejects or ignores it, the collector
-  opens the file through a `file:` URI with `mode=ro` (`readOnlyUri`, `64-68`), so SQLite itself uses
-  `SQLITE_OPEN_READONLY`, and sets `PRAGMA query_only = ON` as a second layer (`70-92`); if that URI
+  file is reported as `ok:false` without ever being created (`200-207`). The primary path uses
+  `new DatabaseSync(file, { readOnly: true })` (`75-77`); a one-time probe checks that the runtime
+  actually enforces that option (`38-64`). On a runtime that rejects or ignores it, the collector
+  opens the file through a `file:` URI with `mode=ro` (`readOnlyUri`, `69-73`), so SQLite itself uses
+  `SQLITE_OPEN_READONLY`, and sets `PRAGMA query_only = ON` as a second layer (`75-97`); if that URI
   cannot be opened the file is reported `ok:false`. There is no read-write open as a fallback
   (`a1e9d33`). Only metadata is read — page size/count, freelist count, at most 60 table names from
-  `sqlite_master` (`16-18`, `217-224`), column counts and `COUNT(*)` per table (`173-193`). Table
-  names are always quoted as identifiers (embedded `"` is doubled, `103-105`, `174`, `178`, `186`); no
-  row contents are fetched; the handle is closed in `finally` (`257-265`). Error text is capped at
-  200 characters and has the full path replaced with the base name (`127-153`). The synchronous
+  `sqlite_master` (`14`, `21-23`, `222-229`), column counts and `COUNT(*)` per table (`178-198`). Table
+  names are always quoted as identifiers (embedded `"` is doubled, `108-110`, `179`, `183`, `191`); no
+  row contents are fetched; the handle is closed in `finally` (`262-270`). Error text is capped at
+  200 characters and has the full path replaced with the base name (`132-158`). The synchronous
   `COUNT(*)` calls run on the event loop (finding F-16, open, low).
 - **Logs** (`src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js`): files are opened `"r"`
   only (`logs.js:164`), from their current end (last 64 KB, at most 200 lines, partial first line
@@ -219,9 +216,9 @@ opening at startup.
   10–71 ms, and every line's text is still cut to 4000 characters.
 - **Server-side log line ingest (`c05f1e0`).** Every collector line is normalised before it reaches
   the ring, SSE batches or `/api/logs`: `text` is coerced to a string and cut to 4000 characters
-  without leaving a lone high surrogate (`capLogText`, `src/server.js:123-129`), `sourceName` is
+  without leaving a lone high surrogate (`capLogText`, `src/server.js:135-140`), `sourceName` is
   coerced to a string, and any `level` outside `error | warn | info | debug | plain` becomes `plain`
-  (`normalizeLogLine`, `132-137`; applied at `391`). This is defense in depth on top of the
+  (`normalizeLogLine`, `144-149`; applied at `403`). This is defense in depth on top of the
   collectors' own limits (finding F-09, fixed at `c05f1e0`).
 - **Processes, system and network** (`src/collectors/processes.js`, `src/collectors/system.js`,
   `src/collectors/network.js`, `src/parse/processes.js`, `src/parse/system.js`,
@@ -282,9 +279,9 @@ opening at startup.
   matching `]` (no later `[` can be closed either).
 - **Nothing else is writable through the page.** No endpoint accepts a file path, SQL statement,
   shell command, log level change or setting. Collector failures never crash the server: each
-  component runs inside `try/catch` (`runComponent`, `src/server.js:325-331`), and a failing
+  component runs inside `try/catch` (`runComponent`, `src/server.js:337-344`), and a failing
   component keeps its previous data; errors are deduplicated, capped at 10 and cut to 240 characters
-  (`recordError`, `src/server.js:212-217`; `MAX_ERRORS` at `19`).
+  (`recordError`, `src/server.js:224-230`; `MAX_ERRORS` at `19`).
 - **No outbound requests.** The server makes no HTTP/DNS calls and loads no remote assets. `--open`
   launches the local browser with a loopback URL (or the supplied token if one is configured);
   nothing else leaves the machine.
@@ -298,8 +295,8 @@ opening at startup.
   those files directly. No HTTP parameter ever reaches a filesystem path, a SQL query, a command
   line or a log file list.
 - HTTP file serving is a fixed three-entry table of bundled assets (`/assets/app.css`,
-  `/assets/app.js`, `/assets/icon.svg`) plus the HTML page held in memory (`src/server.js:571-575`,
-  `695-701`). There is no static-file directory, no directory listing, and URL paths are never
+  `/assets/app.js`, `/assets/icon.svg`) plus the HTML page held in memory (`src/server.js:583-587`,
+  `708-714`). There is no static-file directory, no directory listing, and URL paths are never
   joined to the filesystem. `/assets/../package.json` is a 404 once authenticated (the URL parser
   normalises it before the table lookup).
 - The 401 token form submits with `GET` to `/`, so the secret appears in the address bar for one
@@ -310,22 +307,22 @@ opening at startup.
 - `GET /api/stream` sends the last 400 buffered log lines and the current snapshot, then one
   `snapshot` per tick and up to 400 log lines per tick. Payloads are single-line JSON built with
   `JSON.stringify`, so newlines and other characters in log text cannot break SSE framing
-  (`sseWrite`, `src/server.js:521-527`). The log ring holds at most 2000 lines; history arrays are
+  (`sseWrite`, `src/server.js:533-539`). The log ring holds at most 2000 lines; history arrays are
   capped at `--history` (max 2000); component errors are deduped and capped at 10
-  (`src/server.js:13-19`, `411-418`, `473-478`).
+  (`src/server.js:13-19`, `423-430`, `476-481`).
 - **SSE client cap.** At most 24 concurrent streams (`MAX_SSE_CLIENTS`, `src/server.js:17`,
-  `617-620`); the 25th and later answer `503` with `Retry-After: 5` and a JSON error. The count is
+  `630-632`); the 25th and later answer `503` with `Retry-After: 5` and a JSON error. The count is
   checked and incremented synchronously, and entries are removed on request `close`/`error` and
-  response `error` (`src/server.js:630-639`). Live probe: 27 simultaneous connects → 24 × `200`,
+  response `error` (`src/server.js:646-651`). Live probe: 27 simultaneous connects → 24 × `200`,
   3 × `503`.
 - **HTTP server limits.** `server.maxConnections = 256`, `headersTimeout = 20 s`,
-  `requestTimeout = 30 s` (`src/server.js:730-732`); `keepAliveTimeout` stays at Node's 5 s default
+  `requestTimeout = 30 s` (`src/server.js:743-745`); `keepAliveTimeout` stays at Node's 5 s default
   and there is no idle-response `server.timeout`.
-- Slow SSE clients are skipped once more than 4 MB is queued for them (`src/server.js:528-537`);
-  the `: ping` heartbeat is written every 15 s to the capped set of clients (`src/server.js:760-770`).
+- Slow SSE clients are skipped once more than 4 MB is queued for them (`src/server.js:540-549`);
+  the `: ping` heartbeat is written every 15 s to the capped set of clients (`src/server.js:773-783`).
 - **Log reads are bounded per line, per poll and per partial line.** The ring holds 2000 lines, each
-  line is trimmed to 4000 characters by the collectors and again at ingest (`src/server.js:123-137`,
-  `391`), and at most 400 lines are broadcast per tick. Each poll reads at most 1 MiB of new bytes;
+  line is trimmed to 4000 characters by the collectors and again at ingest (`src/server.js:135-149`,
+  `403`), and at most 400 lines are broadcast per tick. Each poll reads at most 1 MiB of new bytes;
   a bigger burst skips its middle and keeps only the final 64 KB tail, and a line without a newline
   is capped at 64 KiB before extra bytes are dropped until the newline. What remains unbounded is
   frequency: a log that receives 1 MiB every interval is still read and parsed on every tick (the
@@ -573,6 +570,40 @@ About links and static `title` text on the total pill; re-grep confirms zero HTM
 `innerHTML`/dynamic `href`/`src`/cookie access added); `03bc9a8` (demo screenshots only) and
 `c93ad4c` (qa-api tests only). No new finding.
 
+Re-check at `6b71f91` (twelfth pass): reviewed the complete diff `9a99dfe..6b71f91` and re-probed
+live (Node 26.13.1, in-process `--demo` with a supplied token `tok<&>"'123`, then token-less
+loopback). Changed source files re-read: `src/collectors/sqlite.js` (`3a4921d`: `TABLE_LIST_SQL`
+now uses `name NOT GLOB 'sqlite_*'`; GLOB is case-sensitive and treats `_` and `%` literally, so
+only the reserved internal prefix is filtered and user tables such as `SQLiteUsers`, `sqliteXlog`,
+`sqlite3` or `sqliteZ` appear again; the query text is a constant, the table name list is still
+capped at `LIMIT 60` / `MAX_TABLES`, and each name still passes through `quoteIdent` before
+`PRAGMA table_info` and `SELECT COUNT(*)`; read-only opens and `shortError` are unchanged — no
+finding, F-16 stays open) and `src/insights.js` (`8d64d41`: `load-high` evidence prints "not
+reported" for a missing 5m/15m average via `finiteNum`; `port-open` skips ports that are not whole
+numbers in 1..65535 and dedupes identical listener evidence lines with a `Set` — pure, plain
+strings, no I/O, no HTML — no finding). `src/server.js`, `src/cli.js`, `src/ui/index.html`,
+`src/ui/app.js` (still 1472 lines; re-grep finds zero HTML sinks, `eval`, `new Function`,
+`postMessage`, `javascript:`, storage or cookie access; `src/ui/app.css` 3271 lines, only
+`overscroll-behavior`/`scroll-behavior` matches for the external-load patterns), `Dockerfile`,
+`docker-compose.yml`, `scripts/install.sh`, `packaging/mothlight.service` and
+`.github/workflows/ci.yml` are unchanged since the eleventh pass. `node scripts/build.mjs --check`
+OK (16 modules); `npm test` 380 tests, 376 pass, 4 skipped, 0 fail. Live probe at `6b71f91`: 401
+`/?token=wrong<script>` → 401 with the hashed-style CSP (`style-src 'self'
+'sha256-25mcFvthhpbyySli8AZv9w2j9AvqJriVKq/iCftwmB8='`), `script-src 'self'`, CORP/COOP/
+X-Permitted-Cross-Domain-Policies present, `Cache-Control: no-store`, probe text not reflected, no
+`<script>`; `/..//evil.example?token=…` and `/%2e%2e//evil.example?token=…` → 303 `Location:
+/evil.example`; `///evil.example`, `/\evil.example` → 303 `Location: /`; `/%5cevil.example` →
+`Location: /%5cevil.example`; `/api/healthz?token=…` → 303 `Location: /api/healthz`;
+`/?token=…&view=logs` → 303 `Location: /?view=logs`; `/%0d%0aX-Injected:%201?token=…` → 303
+with the CR/LF percent-encoded in `Location` and no injected header; every 303 cookie is
+`ml_token=tok%3C%26%3E%22'123; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict` (still no
+`Secure`, F-05 open); validating cookie with a foreign `Host: evil.example` → 200 `/` with the
+plain `style-src 'self'` CSP, the three cross-origin headers and `Cache-Control: no-cache`;
+`POST /api/healthz` with cookie → 405 `Allow: GET, HEAD`, without cookie → 401; 27 concurrent
+`/api/stream` → 24 × 200 and 3 × 503 with `Retry-After: 5`; token-less loopback Host guard → 200
+for `127.0.0.1`, `localhost`, `foo.localhost`, `127.0.0.2`, `[::1]` and 403 for `evil.example`,
+`localhost.evil.example`, `127.0.0.1.evil.example`, `localhost.`. No new finding this pass.
+
 ### Review status
 
 | Area | Files | Status |
@@ -580,10 +611,10 @@ About links and static `title` text on the total pill; re-grep confirms zero HTM
 | Core | `src/server.js`, `src/cli.js`, `scripts/build.mjs` | reviewed at `c05f1e0`. F-01 fixed (`3954433`); F-03 fixed (`b414f13`: loopback `Host` guard, live-probed with allowed/forbidden `Host` values and HTTP/1.0); F-04 fixed (`b414f13`: 24-stream cap with 503 + `Retry-After: 5`, `maxConnections` 256, 20 s/30 s timeouts; live 24 × 200 + 3 × 503); F-06 fixed (`3d3f1a0`: SHA-256 both sides then `timingSafeEqual`, no length early-return); F-08 fixed (`948bc2a`: blank `MOTHLIGHT_HOST` keeps `127.0.0.1`); F-09 fixed (`c05f1e0`: `normalizeLogLine`/`capLogText` clamp ingest text to 4000 chars and levels to the five allowed values); F-11 fixed (`c05f1e0`: cookie jar is `Object.create(null)`); F-24 fixed (`25fefe4`: `--help` example now uses `MOTHLIGHT_TOKEN=`, value flags reject option-looking values); F-25 fixed (`c05f1e0`: dead `isLoopbackBind` removed); F-02 banner echo fixed (supplied token never echoed; startup-created token printed once as `/?token=…`; `--token` argv remains an operator choice); F-07 fixed (`a29e9c4`: 401 `/` response only adds the sha256 hash of the constant inline style block to `style-src`; live probe at `a29e9c4` shows the hash on 401 `/` and plain `style-src 'self'` everywhere else). At `8a95fde` F-10 is fixed: `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin` and `X-Permitted-Cross-Domain-Policies: none` were added to `SECURITY_HEADERS` (with SPEC §8 and tests); the live probe at `8a95fde` shows all three on the 401 `/` page and on 200 `/`, with the token exchange, `POST` → 405, 24 + 3 SSE and loopback `Host` guard still holding. Open: F-05 (cookie has no `Secure`); F-16 is tracked in the SQLite row. |
 | Processes | `src/collectors/processes.js`, `src/parse/processes.js` | reviewed at `3b22522` / `80a20a8` (collector unchanged through `f3f1756`); `ps`, `tasklist /NH` and the constant PowerShell command use fixed arg arrays, timeouts 1.5–2.5 s, 4 MB cap, stderr ignored; the tasklist row regex runs only on local OS output. `80a20a8`: `columnEdges` (`parse/processes.js:55-59`) compares the PID/PPID column widths of each candidate row with the listing and folds mismatched rows into the previous command as wrapped arguments (linear regex); `extractEmbeddedJson` (`162-173`) runs only after a strict `JSON.parse` fails, searches for the first bracket and the last matching closer (linear) and returns `undefined` on a failed parse; 1 MB stray-bracket input took 72 ms, 0.5 MB of braces 0.3 ms; no findings beyond `PATH`-resolved binaries (F-18, info). At `f7e8cba`: `stripAnsi` (CSI/OSC, linear), quoted first-token display names (plain string) and the rewritten `extractEmbeddedJson`; new finding F-27 (open, low): repeated unmatched `[` in PowerShell output makes the candidate retry quadratic (20 KB 0.4 s, 160 KB 35 s); suggested fix is to stop after the first unmatched `[` |
 | Logs | `src/collectors/logs.js`, `src/parse/logline.js`, `src/ring.js` | reviewed at `458d226` / `f3f1756` (changed since `027a2df`: vhost-prefixed access lines, comma-fraction timestamps and corrupt `time` fallback in `logline.js`; `missed` flag re-reads files that vanish and reappear even at the same inode). F-14/F-15 fixed at `0ce9be7` (1 MiB per-poll read cap, 64 KB burst tail with dropped-byte count, 64 KiB unterminated-line cap). New regexes are linear and still run only on 4000-char-capped text where applicable; Unicode/parse branches never produce HTML. `f3f1756`: `statusFieldLevel` (`logline.js:97-108`) reads only fixed key names, accepts only a finite number or a 3-digit numeric string in 100–599 (booleans, other strings and out-of-range values are skipped) and maps 5xx → error, 4xx → warn, else info, with an explicit level field still taking precedence; a docker wrapper's non-JSON `log` body is flattened by calling `parseLogLine` on the captured text, and nested wrappers only recurse one inner object per JSON nesting level (18-deep, 4.4 MB in 67 ms; 1 MB adversarial lines 0.6–15 ms; ingest still caps lines at 4000 chars); at `5fcfdf8`: copytruncate guard compares a 64-byte fingerprint ending at the read offset before each poll (at most 128 bytes read per file per poll, a mismatch forces a fresh tail read; the 1 MiB read cap and 64 KiB pending cap are unchanged), and `parseLogfmt` (`logline.js:407-451`) reads leading logfmt fields with a sticky linear regex (1 MB adversarial inputs 10–71 ms); text is still capped at 4000 chars on every path — no new findings |
-| SQLite | `src/collectors/sqlite.js` | reviewed at `a1e9d33` (unchanged since): F-17 fixed — fallback opens through a `file:` URI with `mode=ro` (`readOnlyUri`, `openForInspection`) plus `PRAGMA query_only`, never read-write, and fails closed as `ok:false`; no write-capable fallback remains. F-16 open: synchronous `COUNT(*)` (`186`, up to 60 tables at `217-224`) still runs on the event loop each tick and delays HTTP/SSE while a slow or locked database is counted |
+| SQLite | `src/collectors/sqlite.js` | reviewed at `a1e9d33` (unchanged since): F-17 fixed — fallback opens through a `file:` URI with `mode=ro` (`readOnlyUri`, `openForInspection`) plus `PRAGMA query_only`, never read-write, and fails closed as `ok:false`; no write-capable fallback remains. F-16 open: synchronous `COUNT(*)` (`191`, up to 60 tables at `222-229`) still runs on the event loop each tick and delays HTTP/SSE while a slow or locked database is counted. At `6b71f91` (`3a4921d`): the table filter is `name NOT GLOB 'sqlite_*'` (case-sensitive literal prefix) instead of `NOT LIKE 'sqlite_%'`, so user tables named `SQLiteUsers`/`sqlite3`/`sqliteZ` are listed again while `sqlite_sequence`/`sqlite_stat1` stay hidden; constant statement, names still from `sqlite_master`, still quoted with `quoteIdent`, still read-only — no new finding |
 | System | `src/collectors/system.js`, `src/parse/system.js` | reviewed at `bfc3731` / `407edc7` (unchanged since `bfc3731` except tests): `df -kP` via `execFileSync` with fixed args, 1.5 s timeout, 1 MB cap; stdout retained on a non-zero exit only when there is a numeric status and no signal; non-callable `execFn` falls back to `statfs`; thermal zones matched against `/^thermal_zone\d+$/` and sorted numerically; placeholder/read-only image mounts filtered out of the disk list; no findings beyond the info note on `df` resolved via `PATH` (F-18) |
 | Network | `src/collectors/network.js`, `src/parse/sockets.js` | reviewed at `5ac4dd8` (`90f58b9` + `02f8a2e` + `10438d8` + `407edc7` + `5ac4dd8`): `ss`/`netstat` via `execFileSync` with fixed arg arrays, no shell, 1.5–2 s timeouts, 4 MB cap, stderr ignored, fixed `/proc/net/dev` path; `ss` service names mapped locally to port numbers, state-filtered established rows parsed, rate baseline kept across a failed `/proc/net/dev` read; interface family values mirror `os.networkInterfaces()`, port 0 dropped, expanded `::ffff:127.*` spellings treated as loopback; top remote peers grouped by endpoint and state (`5ac4dd8`); pure parsers clamp ports to 1..65535 and coerce fields to strings/null; timing probes at `011820a` on 4 MB adversarial `ss`/`netstat` lines were 1.1–8.3 ms and 36 ms on `/proc/net/dev`, with the later edits being small comparisons, grouping and regex checks; `cc82303` adds a Linux fallback when both `ss` and `netstat` fail: `collectProcNetSockets` (`network.js:275-293`) reads the fixed `/proc/net/{tcp,tcp6,udp,udp6}` paths read-only (no shell, no HTTP input) and `parseProcNetSockets` (`sockets.js:641-802`) decodes IPv4/IPv6 hex addresses, maps TCP/UDP states from fixed tables, drops malformed rows, reports null process/PID and feeds the same sanitising path (4 MB of rows 275 ms, 4 MB adversarial lines 10–22 ms, linear). New finding F-28 (open, low): `hexToIpv6` emits hex groups with no dotted-quad tail, so IPv4-mapped loopback addresses decode as `::ffff:7f00:x` (for example `::ffff:127.0.0.2` → `::ffff:7f00:2`, `::ffff:127.0.0.53` → `::ffff:7f00:35`), while `isPublicAddr` (`sockets.js:70-88`) only recognises `::ffff:127.*` in dotted form and the single hex spelling `7f00:1`; a mapped loopback listener in 127.0.0.0/8 other than 127.0.0.1 from `tcp6`/`udp6` is therefore marked `public: true` and can raise a spurious `port-open` notice. Display-only false alarm, not an exposure; no tested case misclassified a non-loopback listener as private; suggested fix is to treat mapped parts matching `/^7f[0-9a-f]{2}:[0-9a-f]{1,4}$/` as loopback or emit dotted-quad form. No findings beyond F-28 and `PATH`-resolved binaries (F-18) |
-| Insights | `src/insights.js` | reviewed at `62b6cfb` / `fb77044`: pure, no I/O, bounded loops; titles, details and evidence built from process/database/table/mount/address strings stay plain strings and reach the DOM only through `textContent` and `data-*` values (never HTML). `fb77044` filters null/non-object entries from processes, databases, disks and ports, treats blank, boolean and non-finite numbers as missing rather than 0, derives `sqlite-error` ids from the basename when `name` is empty and trims trailing punctuation from database error text; hostile names/errors such as `<img onerror=1>` or `<script>` stay literal in the returned strings; `32de8ca`/`26851fc`: `cleanText`/`dbLabel`/`diskMount` helpers return trimmed plain strings or fallbacks (finite numbers stringified, symbols dropped), `addrPort` brackets bare IPv6 addresses without double-bracketing, unnamed processes read as "an unknown process" — still pure, no I/O, no HTML, no findings |
+| Insights | `src/insights.js` | reviewed at `62b6cfb` / `fb77044`: pure, no I/O, bounded loops; titles, details and evidence built from process/database/table/mount/address strings stay plain strings and reach the DOM only through `textContent` and `data-*` values (never HTML). `fb77044` filters null/non-object entries from processes, databases, disks and ports, treats blank, boolean and non-finite numbers as missing rather than 0, derives `sqlite-error` ids from the basename when `name` is empty and trims trailing punctuation from database error text; hostile names/errors such as `<img onerror=1>` or `<script>` stay literal in the returned strings; `32de8ca`/`26851fc`: `cleanText`/`dbLabel`/`diskMount` helpers return trimmed plain strings or fallbacks (finite numbers stringified, symbols dropped), `addrPort` brackets bare IPv6 addresses without double-bracketing, unnamed processes read as "an unknown process" — still pure, no I/O, no HTML, no findings. At `6b71f91` (`8d64d41`): `load-high` evidence prints "not reported" for a missing 5m/15m average (`finiteNum`), `port-open` skips ports that are not whole numbers in 1..65535 and lists identical listener evidence lines once (`Set`) — pure string formatting, plain strings, no I/O, no HTML, no findings |
 | Demo | `src/demo.js` | reviewed at `1c93c9e` / `011820a` (unchanged since): no `require` calls, zero filesystem/process/socket/database/env access, seeded PRNG plus a base clock; no findings |
 | UI shell | `src/ui/index.html`, `src/ui/icon.svg` | reviewed at `8d8c6a9` / `0185628`: one local stylesheet (`index.html:12`), one deferred local script (`13`), `meta name="referrer" content="no-referrer"` (`8`), inline SVG only (no `<script>` or external references in the icon), no `<style>`, `style=` attributes, `on*` handlers, `javascript:`/`data:` URLs, `<iframe>`/`<object>`/`<embed>` or external assets; only external URL is the navigational GitHub link with `rel="noopener noreferrer"` (`335`); later edits were ARIA roles, a scroll hint, icon sizing, and at `8ff4de8` `sr-only` label spans around the observation count plus `enterkeyhint="search"` on the search input (no script, style, handler or external reference added); `55e258b` adds one static `aria-hidden` scroll-hint paragraph with a CSS arrow (`index.html:236`), no script, style, handler or external reference |
 | UI dynamic | `src/ui/app.js`, `src/ui/app.css` | `app.js` reviewed at `460c5ed` / `78f5512`: pause now snapshots the visible log buffer (`frozenBuf`), new-line counter is capped at 1500, About renders from the first snapshot; still all server strings via `textContent`/`createElement`, no `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`createContextualFragment`/`DOMParser`, no `eval`/`new Function`, no dynamic `href`/`src`, `setAttribute` only `aria-*`/`aria-current`/`aria-pressed`/`aria-hidden`, `style.width` receives a computed percentage and About sets a zero margin, no `localStorage`/`sessionStorage`/`document.cookie`/`window.open`, `EventSource("/api/stream")` carries no token, `JSON.parse` in try/catch, routing reads `location.hash` only to pick a view — no findings. `app.css` reviewed at `a00a719` / `0185628` / `1674754` (now 3112 lines): only `@media` and `@keyframes` at-rules, no `url()`, `@import`, `@font-face`, `expression()`, `behavior:`, `javascript:` or external origin; `content:` values are static labels, arrows and a check mark (`"\2192"`, `"\2713"`) — no findings. `app.js` and `app.css` were unchanged at `a29e9c4` and through `f3f1756`; `f41d8ea` only refreshed the demo PNG captures under `docs/screenshots/`. At `8a95fde` `app.js` is still unchanged: the re-grep again shows zero matches for `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`createContextualFragment`/`DOMParser`/`eval(`/`new Function`/`srcdoc`/`postMessage`/`javascript:`/`localStorage`/`sessionStorage`/`document.cookie`/`window.open`, with `setAttribute` only at lines 390/1155/1340 for `aria-*`; `app.css` at `ff79c18` adds only layout rules and static `content:` strings ("Buffered totals", empty strings) — no `url(`, `@import`, `@font-face`, `expression(`, `behavior:` or external origin. `build.mjs --check` passes at `8a95fde` (16 modules, bundle and `mothlight.js` in sync) |
