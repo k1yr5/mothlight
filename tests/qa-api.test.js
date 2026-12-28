@@ -750,6 +750,15 @@ test('SSE cadence: --demo --interval 500 emits a snapshot per tick (~500ms), ind
     assert.ok(snaps.length >= 6, `expected a snapshot roughly every 500ms: ${detail}`);
     const maxGap = Math.max(...gaps);
     assert.ok(maxGap <= 1200, `no snapshot gap above 1200ms at interval 500: ${detail}`);
+    // Demo mode must also stream fresh log lines every tick (2–6 per tick, SPEC §7), not just the initial backlog.
+    const { events } = parseSse(r.body);
+    const tickLogs = events
+      .filter((e) => e.event === 'logs')
+      .map((e) => JSON.parse(e.dataLines[0]))
+      .filter((p) => p && !p.initial);
+    const batchSizes = tickLogs.map((p) => (p.lines || []).length);
+    assert.ok(tickLogs.length >= 5, `expected a logs batch roughly every 500ms, got ${tickLogs.length} in ${windowMs}ms`);
+    assert.ok(batchSizes.every((n) => n >= 2 && n <= 6), `each tick carries 2–6 new demo log lines, got ${JSON.stringify(batchSizes)}`);
     const snap = await (await get(srv.base, '/api/snapshot')).json();
     assertSnapshot(snap, { mode: 'demo', strict: true });
     assert.ok(!snap.errors.some((e) => /missing bundled module|Cannot read/.test(e.message)), `demo tick must not fall back to host collectors: ${JSON.stringify(snap.errors)}`);
