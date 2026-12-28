@@ -1570,3 +1570,29 @@ test('parseSs: expanded/zero-padded IPv6 listeners classify public correctly', (
   assert.equal(res[1].addr, '[0000:0000:0000:0000:0000:0000:0000:0000]');
   assert.equal(res[3].addr, '[::0:1]');
 });
+
+test('splitAddrPort + parseNetstat: unbracketed IPv6 zone ids with a port', () => {
+  assert.deepEqual(splitAddrPort('fe80::1%eth0:8080'), { addr: 'fe80::1', port: 8080 });
+  assert.deepEqual(splitAddrPort('fe80::1%eth0:https'), { addr: 'fe80::1', port: 443 });
+  assert.deepEqual(splitAddrPort('fe80::1%eth0:*'), { addr: 'fe80::1', port: null });
+  assert.deepEqual(splitAddrPort('fe80::1%eth0'), { addr: 'fe80::1', port: null });
+  // malformed head still does not throw; port stays null
+  assert.deepEqual(splitAddrPort('fe80::1%:8080'), { addr: 'fe80::1', port: null });
+
+  const text = [
+    'Active Internet connections (servers and established)',
+    'Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name',
+    'tcp6       0      0 fe80::1%eth0:8080      :::*                    LISTEN      42/node',
+    'tcp6       0      0 fe80::2%eth0:443       fe80::9%eth0:51234      ESTABLISHED 43/nginx',
+    '',
+  ].join('\n');
+  const { ports, connections } = parseNetstat(text, { platform: 'linux' });
+  assert.deepEqual(ports, [
+    { proto: 'tcp', family: 'ipv6', addr: '[fe80::1]', port: 8080, public: true, process: 'node', pid: 42 },
+  ]);
+  assert.equal(connections.tcp, 2);
+  assert.equal(connections.established, 1);
+  assert.deepEqual(connections.top, [
+    { remoteAddr: 'fe80::9', remotePort: 51234, state: 'ESTABLISHED', count: 1 },
+  ]);
+});

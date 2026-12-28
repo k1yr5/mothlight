@@ -4953,14 +4953,14 @@ function splitAddrPort(str) {
       host = s.slice(0, first);
       portStr = s.slice(first + 1);
     } else {
-      // Several colons: either "bare v6:port" (netstat ":::80", "::1:631") or
-      // a bare IPv6 address. Treat the tail as a port only when the head is a
-      // plausible IPv6 prefix containing "::" and the tail is numeric, "*", or
-      // a known service name.
+      // Several colons: either "bare v6:port" (netstat ":::80", "::1:631",
+      // "fe80::1%eth0:8080") or a bare IPv6 address. Treat the tail as a port
+      // only when the head is a plausible IPv6 prefix containing "::" and the
+      // tail is numeric, "*", or a known service name.
       const tail = s.slice(last + 1);
       const head = s.slice(0, last);
       const tailOk = /^\d+$/.test(tail) || tail === '*' || isServiceName(tail);
-      if (tailOk && head.includes('::') && /^[0-9a-fA-F:.*]+$/.test(head)) {
+      if (tailOk && head.includes('::') && /^[0-9a-fA-F:.]+(?:%[^%:\s]+)?$/.test(head)) {
         host = head;
         portStr = tail;
       } else {
