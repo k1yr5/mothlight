@@ -1085,3 +1085,107 @@ test("large interval (600 ticks at 60 s): uptime, log spacing and insight rules 
   assert.equal(insightCounts.note, 600 * 3, "three note insights fire on every tick");
   assert.ok(insightCounts.warn > 0 && insightCounts.notice > 0 && insightCounts.note > 0, "all three severities occur over the run");
 });
+
+test("runtime integration: createMothlight in demo mode keeps every component on the same tick", async () => {
+  const { createMothlight } = require("../src/server.js");
+  const intervalMs = 2000;
+  const rt = createMothlight({ demo: true, intervalMs, history: 40, port: 0, host: "127.0.0.1" });
+  // Directly driven demo with the same options: the runtime must report exactly these
+  // tick-keyed values, so any change in how the runtime orders or repeats collect() calls
+  // shows up here as a cross-component tick mismatch.
+  const ref = createDemo({ intervalMs });
+  try {
+    let prevTotal = 0;
+    let prevNginxError = 0;
+    let prevIds = 0;
+    const lastAtBySource = {};
+    for (let t = 0; t < 14; t++) {
+      const snap = await rt.tickNow();
+      const expected = collectSnapshot(ref);
+      const { system, network, processes, logs, meta } = snap;
+      const dbs = snap.dbs;
+
+      assert.equal(meta.mode, "demo", "runtime reports demo mode at tick " + t);
+      assert.equal(meta.hostname, "kestrel-vps");
+      assert.equal(meta.platform, "linux");
+      assert.deepEqual(snap.errors, [], "no component errors at tick " + t);
+
+      // Every component lines up with tick t of an independently driven demo.
+      assert.equal(system.uptimeSec, 86400 * 9 + t * 2, "runtime system is on tick " + t);
+      assert.deepEqual(system.cpu, expected.system.cpu, "runtime CPU matches tick " + t);
+      assert.deepEqual(system.disks, expected.system.disks, "runtime disks match tick " + t);
+      assert.deepEqual(network, expected.network, "runtime network matches tick " + t);
+      assert.deepEqual(processes, expected.processes, "runtime processes match tick " + t);
+      assert.deepEqual(dbs, expected.sqlite.dbs, "runtime sqlite matches tick " + t);
+      assert.equal(dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352 + t, "sqlite shares the runtime tick " + t);
+      if (t >= 9 && t <= 11) assert.equal(processes[0].cpuPct, 96, "node spike reaches the runtime at tick " + t);
+
+      // Log counters in the snapshot advance by the same batch sizes as the demo's lines.
+      assert.deepEqual(logs.sources.map((s) => s.id), ["nginx-access", "nginx-error", "app"]);
+      const total = logs.sources.reduce((sum, s) => sum + s.lineCount, 0);
+      const batch = expected.logs.newLines.length;
+      assert.equal(total, prevTotal + batch, "runtime log counters advance by the batch size at tick " + t);
+      if (t === 0) assert.equal(total, 40, "first runtime snapshot carries the 40-line backlog");
+      else assert.ok(batch >= 2 && batch <= 6, "runtime tick " + t + " adds 2-6 lines");
+      const nginxError = logs.sources.find((s) => s.id === "nginx-error").errorCount;
+      const burstAdds = expected.logs.newLines.filter((l) => l.source === "nginx-error").length;
+      assert.equal(nginxError, prevNginxError + burstAdds, "nginx-error counter advances only on burst ticks (" + t + ")");
+      if (BURST_TICKS.has(t)) assert.equal(burstAdds, 2, "burst tick " + t + " adds two upstream errors");
+      else if (t > 0) assert.equal(burstAdds, 0, "non-burst tick " + t + " adds no upstream errors");
+      for (const line of expected.logs.newLines) assert.ok(line.id > prevIds, "demo ids increase");
+      prevIds += batch;
+      assert.equal(prevIds, total);
+      for (const s of logs.sources) {
+        const fresh = expected.logs.newLines.some((l) => l.source === s.id);
+        assert.ok(isIso(s.lastAt), "source lastAt is ISO (" + s.id + ")");
+        assert.ok(s.lineCount > 0);
+        if (t === 0) {
+          assert.ok(Date.parse(s.lastAt) < Date.parse(meta.startedAt), "backlog lastAt sits before the run started (" + s.id + ")");
+        } else if (fresh) {
+          assert.ok(Date.parse(s.lastAt) > Date.parse(lastAtBySource[s.id]), "lastAt moves forward when lines arrive (" + s.id + " at tick " + t + ")");
+        } else {
+          assert.equal(s.lastAt, lastAtBySource[s.id], "lastAt stays put when no lines arrive (" + s.id + " at tick " + t + ")");
+        }
+        lastAtBySource[s.id] = s.lastAt;
+      }
+      prevTotal = total;
+      prevNginxError = nginxError;
+
+      // History grows one sample per runtime tick; insights stay in their demo shape.
+      assert.equal(snap.history.cpu.length, t + 1, "history has one CPU sample per tick");
+      assert.equal(snap.history.rxBps.length, t + 1);
+      assert.equal(snap.history.cpu[t], Math.round(system.cpu.usagePct * 10) / 10);
+      const ids = snap.insights.map((i) => i.id);
+      for (const want of ["disk-high", "sqlite-wal", "sqlite-big", "port-open-22", "port-open-5432", "port-open-80", "port-open-443"]) {
+        assert.ok(ids.includes(want), want + " present in the runtime snapshot at tick " + t);
+      }
+      assert.ok(!ids.includes("all-clear"), "demo runtime is never all-clear");
+      assert.ok(ids.includes("log-errors"), "log-errors present at the default 2 s interval (tick " + t + ")");
+
+      // rt.snapshot() returns the same tick as a detached copy.
+      const copy = rt.snapshot();
+      assert.deepEqual(copy, JSON.parse(JSON.stringify(snap)), "snapshot() mirrors the last tick");
+    }
+  } finally {
+    await rt.stop();
+  }
+});
+
+test("runtime integration: a fresh runtime without ticks still reports the demo host identity", async () => {
+  const { createMothlight } = require("../src/server.js");
+  const rt = createMothlight({ demo: true, intervalMs: 2000, history: 30, port: 0, host: "127.0.0.1" });
+  try {
+    const before = rt.snapshot();
+    assert.equal(before.meta.mode, "demo");
+    assert.equal(before.meta.hostname, "kestrel-vps");
+    assert.equal(before.meta.platform, "linux");
+    assert.deepEqual(before.errors, []);
+    // The first tick after construction is still tick 0 for the demo clock.
+    const first = await rt.tickNow();
+    assert.equal(first.system.uptimeSec, 86400 * 9, "first runtime tick is tick 0");
+    assert.equal(first.dbs.find((d) => d.name === "shop.sqlite").pageCount, 52352, "sqlite starts at tick 0");
+    assert.equal(first.logs.sources.reduce((sum, s) => sum + s.lineCount, 0), 40, "first tick is the backlog");
+  } finally {
+    await rt.stop();
+  }
+});

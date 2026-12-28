@@ -146,5 +146,12 @@ two instances with the same options are still identical at tick 600. A 600-tick 
 observation rules over time: no all-clear, `disk-high` a notice through tick 255 and a warn
 from tick 256, `cpu-high` only on ticks 9–11, `log-errors` following the 5-minute error
 window, exact insight counts per severity, and CPU, processes and log content that depend on
-the tick index rather than the interval. A 60-tick run takes only a few milliseconds, and the
-long runs finish in well under a second.
+the tick index rather than the interval. Two runtime integration checks drive `createMothlight`
+from `src/server.js` in demo mode through `tickNow()` without timers or sockets: the first
+confirms that a freshly built runtime reports `kestrel-vps` and that its first tick is tick 0
+with the 40-line backlog, and the second runs 14 ticks and asserts that the runtime's
+`system`, `network`, `processes`, `logs`, `dbs`, history and insights match an independently
+driven demo tick for tick — CPU, disks, interfaces, ports, processes and database values are
+identical, log counters advance by the batch size, `nginx-error` only moves on burst ticks,
+`lastAt` moves only for sources that received lines, and `snapshot()` mirrors the last tick.
+A 60-tick run takes only a few milliseconds, and the long runs finish in well under a second.
