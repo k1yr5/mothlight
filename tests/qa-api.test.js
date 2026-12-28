@@ -1320,12 +1320,10 @@ test('--cookie-secure / MOTHLIGHT_COOKIE_SECURE adds Secure to the token cookie 
 });
 
 // Regression: SPEC §8 says unknown /api/* routes return 404 { error }. Observed at 1a65b75:
-// `POST /api/nope` (and any non-GET method on an unknown /api/* path) returns 405 Method Not
-// Allowed because the router marks every /api/* path as "known". tests/server.test.js currently
-// locks the 405 behavior, so either the router should return 404 for unknown API paths or SPEC
-// should document 405 for non-GET requests on any /api/* path. Unskip once one side changes.
-const SKIP_UNKNOWN_API_METHOD =
-  SKIP_BUNDLE || 'TODO: non-GET on unknown /api/* returns 405 (tests/server.test.js locks it); SPEC §8 says unknown /api/* is 404';
+// `POST /api/nope` (and any non-GET method on an unknown /api/* path) returned 405 Method Not
+// Allowed because the router marked every /api/* path as "known". The router now answers 404 JSON
+// for unknown API paths on every method (only real routes return 405 + Allow: GET, HEAD).
+const SKIP_UNKNOWN_API_METHOD = SKIP_BUNDLE;
 test('non-GET requests to an unknown /api/* path return 404 JSON, not 405', { skip: SKIP_UNKNOWN_API_METHOD }, async () => {
   const srv = await startServer(['--demo', '--no-open', '--port', '0']);
   try {

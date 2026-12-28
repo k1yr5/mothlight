@@ -821,13 +821,33 @@ test("GET /api/logs limit edge cases: non-numeric → 400 JSON, zero/negative cl
 
 test("non-GET methods on known routes return 405 JSON with Allow: GET, HEAD; unknown paths stay 404 text/plain", BASE, async () => {
   await withServer({}, async ({ base }) => {
-    const known = ["/", "/assets/app.css", "/assets/app.js", "/assets/icon.svg", "/api/healthz", "/api/snapshot", "/api/logs", "/api/insights", "/api/stream", "/api/nope"];
+    const known = ["/", "/assets/app.css", "/assets/app.js", "/assets/icon.svg", "/api/healthz", "/api/snapshot", "/api/logs", "/api/insights", "/api/stream"];
     for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
       for (const path of known) {
         const r = await rawRequest(base + path, { method });
         assert.equal(r.status, 405, `${method} ${path}: status 405`);
         assert.match(r.headers["content-type"], /^application\/json/, `${method} ${path}: JSON content-type`);
         assert.equal(r.headers.allow, "GET, HEAD", `${method} ${path}: Allow header`);
+        assert.equal(r.headers["cache-control"], "no-store", `${method} ${path}: cache-control`);
+        let body = null;
+        assert.doesNotThrow(() => {
+          body = JSON.parse(r.text);
+        }, `${method} ${path}: body is JSON`);
+        assert.ok(body && typeof body.error === "string" && body.error.length > 0, `${method} ${path}: { error }`);
+        for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+          assert.equal(r.headers[name], value, `${method} ${path}: ${name} header`);
+        }
+        assert.equal(r.headers["access-control-allow-origin"], undefined, `${method} ${path}: no CORS header`);
+      }
+    }
+
+    // Unknown /api/* paths are 404 JSON ({ error }, no Allow header) whatever the method (SPEC §8).
+    for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      for (const path of ["/api/nope", "/api/", "/api/snapshot/extra", "/api/v1/healthz"]) {
+        const r = await rawRequest(base + path, { method });
+        assert.equal(r.status, 404, `${method} ${path}: status 404`);
+        assert.match(r.headers["content-type"], /^application\/json/, `${method} ${path}: JSON content-type`);
+        assert.equal(r.headers.allow, undefined, `${method} ${path}: no Allow header for a missing route`);
         assert.equal(r.headers["cache-control"], "no-store", `${method} ${path}: cache-control`);
         let body = null;
         assert.doesNotThrow(() => {
@@ -1603,7 +1623,7 @@ test("runtime: binding a port already in use rejects with EADDRINUSE, leaves the
 test("token mode: auth runs before method checks (401 without a token, 405 with one), and ?token= on /api/stream opens SSE via the cookie", DEMO, async () => {
   await withServer({ token: SECRET }, async ({ base }) => {
     for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
-      for (const path of ["/api/snapshot", "/api/logs", "/api/stream", "/api/nope"]) {
+      for (const path of ["/api/snapshot", "/api/logs", "/api/stream"]) {
         const bare = await rawRequest(base + path, { method });
         assert.equal(bare.status, 401, `${method} ${path} without a token: 401 before any method check`);
         assert.match(bare.headers["content-type"], /^application\/json/, `${method} ${path}: 401 is JSON`);
@@ -1628,6 +1648,25 @@ test("token mode: auth runs before method checks (401 without a token, 405 with 
         for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
           assert.equal(authed.headers[name], value, `${method} ${path}: 405 ${name} header`);
         }
+      }
+
+      // Unknown API paths authenticate first (401), then answer 404 JSON without Allow once authed.
+      const bareNope = await rawRequest(base + "/api/nope", { method });
+      assert.equal(bareNope.status, 401, `${method} /api/nope without a token: 401 before routing`);
+      assert.deepEqual(JSON.parse(bareNope.text), { error: "A token is required." });
+      assert.equal(bareNope.headers.allow, undefined, `${method} /api/nope 401 carries no Allow header`);
+      const wrongNope = await rawRequest(base + "/api/nope", { method, headers: { "X-Mothlight-Token": "wrong" } });
+      assert.equal(wrongNope.status, 401, `${method} /api/nope with a wrong token: 401`);
+      const authedNope = await rawRequest(base + "/api/nope", { method, headers: { "X-Mothlight-Token": SECRET } });
+      assert.equal(authedNope.status, 404, `${method} /api/nope with a token: 404 for a missing route`);
+      assert.match(authedNope.headers["content-type"], /^application\/json/, `${method} /api/nope: 404 is JSON`);
+      assert.equal(authedNope.headers.allow, undefined, `${method} /api/nope: 404 carries no Allow header`);
+      assert.equal(authedNope.headers["cache-control"], "no-store", `${method} /api/nope: cache-control`);
+      const nopeBody = JSON.parse(authedNope.text);
+      assert.ok(nopeBody && typeof nopeBody.error === "string" && nopeBody.error.length > 0, `${method} /api/nope: 404 JSON carries { error }`);
+      assert.equal(authedNope.headers["access-control-allow-origin"], undefined, `${method} /api/nope: no CORS header`);
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+        assert.equal(authedNope.headers[name], value, `${method} /api/nope: 404 ${name} header`);
       }
 
       // The browser shell is gated too: without a token a non-GET gets the 401 token page,

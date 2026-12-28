@@ -6604,7 +6604,9 @@ function createMothlight(config = {}) {
     }
 
     const allowed = method === "GET" || method === "HEAD";
-    const known = pathname === "/" || pathname === "/index.html" || isApi || Object.prototype.hasOwnProperty.call(ASSETS, pathname) || pathname === "/favicon.ico";
+    const knownApi = pathname === "/api/healthz" || pathname === "/api/snapshot" || pathname === "/api/insights" || pathname === "/api/logs" || pathname === "/api/stream";
+    // Only real routes answer 405 for other methods; unknown /api/* paths are 404 JSON whatever the method (SPEC §8).
+    const known = pathname === "/" || pathname === "/index.html" || knownApi || Object.prototype.hasOwnProperty.call(ASSETS, pathname) || pathname === "/favicon.ico";
     if (!allowed && known) {
       return sendJson(res, 405, { error: "Method not allowed." }, { Allow: "GET, HEAD" });
     }
