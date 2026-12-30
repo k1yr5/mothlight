@@ -246,10 +246,10 @@ jobs:
           # The runtime image carries the single-file bundle and its paperwork, nothing else.
           docker run --rm --entrypoint sh mothlight:ci -c 'ls -A1 /app | sort' >app-files.txt
           cat app-files.txt
-          test "$(cat app-files.txt)" = "$(printf 'LICENSE\nREADME.md\nmothlight.js\npackage.json')"
+          test "$(cat app-files.txt)" = "$(printf 'LICENSE\nNunito-OFL.txt\nREADME.md\nmothlight.js\npackage.json')"
           # No node_modules and no npm install artifacts; /app stays read-only for the node user.
           docker run --rm --entrypoint sh mothlight:ci -c 'test ! -e /app/node_modules && test ! -e /app/package-lock.json && test ! -w /app'
-          echo "image: /app holds only LICENSE, README.md, mothlight.js and package.json (no node_modules, read-only for node)"
+          echo "image: /app holds only LICENSE, Nunito-OFL.txt, README.md, mothlight.js and package.json (no node_modules, read-only for node)"
 
       - name: Run with a token from a read-only root filesystem
         shell: bash
