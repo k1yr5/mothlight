@@ -1,19 +1,19 @@
 ﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="ml-icon-title">
   <title id="ml-icon-title">mothlight</title>
-  <g fill="none" stroke="#F2B13C" stroke-width="4.6" stroke-linecap="round">
+  <g fill="none" stroke="#F5C77E" stroke-width="4.6" stroke-linecap="round">
     <path d="M38.2 40h4M24.5 53.4v4M6.8 40h4M24.5 26.6v-4M37 52.5l2.9 2.9M12 52.5l-2.9 2.9M12 27.5l-2.9-2.9"/>
   </g>
-  <circle cx="24.5" cy="40" r="10" fill="#F2B13C"/>
+  <circle cx="24.5" cy="40" r="10" fill="#F5C77E"/>
   <g transform="translate(41.6 18.6) rotate(16)">
-    <g fill="#0E1116" stroke="#0E1116" stroke-width="2" stroke-linejoin="round">
+    <g fill="#22262F" stroke="#22262F" stroke-width="2" stroke-linejoin="round">
       <path d="M-1.5 2.2-18-6-10 10.5Z"/>
       <path d="M1.5 2.2 18-6 10 10.5Z"/>
       <rect x="-3.2" y="-5.8" width="6.4" height="12.8" rx="3.2"/>
       <circle cx="0" cy="-8.6" r="4.7"/>
     </g>
-    <path d="M-3.8 2.1-15.6-4.1-10 8.4Z" fill="#ECE6DA"/>
-    <path d="M3.8 2.1 15.6-4.1 10 8.4Z" fill="#ECE6DA"/>
-    <rect x="-2" y="-4.6" width="4" height="10.4" rx="2" fill="#F2B13C"/>
-    <circle cx="0" cy="-8.6" r="3.2" fill="#F2B13C"/>
+    <path d="M-3.8 2.1-15.6-4.1-10 8.4Z" fill="#F3EEE6"/>
+    <path d="M3.8 2.1 15.6-4.1 10 8.4Z" fill="#F3EEE6"/>
+    <rect x="-2" y="-4.6" width="4" height="10.4" rx="2" fill="#F5C77E"/>
+    <circle cx="0" cy="-8.6" r="3.2" fill="#F5C77E"/>
   </g>
 </svg>

@@ -357,6 +357,7 @@ test("GET / serves the HTML shell and /assets/* return 200 with the right conten
       ["/assets/app.css", /^text\/css; charset=utf-8$/],
       ["/assets/app.js", /^(text|application)\/javascript; charset=utf-8$/],
       ["/assets/icon.svg", /^image\/svg\+xml(; charset=utf-8)?$/],
+      ["/assets/nunito.woff2", /^font\/woff2$/],
     ];
     for (const [path, contentType] of assets) {
       const r = await httpGet(base + path);
@@ -365,6 +366,7 @@ test("GET / serves the HTML shell and /assets/* return 200 with the right conten
       assert.equal(r.headers.get("cache-control"), "no-cache", `${path} cache-control`);
       assert.equal(typeof r.text, "string", `${path} body is text`);
       if (path === "/assets/icon.svg") assert.match(r.text, /<svg[\s>]/i, "icon is an SVG document");
+      if (path === "/assets/nunito.woff2") assert.ok(r.text.startsWith("wOF2"), "font is a real WOFF2 file");
       assertSecurityHeaders(r.headers, path);
       assertNoCors(r.headers, path);
     }

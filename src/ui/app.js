@@ -9,7 +9,7 @@
   var VIEWS = ["pulse", "logs", "network", "processes", "databases", "about"];
   var LEVELS = ["error", "warn", "info", "debug", "plain"];
   var DASH = "\u2014";
-  var COLORS = { amber: "#F2B13C", moss: "#84BE8F", coral: "#E2725B", sky: "#7FB3D5" };
+  var COLORS = { amber: "#F5C77E", moss: "#A9D3B0", coral: "#F3AB9B", sky: "#A3CAE6" };
   var NET_PORT_COLS = ["Address", "Proto", "Access", "Process", "PID"];
   var PROC_COLS = ["PID", "Name", "User", "CPU %", "Memory %", "RSS", "Elapsed", "Command"];
   var CLI_EXAMPLES = [
@@ -251,7 +251,7 @@
     var h = String(hex || COLORS.amber).replace("#", "");
     if (h.length === 3) h = h.charAt(0) + h.charAt(0) + h.charAt(1) + h.charAt(1) + h.charAt(2) + h.charAt(2);
     var n = parseInt(h, 16);
-    if (isNaN(n)) return "rgba(242, 177, 60, " + alpha + ")";
+    if (isNaN(n)) return "rgba(245, 199, 126, " + alpha + ")";
     return "rgba(" + ((n >> 16) & 255) + ", " + ((n >> 8) & 255) + ", " + (n & 255) + ", " + alpha + ")";
   }
   function drawSpark(canvas, values, color) {
@@ -290,25 +290,29 @@
     var yAt = function (v) {
       return padTop + (1 - (v - min) / (max - min)) * innerH;
     };
+    // Horizontal control points round the line without ever overshooting a sample.
+    var curve = function () {
+      for (var i = 1; i < data.length; i++) {
+        var mid = (xAt(i - 1) + xAt(i)) / 2;
+        ctx.bezierCurveTo(mid, yAt(data[i - 1]), mid, yAt(data[i]), xAt(i), yAt(data[i]));
+      }
+    };
     var fill = ctx.createLinearGradient(0, 0, 0, h);
     fill.addColorStop(0, rgba(color, 0.28));
     fill.addColorStop(1, rgba(color, 0.02));
     ctx.beginPath();
     ctx.moveTo(0, h);
-    for (var a = 0; a < data.length; a++) ctx.lineTo(xAt(a), yAt(data[a]));
+    ctx.lineTo(0, yAt(data[0]));
+    curve();
     ctx.lineTo(w, h);
     ctx.closePath();
     ctx.fillStyle = fill;
     ctx.fill();
     ctx.beginPath();
-    for (var b = 0; b < data.length; b++) {
-      var px = xAt(b);
-      var py = yAt(data[b]);
-      if (b === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
+    ctx.moveTo(0, yAt(data[0]));
+    curve();
     ctx.strokeStyle = color || COLORS.amber;
-    ctx.lineWidth = 1.75;
+    ctx.lineWidth = 2.5;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     ctx.stroke();

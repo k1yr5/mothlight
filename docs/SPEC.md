@@ -251,7 +251,7 @@ factory returning `{ collect(prevData) }`. Parsers live in `src/parse/*.js` as p
 ## 8. HTTP API (`src/server.js`)
 
 - `GET /` → 200 `text/html; charset=utf-8` from `ui.bundle.html`; CSP and headers below.
-- `GET /assets/app.css`, `GET /assets/app.js`, `GET /assets/icon.svg` → from bundle; `Cache-Control: no-cache`.
+- `GET /assets/app.css`, `GET /assets/app.js`, `GET /assets/icon.svg`, `GET /assets/nunito.woff2` → from bundle; `Cache-Control: no-cache`.
 - `GET /api/healthz` → `{ ok: true, name: "mothlight", version }`.
 - `GET /api/snapshot` → snapshot JSON.
 - `GET /api/insights` → `{ insights: [...] }`.
@@ -286,20 +286,19 @@ factory returning `{ collect(prevData) }`. Parsers live in `src/parse/*.js` as p
 
 ## 9. Visual language (web-shell, web-css, web-app, visual roles)
 
-- "Night watch": deep ink background `#0E1116`, surface `#151A21`, raised `#1B222B`, hairline
-  `#232B36`, text `#ECE6DA`, muted `#98A1AE`, faint `#677180`; lamplight amber `#F2B13C` (brand,
-  active nav, live dot), moss `#84BE8F` (ok/info), coral `#E2725B` (errors/warn), sky `#7FB3D5`
-  (warn icon/links) — no purple, no neon glow, no gradients except a faint radial warmth behind
-  the brand mark.
-- Type: display serif stack `"Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif`
-  for big numbers, view titles, brand word; body `ui-sans-serif, system-ui, "Segoe UI", Roboto,
-  Arial, sans-serif`; mono `ui-monospace, "Cascadia Mono", Consolas, "SF Mono", monospace` for
-  logs, hashes, paths. Tabular numerals for all counters.
-- Feels like a calm night-duty logbook: generous spacing, hairline rules, small-caps labels,
-  one clear focal tile per view, restrained motion (the live dot breathes; values update without
-  flashing). No emoji; inline SVG icons only; no external resources of any kind.
-- Layout: desktop ≥ 1024 px sidebar rail (220 px) + main; 720–1023 px compact rail (icons or
-  short labels); < 720 px top bar + bottom tab bar (5 primary tabs: Pulse, Logs, Network,
+- "Soft dusk": tone steps `#22262F` (page), `#2B303B` (panel), `#343A47` (well), `#3E4553` (lift);
+  text `#F3EEE6`, muted `#B5BCC9`; pastel signals amber `#F5C77E` (brand, active nav, live dot,
+  warn log lines), moss `#A9D3B0` (ok/info), coral `#F3AB9B` (errors, warnings, public ports), sky
+  `#A3CAE6` (notices, links). Surfaces are separated by tone, not by borders or hairlines, and
+  radii step down with nesting (30 → 20 → 16 px).
+- Type: Nunito (variable, SIL OFL 1.1, bundled and served as `/assets/nunito.woff2`) for
+  everything except logs, addresses, paths and commands, which use the system mono stack.
+  Tabular numerals for all counters. Sentence case, no all-caps labels.
+- The lamp on Pulse is the one decorative element and doubles as a status light: the moth circles
+  while something wants a look, settles when all is calm, and the lamp dims when the connection
+  drops. Pausing holds the moth still. No emoji; inline SVG only; no external resources.
+- Layout: desktop ≥ 1024 px floating sidebar (216 px) + main; 720–1023 px compact rail (icons or
+  short labels); < 720 px top bar + floating bottom tab bar (5 primary tabs: Pulse, Logs, Network,
   Processes, Databases; About reachable from header). Works at 360 px wide.
 - Accessibility: landmarks (`nav`, `main`, `header`), `aria-current="page"` on active nav,
   visible `:focus-visible` rings (amber), contrast ≥ 4.5:1, `aria-live="polite"` status region

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#0E1116">
+  <meta name="theme-color" content="#22262F">
   <meta name="referrer" content="no-referrer">
   <meta name="description" content="Hold a light up to your server: live logs, ports, processes and SQLite files in one calm page.">
   <title>mothlight — hold a light up to your server</title>
@@ -103,6 +103,28 @@
         </header>
 
         <div class="headline-block">
+          <svg class="lamp" viewBox="0 0 620 620" width="620" height="620" aria-hidden="true" focusable="false">
+            <defs>
+              <radialGradient id="lamp-glow">
+                <stop offset="0" stop-color="#F5C77E" stop-opacity="0.5"/>
+                <stop offset="0.28" stop-color="#F5C77E" stop-opacity="0.24"/>
+                <stop offset="0.6" stop-color="#F5C77E" stop-opacity="0.07"/>
+                <stop offset="1" stop-color="#F5C77E" stop-opacity="0"/>
+              </radialGradient>
+            </defs>
+            <g class="lamp-light">
+              <circle cx="310" cy="310" r="300" fill="url(#lamp-glow)"/>
+              <circle class="lamp-bulb" cx="310" cy="310" r="33"/>
+            </g>
+            <g class="moth-orbit">
+              <g transform="translate(310 236) rotate(82) scale(0.82)">
+                <path class="moth-feeler" d="M-3-15c-2-9-8-13-14-14M3-15c2-9 8-13 14-14"/>
+                <g class="moth-half"><path class="moth-wing-low" d="M2 2c14 0 25 8 23 19-2 10-16 10-21 1C2 17 1 9 2 2Z"/><path class="moth-wing" d="M2-9C14-25 40-30 45-18 49-7 30 9 2 6Z"/><circle class="moth-spot" cx="29" cy="-13" r="4.5"/></g>
+                <g transform="scale(-1 1)"><g class="moth-half"><path class="moth-wing-low" d="M2 2c14 0 25 8 23 19-2 10-16 10-21 1C2 17 1 9 2 2Z"/><path class="moth-wing" d="M2-9C14-25 40-30 45-18 49-7 30 9 2 6Z"/><circle class="moth-spot" cx="29" cy="-13" r="4.5"/></g></g>
+                <rect class="moth-body" x="-5" y="-17" width="10" height="36" rx="5"/>
+              </g>
+            </g>
+          </svg>
           <p id="headline" class="headline">Hold a light up to your server.</p>
           <p id="headline-sub" class="headline-sub">Waiting for the first snapshot from this host.</p>
         </div>
@@ -233,7 +255,7 @@
               <p class="card-note">Sockets waiting for connections</p>
             </header>
             <div id="net-ports" class="data-slot" role="region" aria-labelledby="net-ports-title" tabindex="0"><p class="placeholder">Waiting for data…</p></div>
-            <p class="table-hint table-hint-net" aria-hidden="true">Scroll sideways to see process and PID <span class="table-hint-arrow">→</span></p>
+            <p class="table-hint table-hint-net" aria-hidden="true">Scroll sideways to see process and PID</p>
           </article>
 
           <article class="card" aria-labelledby="net-conn-title">
@@ -289,7 +311,7 @@
             </table>
             <p id="proc-empty" class="empty">Waiting for process data…</p>
           </div>
-          <p class="table-hint" aria-hidden="true">Scroll sideways to see every column <span class="table-hint-arrow">→</span></p>
+          <p class="table-hint" aria-hidden="true">Scroll sideways to see every column</p>
         </div>
 
         <p id="proc-note" class="note">Showing the 15 busiest processes. A dash means the value is not available on this platform; CPU can pass 100% on multi-core hosts.</p>
@@ -338,7 +360,7 @@
     </main>
 
     <footer class="footer">
-      <p class="footer-line">mothlight · hold a light up to your server · read-only, local by default</p>
+      <p class="footer-line">Read-only, and local by default.</p>
     </footer>
   </div>
 
