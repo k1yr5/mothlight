@@ -21,6 +21,7 @@
   "files": [
     "mothlight.js",
     "CHANGELOG.md",
+    "licenses/Nunito-OFL.txt",
     "docs/assets/hero.png",
     "docs/screenshots/desktop-pulse.png",
     "docs/screenshots/desktop-logs.png",

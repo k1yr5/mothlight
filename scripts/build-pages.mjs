@@ -287,6 +287,7 @@ fs.writeFileSync(path.join(OUT, "index.html"), html, "utf8");
 fs.writeFileSync(path.join(OUT, "app.css"), appCss, "utf8");
 fs.writeFileSync(path.join(OUT, "app.js"), appJs, "utf8");
 fs.writeFileSync(path.join(OUT, "icon.svg"), iconSvg, "utf8");
+fs.copyFileSync(path.join(UI, "nunito.woff2"), path.join(OUT, "nunito.woff2"));
 fs.writeFileSync(path.join(OUT, "demo-bridge.js"), demoBridgeJs, "utf8");
 fs.writeFileSync(path.join(OUT, ".nojekyll"), "", "utf8");
 

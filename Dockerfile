@@ -30,7 +30,7 @@ ENV NODE_ENV=production
 WORKDIR /app
 
 # Single-file runtime: no dependencies, no build tools, no package installs.
-COPY package.json mothlight.js LICENSE README.md ./
+COPY package.json mothlight.js LICENSE README.md licenses/Nunito-OFL.txt ./
 
 # The node image ships an unprivileged "node" user; port 4280 is above 1024, so no capabilities
 # are needed and nothing has to be written to disk.

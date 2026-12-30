@@ -400,7 +400,7 @@ opening at startup.
   those files directly. No HTTP parameter ever reaches a filesystem path, a SQL query, a command
   line or a log file list.
 - HTTP file serving is a fixed three-entry table of bundled assets (`/assets/app.css`,
-  `/assets/app.js`, `/assets/icon.svg`) plus the HTML page held in memory (`src/server.js:583-587`,
+  `/assets/app.js`, `/assets/icon.svg`, `/assets/nunito.woff2`) plus the HTML page held in memory (`src/server.js:583-587`,
   `708-714`). There is no static-file directory, no directory listing, and URL paths are never
   joined to the filesystem. `/assets/../package.json` is a 404 once authenticated (the URL parser
   normalises it before the table lookup).

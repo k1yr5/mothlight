@@ -177,7 +177,7 @@ Every release is published by [`.github/workflows/publish.yml`](https://github.c
 | Collectors (`src/collectors/`) | Read system counters, sockets, processes, log files and SQLite headers on an interval (2 s by default). Pure parsers under `src/parse/` turn text into data. A failing collector never stops the others. |
 | Snapshot (`src/server.js`) | One JSON document per tick: system, network, processes, logs, databases, observations and the in-memory history ring. |
 | SSE (`GET /api/stream`) | Pushes each new snapshot and any new log lines to connected browsers. The page also exposes plain JSON endpoints: `/api/snapshot`, `/api/insights`, `/api/logs`. |
-| One page (`src/ui/`) | A single HTML page with its own CSS, JS and inline icons. No frameworks, no CDN, no external fonts or images. |
+| One page (`src/ui/`) | A single HTML page with its own CSS, JS and inline icons. No frameworks, no CDN, no external fonts or images: its one typeface, [Nunito](https://github.com/googlefonts/nunito) (SIL OFL 1.1), is built in. |
 | Single-file build (`scripts/build.mjs`) | Bundles `src/` into `mothlight.js` at the repo root. That file is the whole program. |
 
 ## Docs

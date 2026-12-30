@@ -2,6 +2,13 @@
 
 All notable changes to mothlight are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **Soft dusk redesign.** The page moves from the ruled night-watch logbook to soft, borderless panels in dusk tones with pastel signals, rounded type and smooth sparklines. Pulse opens on a lamp that doubles as a status light: the moth circles while something wants a look, settles when all is calm, and the lamp dims when the connection drops. Navigation floats beside the page on desktop and above the bottom edge on phones. Log warnings are now amber instead of sharing the error colour.
+- **Built-in typeface.** Nunito (SIL OFL 1.1) is bundled into `mothlight.js` and served from `/assets/nunito.woff2`; nothing is loaded from other sites.
+
 ## [0.1.1] — 2026-12-28
 
 ### Changed

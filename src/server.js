@@ -92,6 +92,7 @@ function loadUi() {
       css: typeof b.css === "string" ? b.css : "",
       js: typeof b.js === "string" ? b.js : "",
       icon: typeof b.icon === "string" && b.icon ? b.icon : base.icon,
+      font: typeof b.font === "string" ? b.font : "",
     };
   } catch {
     return defaultUi();
@@ -581,10 +582,12 @@ function createMothlight(config = {}) {
     });
   }
 
+  const fontBuf = Buffer.from(ui.font || "", "base64");
   const ASSETS = {
     "/assets/app.css": { type: "text/css; charset=utf-8", get: () => ui.css },
     "/assets/app.js": { type: "text/javascript; charset=utf-8", get: () => ui.js },
     "/assets/icon.svg": { type: "image/svg+xml; charset=utf-8", get: () => ui.icon },
+    "/assets/nunito.woff2": { type: "font/woff2", get: () => fontBuf },
   };
 
   function handleLogs(url, res) {

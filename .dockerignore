@@ -1,5 +1,5 @@
 # Keep the build context to exactly what the image copies:
-# package.json, mothlight.js, LICENSE and README.md. Everything else is excluded.
+# package.json, mothlight.js, LICENSE, README.md and the font licence. Everything else is excluded.
 
 # Dependencies and package-manager noise (the runtime has none)
 node_modules
